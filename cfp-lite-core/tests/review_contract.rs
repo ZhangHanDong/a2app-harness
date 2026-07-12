@@ -112,6 +112,33 @@ impl NonProposeEvent {
             Self::Expire => Some(ReviewStatus::Expired),
         }
     }
+
+    fn assert_exact_outcome(
+        self,
+        actual: ReviewOutcome,
+        review_id: &str,
+        intent: &ExecutionIntent,
+    ) {
+        let expected = match self {
+            Self::Approve => ReviewOutcome::Approved {
+                review_id: review_id.into(),
+                intent: intent.clone(),
+            },
+            Self::Reject => ReviewOutcome::Rejected {
+                review_id: review_id.into(),
+            },
+            Self::Defer => ReviewOutcome::Deferred {
+                review_id: review_id.into(),
+            },
+            Self::Withdraw => ReviewOutcome::Withdrawn {
+                review_id: review_id.into(),
+            },
+            Self::Expire => ReviewOutcome::Expired {
+                review_id: review_id.into(),
+            },
+        };
+        assert_eq!(actual, expected, "wrong outcome for {self:?}");
+    }
 }
 
 fn assert_no_nondeterministic_fields(value: &serde_json::Value) {
@@ -119,13 +146,12 @@ fn assert_no_nondeterministic_fields(value: &serde_json::Value) {
         serde_json::Value::Object(object) => {
             for (key, value) in object {
                 let normalized_key = key.to_ascii_lowercase();
-                assert!(
-                    !matches!(
-                        normalized_key.as_str(),
-                        "timestamp" | "nonce" | "uuid" | "handle"
-                    ),
-                    "unexpected nondeterministic or external field: {key}"
-                );
+                for forbidden in ["timestamp", "nonce", "uuid", "handle"] {
+                    assert!(
+                        !normalized_key.contains(forbidden),
+                        "field key contains forbidden fragment {forbidden}: {key}"
+                    );
+                }
                 assert_no_nondeterministic_fields(value);
             }
         }
@@ -428,7 +454,7 @@ fn test_review_id_is_stable_for_replay_and_unique_per_proposal() {
 #[test]
 fn test_review_transition_matrix_is_complete() {
     for transition in NonProposeEvent::ALL {
-        let (pending, review_id, intent_hash, _) = pending_chain();
+        let (pending, review_id, intent_hash, intent) = pending_chain();
         let (next, outcome) = pending
             .apply(transition.event(&review_id, &intent_hash))
             .unwrap_or_else(|error| panic!("Pending {transition:?} failed: {error:?}"));
@@ -440,20 +466,10 @@ fn test_review_transition_matrix_is_complete() {
             next.active_review_id(),
             (expected == ReviewStatus::Deferred).then_some(review_id.as_str())
         );
-        assert!(
-            matches!(
-                (transition, outcome),
-                (NonProposeEvent::Approve, ReviewOutcome::Approved { .. })
-                    | (NonProposeEvent::Reject, ReviewOutcome::Rejected { .. })
-                    | (NonProposeEvent::Defer, ReviewOutcome::Deferred { .. })
-                    | (NonProposeEvent::Withdraw, ReviewOutcome::Withdrawn { .. })
-                    | (NonProposeEvent::Expire, ReviewOutcome::Expired { .. })
-            ),
-            "Pending {transition:?} returned the wrong outcome"
-        );
+        transition.assert_exact_outcome(outcome, &review_id, &intent);
     }
 
-    let (pending, review_id, intent_hash, _) = pending_chain();
+    let (pending, review_id, intent_hash, intent) = pending_chain();
     let (deferred, _) = pending
         .apply(NonProposeEvent::Defer.event(&review_id, &intent_hash))
         .unwrap();
@@ -478,7 +494,7 @@ fn test_review_transition_matrix_is_complete() {
             transition.terminal_status().unwrap()
         );
         assert_eq!(next.active_review_id(), None);
-        assert!(!matches!(outcome, ReviewOutcome::Deferred { .. }));
+        transition.assert_exact_outcome(outcome, &review_id, &intent);
     }
 
     for terminal_transition in [
@@ -528,6 +544,15 @@ fn test_review_proposal_replaces_active_single_slot() {
                     })
                     .unwrap();
             }
+            let old_record_before = chain.records()[0].clone();
+            assert_eq!(
+                old_record_before.status(),
+                if start_deferred {
+                    ReviewStatus::Deferred
+                } else {
+                    ReviewStatus::Pending
+                }
+            );
 
             let replacement = if same_intent {
                 original_park
@@ -549,8 +574,20 @@ fn test_review_proposal_replaces_active_single_slot() {
             assert_eq!(replaced_review_id.as_deref(), Some(old_review_id.as_str()));
             assert_ne!(new_review_id, old_review_id);
             assert_eq!(replaced.records().len(), 2);
-            assert_eq!(replaced.records()[0].review_id(), old_review_id);
-            assert_eq!(replaced.records()[0].status(), ReviewStatus::Withdrawn);
+            let old_record_after = &replaced.records()[0];
+            assert_eq!(
+                old_record_after.proposal_seq(),
+                old_record_before.proposal_seq()
+            );
+            assert_eq!(old_record_after.review_id(), old_record_before.review_id());
+            assert_eq!(
+                old_record_after.intent_hash(),
+                old_record_before.intent_hash()
+            );
+            assert_eq!(old_record_after.principal(), old_record_before.principal());
+            assert_eq!(old_record_after.scope(), old_record_before.scope());
+            assert_eq!(old_record_after.intent(), old_record_before.intent());
+            assert_eq!(old_record_after.status(), ReviewStatus::Withdrawn);
             assert_eq!(replaced.records()[1].proposal_seq(), 2);
             assert_eq!(replaced.records()[1].review_id(), new_review_id);
             assert_eq!(replaced.records()[1].status(), ReviewStatus::Pending);
@@ -561,48 +598,58 @@ fn test_review_proposal_replaces_active_single_slot() {
     }
 }
 
-fn replay_review_chain() -> ReviewChain {
+fn replay_review_chain() -> (ReviewChain, Vec<ReviewEvent>) {
     let proposed = park("agent.ask", serde_json::json!({"message": "hello"}));
-    let (first, _) = ReviewChain::new()
-        .apply(ReviewEvent::Propose {
-            park: proposed.clone(),
-        })
-        .unwrap();
-    let (second, replacement) = first
-        .apply(ReviewEvent::Propose { park: proposed })
-        .unwrap();
+    let mut events = Vec::new();
+    let first_proposal = ReviewEvent::Propose {
+        park: proposed.clone(),
+    };
+    events.push(first_proposal.clone());
+    let (first, _) = ReviewChain::new().apply(first_proposal).unwrap();
+
+    let replacement_proposal = ReviewEvent::Propose { park: proposed };
+    events.push(replacement_proposal.clone());
+    let (second, replacement) = first.apply(replacement_proposal).unwrap();
     let ReviewOutcome::Proposed { review_id, .. } = replacement else {
         panic!("expected proposal")
     };
     let intent_hash = second.records()[1].intent_hash().to_owned();
-    let (deferred, _) = second
-        .apply(ReviewEvent::Defer {
-            review_id: review_id.clone(),
-            intent_hash: intent_hash.clone(),
-        })
-        .unwrap();
-    deferred
-        .apply(ReviewEvent::Approve {
-            review_id,
-            intent_hash,
-        })
-        .unwrap()
-        .0
+    let defer = ReviewEvent::Defer {
+        review_id: review_id.clone(),
+        intent_hash: intent_hash.clone(),
+    };
+    events.push(defer.clone());
+    let (deferred, _) = second.apply(defer).unwrap();
+
+    let approve = ReviewEvent::Approve {
+        review_id,
+        intent_hash,
+    };
+    events.push(approve.clone());
+    let (approved, _) = deferred.apply(approve).unwrap();
+    (approved, events)
 }
 
 #[test]
 fn test_review_chain_replay_is_deterministic() {
-    let first = replay_review_chain();
-    let second = replay_review_chain();
+    let (first, first_events) = replay_review_chain();
+    let (second, second_events) = replay_review_chain();
     let first_bytes = serde_json::to_vec(&first).unwrap();
     let second_bytes = serde_json::to_vec(&second).unwrap();
 
     assert_eq!(first_bytes, second_bytes);
     assert_eq!(first, second);
+    assert_eq!(
+        serde_json::to_vec(&first_events).unwrap(),
+        serde_json::to_vec(&second_events).unwrap()
+    );
     assert_eq!(first.records().len(), 2);
     assert_eq!(first.records()[0].status(), ReviewStatus::Withdrawn);
     assert_eq!(first.records()[1].status(), ReviewStatus::Approved);
     assert_eq!(first.active_review_id(), None);
     assert_eq!(first.next_proposal_seq(), 3);
+    assert_no_nondeterministic_fields(&serde_json::to_value(&first_events).unwrap());
+    assert_no_nondeterministic_fields(&serde_json::to_value(&second_events).unwrap());
     assert_no_nondeterministic_fields(&serde_json::to_value(&first).unwrap());
+    assert_no_nondeterministic_fields(&serde_json::to_value(&second).unwrap());
 }
