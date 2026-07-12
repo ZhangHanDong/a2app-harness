@@ -7,8 +7,9 @@ use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Field, File, ForeignItem, Ident, ImplItem, Item, ItemExternCrate, ItemMacro,
-    ItemMod, ItemUse, Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree, Variant,
+    Attribute, Block, ExprUnsafe, Field, File, ForeignItem, Ident, ImplItem, Item, ItemExternCrate,
+    ItemMacro, ItemMod, ItemUse, Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree,
+    Variant,
 };
 
 fn ident_text(ident: &Ident) -> String {
@@ -188,19 +189,94 @@ struct ScopeFrame {
 struct SideEffectScanner {
     frames: Vec<ScopeFrame>,
     scope_stack: Vec<usize>,
+    production_modules: BTreeSet<String>,
+    production_symbols: BTreeSet<String>,
+    strict_internal_paths: bool,
     findings: Vec<String>,
 }
 
 impl SideEffectScanner {
     fn scan(source: &str) -> Result<Vec<String>, syn::Error> {
         let file = syn::parse_file(source)?;
+        let mut production_modules = BTreeSet::new();
+        Self::collect_inline_modules(&file.items, &mut production_modules);
+        let mut production_symbols = BTreeSet::new();
+        Self::collect_declared_symbols(&file.items, &mut production_symbols);
+        Self::scan_file(&file, production_modules, production_symbols, false)
+    }
+
+    fn scan_with_boundary(
+        source: &str,
+        production_modules: &BTreeSet<String>,
+        production_symbols: &BTreeSet<String>,
+    ) -> Result<Vec<String>, syn::Error> {
+        let file = syn::parse_file(source)?;
+        let mut production_modules = production_modules.clone();
+        Self::collect_inline_modules(&file.items, &mut production_modules);
+        let mut production_symbols = production_symbols.clone();
+        Self::collect_declared_symbols(&file.items, &mut production_symbols);
+        Self::scan_file(&file, production_modules, production_symbols, true)
+    }
+
+    fn scan_file(
+        file: &File,
+        production_modules: BTreeSet<String>,
+        production_symbols: BTreeSet<String>,
+        strict_internal_paths: bool,
+    ) -> Result<Vec<String>, syn::Error> {
         let mut scanner = Self {
             frames: Vec::new(),
             scope_stack: Vec::new(),
+            production_modules,
+            production_symbols,
+            strict_internal_paths,
             findings: Vec::new(),
         };
-        scanner.visit_file(&file);
+        scanner.visit_file(file);
         Ok(scanner.findings)
+    }
+
+    fn collect_inline_modules(items: &[Item], modules: &mut BTreeSet<String>) {
+        for item in items {
+            if cfg_requires_test(item_attrs(item)) {
+                continue;
+            }
+            if let Item::Mod(module) = item {
+                modules.insert(ident_text(&module.ident));
+                if let Some((_, nested)) = &module.content {
+                    Self::collect_inline_modules(nested, modules);
+                }
+            }
+        }
+    }
+
+    fn collect_declared_symbols(items: &[Item], symbols: &mut BTreeSet<String>) {
+        for item in items {
+            if cfg_requires_test(item_attrs(item)) {
+                continue;
+            }
+            let ident = match item {
+                Item::Const(item) => Some(&item.ident),
+                Item::Enum(item) => Some(&item.ident),
+                Item::Fn(item) => Some(&item.sig.ident),
+                Item::Mod(item) => Some(&item.ident),
+                Item::Static(item) => Some(&item.ident),
+                Item::Struct(item) => Some(&item.ident),
+                Item::Trait(item) => Some(&item.ident),
+                Item::TraitAlias(item) => Some(&item.ident),
+                Item::Type(item) => Some(&item.ident),
+                Item::Union(item) => Some(&item.ident),
+                _ => None,
+            };
+            if let Some(ident) = ident {
+                symbols.insert(ident_text(ident));
+            }
+            if let Item::Mod(module) = item
+                && let Some((_, nested)) = &module.content
+            {
+                Self::collect_declared_symbols(nested, symbols);
+            }
+        }
     }
 
     fn collect_scope_aliases<'a>(
@@ -358,7 +434,7 @@ impl SideEffectScanner {
     ) -> Vec<String> {
         let key = (binding.defining_frame, alias.to_owned());
         if !seen.insert(key) {
-            let mut unresolved = vec![alias.to_owned()];
+            let mut unresolved = binding.target.segments.clone();
             unresolved.extend_from_slice(suffix);
             return unresolved;
         }
@@ -421,28 +497,80 @@ impl SideEffectScanner {
 
     fn check_segments(&mut self, segments: &[String], external_import: bool, leading_colon: bool) {
         let expanded = self.resolve_path(segments, leading_colon);
-        let std_module = expanded.first().is_some_and(|segment| segment == "std")
-            && expanded.get(1).is_some_and(|segment| {
-                matches!(
-                    segment.as_str(),
-                    "fs" | "env" | "io" | "net" | "thread" | "process"
-                )
-            });
-        let clock = expanded.first().is_some_and(|segment| segment == "std")
-            && expanded.get(1).is_some_and(|segment| segment == "time")
-            && expanded.get(2).is_some_and(|segment| {
-                matches!(segment.as_str(), "SystemTime" | "Instant" | "UNIX_EPOCH")
-            });
-        let entropy = (external_import || leading_colon)
-            && expanded.first().is_some_and(|segment| {
-                matches!(
-                    segment.as_str(),
-                    "rand" | "rand_core" | "rand_chacha" | "getrandom"
-                )
-            });
-
-        if std_module || clock || entropy {
+        if !self.path_is_allowed(&expanded, external_import, leading_colon) {
             self.findings.push(expanded.join("::"));
+        }
+    }
+
+    fn path_is_allowed(
+        &self,
+        expanded: &[String],
+        external_import: bool,
+        leading_colon: bool,
+    ) -> bool {
+        let Some(root) = expanded.first().map(String::as_str) else {
+            return true;
+        };
+
+        if expanded.len() == 1 && external_import {
+            return matches!(root, "std" | "serde" | "serde_json" | "blake3")
+                || self.production_modules.contains(root);
+        }
+
+        match root {
+            "std" => {
+                expanded.get(1).is_some_and(|part| part == "collections")
+                    && expanded
+                        .get(2)
+                        .is_some_and(|part| matches!(part.as_str(), "BTreeMap" | "BTreeSet"))
+            }
+            "serde" => {
+                expanded.len() == 1
+                    || (expanded.len() == 2
+                        && expanded.get(1).is_some_and(|part| {
+                            matches!(part.as_str(), "Serialize" | "Deserialize")
+                        }))
+            }
+            "serde_json" => expanded.get(1).is_some_and(|part| {
+                matches!(
+                    part.as_str(),
+                    "Value" | "json" | "from_str" | "to_value" | "to_string"
+                )
+            }),
+            "blake3" => expanded.get(1).is_some_and(|part| part == "hash"),
+            "crate" => {
+                let Some(target) = expanded.get(1) else {
+                    return true;
+                };
+                target != "fixtures"
+                    && (!self.strict_internal_paths
+                        || self.production_modules.contains(target)
+                        || self.production_symbols.contains(target))
+            }
+            "core" | "alloc" => false,
+            _ if self.production_modules.contains(root) => true,
+            _ if expanded.len() == 1 && !external_import && !leading_colon => true,
+            _ if self.strict_internal_paths => {
+                self.production_symbols.contains(root)
+                    || matches!(
+                        root,
+                        "Self"
+                            | "String"
+                            | "Vec"
+                            | "Option"
+                            | "Result"
+                            | "Into"
+                            | "From"
+                            | "TryFrom"
+                            | "Default"
+                            | "Iterator"
+                    )
+            }
+            _ => {
+                root.chars().next().is_some_and(char::is_uppercase)
+                    && !external_import
+                    && !leading_colon
+            }
         }
     }
 
@@ -486,22 +614,12 @@ impl SideEffectScanner {
         Some((segments, leading_colon, rest))
     }
 
-    fn reject_macro_name(&mut self, name: &str) {
-        if matches!(
-            name,
-            "env"
-                | "option_env"
-                | "include"
-                | "include_bytes"
-                | "include_str"
-                | "macro_rules"
-                | "print"
-                | "println"
-                | "eprint"
-                | "eprintln"
-                | "dbg"
-        ) {
-            self.findings.push(format!("{name}!"));
+    fn check_macro_segments(&mut self, segments: &[String], leading_colon: bool) {
+        let expanded = self.resolve_path(segments, leading_colon);
+        let allowed = matches!(expanded.as_slice(), [name] if matches!(name.as_str(), "format" | "matches"))
+            || matches!(expanded.as_slice(), [root, name] if root == "serde_json" && name == "json");
+        if !allowed {
+            self.findings.push(format!("{}!", expanded.join("::")));
         }
     }
 
@@ -526,14 +644,17 @@ impl SideEffectScanner {
                     self.findings.push("macro-token:extern crate".into());
                 }
 
-                if leading_colon || segments.len() > 1 {
+                // A generic associated call like `Type::<T>::new()` is tokenized in
+                // macro input as a complete `Type` path followed later by the
+                // single-segment fragment `::new`. The AST visitor checks genuine
+                // leading-colon paths; only complete multi-segment token paths are
+                // meaningful here.
+                if segments.len() > 1 {
                     self.check_segments(&segments, false, leading_colon);
                 }
 
                 if let Some(after_bang) = Self::consume_punct(after_path, '!') {
-                    if let Some(name) = segments.last() {
-                        self.reject_macro_name(name);
-                    }
+                    self.check_macro_segments(&segments, leading_colon);
                     if let Some((inside, _, _, rest)) = after_bang.any_group() {
                         self.scan_macro_cursor(inside, definition);
                         cursor = rest;
@@ -558,9 +679,13 @@ impl SideEffectScanner {
 
     fn inspect_macro(&mut self, mac: &Macro, definition: bool) {
         self.check_path(&mac.path);
-        if let Some(name) = mac.path.segments.last() {
-            self.reject_macro_name(&ident_text(&name.ident));
-        }
+        let segments = mac
+            .path
+            .segments
+            .iter()
+            .map(|segment| ident_text(&segment.ident))
+            .collect::<Vec<_>>();
+        self.check_macro_segments(&segments, mac.path.leading_colon.is_some());
         let tokens = TokenBuffer::new2(mac.tokens.clone());
         self.scan_macro_cursor(tokens.begin(), definition);
     }
@@ -575,9 +700,24 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_item(&mut self, item: &'ast Item) {
-        if !cfg_requires_test(item_attrs(item)) {
-            visit::visit_item(self, item);
+        if cfg_requires_test(item_attrs(item)) {
+            return;
         }
+        match item {
+            Item::Static(_) => self.findings.push("static item".into()),
+            Item::ForeignMod(_) => self.findings.push("extern block".into()),
+            Item::Fn(item) if item.sig.unsafety.is_some() => {
+                self.findings.push("unsafe fn".into());
+            }
+            Item::Impl(item) if item.unsafety.is_some() => {
+                self.findings.push("unsafe impl".into());
+            }
+            Item::Trait(item) if item.unsafety.is_some() => {
+                self.findings.push("unsafe trait".into());
+            }
+            _ => {}
+        }
+        visit::visit_item(self, item);
     }
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
@@ -605,15 +745,23 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
-        if !cfg_requires_test(impl_item_attrs(item)) {
-            visit::visit_impl_item(self, item);
+        if cfg_requires_test(impl_item_attrs(item)) {
+            return;
         }
+        if matches!(item, ImplItem::Fn(function) if function.sig.unsafety.is_some()) {
+            self.findings.push("unsafe fn".into());
+        }
+        visit::visit_impl_item(self, item);
     }
 
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        if !cfg_requires_test(trait_item_attrs(item)) {
-            visit::visit_trait_item(self, item);
+        if cfg_requires_test(trait_item_attrs(item)) {
+            return;
         }
+        if matches!(item, TraitItem::Fn(function) if function.sig.unsafety.is_some()) {
+            self.findings.push("unsafe fn".into());
+        }
+        visit::visit_trait_item(self, item);
     }
 
     fn visit_foreign_item(&mut self, item: &'ast ForeignItem) {
@@ -631,6 +779,13 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     fn visit_variant(&mut self, variant: &'ast Variant) {
         if !cfg_requires_test(&variant.attrs) {
             visit::visit_variant(self, variant);
+        }
+    }
+
+    fn visit_expr_unsafe(&mut self, expression: &'ast ExprUnsafe) {
+        if !cfg_requires_test(&expression.attrs) {
+            self.findings.push("unsafe block".into());
+            visit::visit_expr_unsafe(self, expression);
         }
     }
 
@@ -677,8 +832,200 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
     );
 }
 
+fn scan_source_set(sources: &[(&str, &str)]) -> Vec<String> {
+    let modules = sources
+        .iter()
+        .filter_map(|(name, _)| Path::new(name).file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .collect::<BTreeSet<_>>();
+    let mut symbols = BTreeSet::new();
+    for (name, source) in sources {
+        let file = syn::parse_file(source)
+            .unwrap_or_else(|error| panic!("synthetic source {name} must parse: {error}"));
+        SideEffectScanner::collect_declared_symbols(&file.items, &mut symbols);
+    }
+    sources
+        .iter()
+        .flat_map(|(name, source)| {
+            SideEffectScanner::scan_with_boundary(source, &modules, &symbols)
+                .unwrap_or_else(|error| panic!("synthetic source {name} must parse: {error}"))
+        })
+        .collect()
+}
+
+fn production_sources() -> Vec<(String, String)> {
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = fs::read_dir(&source_dir)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source_dir.display()))
+        .map(|entry| {
+            entry
+                .expect("source directory entry must be readable")
+                .path()
+        })
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect::<Vec<_>>();
+    paths.sort();
+
+    let discovered = paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect::<BTreeSet<_>>();
+    let expected = [
+        "envelope.rs",
+        "gate.rs",
+        "intent.rs",
+        "legacy.rs",
+        "lib.rs",
+        "manifest.rs",
+        "redaction.rs",
+        "review.rs",
+    ];
+    for module in expected {
+        assert!(
+            discovered.contains(module),
+            "purity gate source discovery must include {module}; got {discovered:?}"
+        );
+    }
+    assert!(
+        discovered.contains("fixtures.rs"),
+        "the sole excluded read-only embed module must remain explicit"
+    );
+
+    paths
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name != "fixtures.rs"))
+        .map(|path| {
+            let name = path
+                .file_name()
+                .expect("Rust source path must have a file name")
+                .to_string_lossy()
+                .into_owned();
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            (name, source)
+        })
+        .collect()
+}
+
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_rejected(
+        r#"fn bad(path: &std::path::Path) { let _ = path.exists(); }"#,
+        "std::path::Path",
+    );
+    assert_rejected(
+        r#"fn bad() { let _ = std::fs::metadata("x"); let _ = std::fs::read_dir("."); }"#,
+        "std::fs::metadata",
+    );
+    assert_rejected(
+        r#"fn bad(counter: &std::sync::atomic::AtomicUsize) { counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }"#,
+        "std::sync::atomic",
+    );
+    assert_rejected(r#"static COUNTER: usize = 0;"#, "static item");
+    assert_rejected(
+        r#"thread_local! { static COUNTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }"#,
+        "thread_local!",
+    );
+    assert_rejected(
+        r#"fn bad() { unsafe { core::ptr::read(0 as *const u8); } }"#,
+        "unsafe block",
+    );
+    assert_rejected(r#"extern "C" { fn mutate_world(); }"#, "extern block");
+    assert_rejected(
+        r#"fn bad(reader: impl std::io::Read) { let _: serde_json::Value = serde_json::from_reader(reader).unwrap(); }"#,
+        "serde_json::from_reader",
+    );
+    assert_rejected(
+        r#"use serde_json::from_reader as decode; fn bad(reader: impl std::io::Read) { let _: serde_json::Value = decode(reader).unwrap(); }"#,
+        "serde_json::from_reader",
+    );
+    assert_rejected(r#"fn bad() { surprise!(42); }"#, "surprise!");
+    assert_rejected(
+        r#"fn bad() { crate::fixtures::fixture_text(); }"#,
+        "crate::fixtures",
+    );
+    assert_rejected(r#"fn bad() { tokio::spawn(async {}); }"#, "tokio::spawn");
+    assert_rejected(r#"fn bad() { ::UnknownCrate::mutate(); }"#, "UnknownCrate");
+    assert_rejected(r#"unsafe fn bad() {}"#, "unsafe fn");
+    assert_rejected(r#"unsafe trait Bad {}"#, "unsafe trait");
+    assert_rejected(
+        r#"struct Value; unsafe impl Send for Value {}"#,
+        "unsafe impl",
+    );
+    assert_rejected(r#"fn bad() { asm!("nop"); }"#, "asm!");
+    assert_rejected(r#"global_asm!("nop");"#, "global_asm!");
+    assert_rejected(r#"macro_rules! generated { () => {} }"#, "macro_rules!");
+    assert_only_findings(
+        r#"
+            const LIMIT: usize = 4;
+            #[cfg(test)] static COUNTER: usize = 0;
+            #[cfg(test)] unsafe fn test_only_unsafe() {}
+            #[cfg(test)] unsafe trait TestOnlyUnsafe {}
+            #[cfg(test)] extern "C" { fn test_only_foreign(); }
+            #[cfg(test)] thread_local! { static TEST_ONLY: usize = 0; }
+        "#,
+        &[],
+    );
+    let unscanned_module_findings =
+        scan_source_set(&[("lib.rs", r#"fn bad() { crate::unscanned::mutate(); }"#)]);
+    assert!(
+        unscanned_module_findings
+            .iter()
+            .any(|finding| finding.contains("crate::unscanned")),
+        "an internal-looking path must still target scanned code: {unscanned_module_findings:?}"
+    );
+    let hidden_helper_findings = scan_source_set(&[
+        (
+            "lib.rs",
+            r#"mod helper; fn bad() { crate::helper::hidden(); }"#,
+        ),
+        (
+            "helper.rs",
+            r#"pub fn hidden() { let _ = std::path::Path::new("x").exists(); }"#,
+        ),
+    ]);
+    assert!(
+        hidden_helper_findings
+            .iter()
+            .any(|finding| finding.contains("std::path::Path")),
+        "a side effect hidden in another scanned module must be rejected: {hidden_helper_findings:?}"
+    );
+    assert!(
+        scan_source_set(&[
+            (
+                "lib.rs",
+                r#"mod helper; fn run() { let _ = helper::canonical_json("null"); }"#,
+            ),
+            (
+                "helper.rs",
+                r#"
+                    use serde::{Deserialize, Serialize};
+                    use serde_json::Value;
+                    use std::collections::{BTreeMap, BTreeSet};
+
+                    #[derive(Deserialize, Serialize)]
+                    struct Record { value: Value }
+
+                    pub fn canonical_json(input: &str) -> String {
+                        let value: Value = serde_json::from_str(input).unwrap();
+                        let mut map = BTreeMap::new();
+                        map.insert("value", serde_json::to_value(&value).unwrap());
+                        let mut keys = BTreeSet::new();
+                        keys.insert("value");
+                        let normalized = serde_json::json!({"map": map, "keys": keys});
+                        let encoded = serde_json::to_string(&normalized).unwrap();
+                        let digest = blake3::hash(encoded.as_bytes());
+                        let mut output = format!("{digest}");
+                        if matches!(value, Value::Null) { output.push_str("null"); }
+                        output
+                    }
+                "#,
+            ),
+        ])
+        .is_empty(),
+        "the explicit deterministic API boundary must stay usable"
+    );
     assert_rejected(
         r#"fn bad() { let _ = std::io::stdin(); }"#,
         "std::io::stdin",
@@ -975,6 +1322,7 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
             #[cfg(test)]
             hidden_macro!();
         }
+        #[cfg(test)]
         extern "C" {
             #[cfg(test)]
             fn hidden_foreign(value: std::process::Command);
@@ -987,6 +1335,8 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
             let _ = Instant;
             getrandom();
         }
+        mod local_a { pub struct Value; }
+        mod local_b { pub struct Value; }
         use local_a as local_b;
         use local_b as local_a;
         fn alias_cycle_is_bounded() { let _ = local_a::Value; }
@@ -994,6 +1344,7 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
         fn local_rand_is_allowed() { rand::deterministic(); }
         #[cfg(test)]
         use std as test_only_io;
+        mod test_only_io { pub fn allowed() {} }
         fn test_alias_does_not_leak() { test_only_io::allowed(); }
     "#;
     assert_eq!(
@@ -1002,13 +1353,26 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
         "comments, strings, and cfg(test) items must not be reported"
     );
 
-    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for module in ["intent.rs", "gate.rs", "review.rs"] {
-        let source = fs::read_to_string(source_dir.join(module))
-            .unwrap_or_else(|error| panic!("failed to read {module}: {error}"));
+    let sources = production_sources();
+    let production_modules = sources
+        .iter()
+        .filter_map(|(name, _)| Path::new(name).file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .collect::<BTreeSet<_>>();
+    let mut production_symbols = BTreeSet::new();
+    for (module, source) in &sources {
+        let file = syn::parse_file(source)
+            .unwrap_or_else(|error| panic!("failed to parse {module}: {error}"));
+        SideEffectScanner::collect_declared_symbols(&file.items, &mut production_symbols);
+    }
+    for (module, source) in sources {
         assert_eq!(
-            SideEffectScanner::scan(&source)
-                .unwrap_or_else(|error| panic!("failed to parse {module}: {error}")),
+            SideEffectScanner::scan_with_boundary(
+                &source,
+                &production_modules,
+                &production_symbols,
+            )
+            .unwrap_or_else(|error| panic!("failed to parse {module}: {error}")),
             Vec::<String>::new(),
             "{module} must remain pure and deterministic"
         );
