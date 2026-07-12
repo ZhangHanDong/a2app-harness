@@ -2397,6 +2397,7 @@ dependencies = [
  "async-trait",
  "automerge",
  "autosurgeon",
+ "cfp-lite-core",
  "serde",
 ]
 

@@ -7,4 +7,5 @@ edition = "2024"
 automerge = "0.7.4"
 autosurgeon = "0.10"
 async-trait = "0.1"
+cfp-lite-core = { path = "../cfp-lite-core" }
 serde = { version = "1", features = ["derive"] }

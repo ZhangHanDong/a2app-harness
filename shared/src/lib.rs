@@ -1,5 +1,7 @@
 use autosurgeon::{Hydrate, Reconcile};
 
+pub use cfp_lite_core as cfp_lite;
+
 /// JSON WebSocket port — pi extension ↔ harness (plain JSON, no CRDT)
 pub const JSON_WS_PORT: u16 = 2341;
 
