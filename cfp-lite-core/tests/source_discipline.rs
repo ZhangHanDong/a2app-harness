@@ -3,30 +3,41 @@ use std::fs;
 use std::path::Path;
 
 use syn::buffer::{Cursor, TokenBuffer};
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Field, File, ForeignItem, ImplItem, Item, ItemExternCrate, ItemMacro,
+    Attribute, Block, Field, File, ForeignItem, Ident, ImplItem, Item, ItemExternCrate, ItemMacro,
     ItemMod, ItemUse, Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree, Variant,
 };
 
+fn ident_text(ident: &Ident) -> String {
+    ident.unraw().to_string()
+}
+
+fn path_is_ident(path: &SynPath, expected: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && ident_text(&path.segments[0].ident) == expected
+}
+
 fn cfg_meta_requires_test(meta: &Meta) -> bool {
     match meta {
-        Meta::Path(path) => path.is_ident("test"),
-        Meta::List(list) if list.path.is_ident("all") => list
+        Meta::Path(path) => path_is_ident(path, "test"),
+        Meta::List(list) if path_is_ident(&list.path, "all") => list
             .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
             .is_ok_and(|items| items.iter().any(cfg_meta_requires_test)),
-        Meta::List(list) if list.path.is_ident("any") => list
+        Meta::List(list) if path_is_ident(&list.path, "any") => list
             .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
             .is_ok_and(|items| !items.is_empty() && items.iter().all(cfg_meta_requires_test)),
-        Meta::List(list) if list.path.is_ident("not") => false,
+        Meta::List(list) if path_is_ident(&list.path, "not") => false,
         Meta::List(_) | Meta::NameValue(_) => false,
     }
 }
 
 fn cfg_requires_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attribute| {
-        attribute.path().is_ident("cfg")
+        path_is_ident(attribute.path(), "cfg")
             && attribute
                 .parse_args::<Meta>()
                 .is_ok_and(|meta| cfg_meta_requires_test(&meta))
@@ -112,12 +123,12 @@ fn walk_use_tree(
 ) {
     match tree {
         UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
+            prefix.push(ident_text(&path.ident));
             walk_use_tree(prefix, &path.tree, absolute, visit);
             prefix.pop();
         }
         UseTree::Name(name) => {
-            let target = alias_target(prefix, &name.ident.to_string());
+            let target = alias_target(prefix, &ident_text(&name.ident));
             let alias = target.last().cloned();
             visit(
                 AliasTarget {
@@ -130,10 +141,10 @@ fn walk_use_tree(
         UseTree::Rename(rename) => {
             visit(
                 AliasTarget {
-                    segments: alias_target(prefix, &rename.ident.to_string()),
+                    segments: alias_target(prefix, &ident_text(&rename.ident)),
                     absolute,
                 },
-                Some(rename.rename.to_string()),
+                Some(ident_text(&rename.rename)),
             );
         }
         UseTree::Glob(_) => {
@@ -221,9 +232,9 @@ impl SideEffectScanner {
                     let alias = item
                         .rename
                         .as_ref()
-                        .map_or_else(|| item.ident.to_string(), |(_, rename)| rename.to_string());
+                        .map_or_else(|| ident_text(&item.ident), |(_, rename)| ident_text(rename));
                     let target = AliasTarget {
-                        segments: vec![item.ident.to_string()],
+                        segments: vec![ident_text(&item.ident)],
                         absolute: true,
                     };
                     aliases.insert(alias, target);
@@ -403,7 +414,7 @@ impl SideEffectScanner {
         let segments = path
             .segments
             .iter()
-            .map(|segment| segment.ident.to_string())
+            .map(|segment| ident_text(&segment.ident))
             .collect::<Vec<_>>();
         self.check_segments(&segments, false, path.leading_colon.is_some());
     }
@@ -464,12 +475,12 @@ impl SideEffectScanner {
             (false, cursor)
         };
         let (first, mut rest) = cursor.ident()?;
-        let mut segments = vec![first.to_string()];
+        let mut segments = vec![ident_text(&first)];
         while let Some(after_colons) = Self::consume_double_colon(rest) {
             let Some((ident, after_ident)) = after_colons.ident() else {
                 break;
             };
-            segments.push(ident.to_string());
+            segments.push(ident_text(&ident));
             rest = after_ident;
         }
         Some((segments, leading_colon, rest))
@@ -500,7 +511,7 @@ impl SideEffectScanner {
                     && segments.first().is_some_and(|segment| segment == "extern")
                     && after_path
                         .ident()
-                        .is_some_and(|(ident, _)| ident == "crate")
+                        .is_some_and(|(ident, _)| ident_text(&ident) == "crate")
                 {
                     self.findings.push("macro-token:extern crate".into());
                 }
@@ -538,7 +549,7 @@ impl SideEffectScanner {
     fn inspect_macro(&mut self, mac: &Macro, definition: bool) {
         self.check_path(&mac.path);
         if let Some(name) = mac.path.segments.last() {
-            self.reject_macro_name(&name.ident.to_string());
+            self.reject_macro_name(&ident_text(&name.ident));
         }
         let tokens = TokenBuffer::new2(mac.tokens.clone());
         self.scan_macro_cursor(tokens.begin(), definition);
@@ -623,7 +634,7 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
-        self.inspect_macro(&item.mac, item.mac.path.is_ident("macro_rules"));
+        self.inspect_macro(&item.mac, path_is_ident(&item.mac.path, "macro_rules"));
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -631,7 +642,7 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast ItemExternCrate) {
-        self.check_segments(&[item.ident.to_string()], true, true);
+        self.check_segments(&[ident_text(&item.ident)], true, true);
     }
 }
 
@@ -658,6 +669,39 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
 
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_rejected(
+        r#"fn bad() { let _ = r#std::fs::read("x"); }"#,
+        "std::fs::read",
+    );
+    assert_rejected(
+        r#"use r#std as r#io; fn bad() { let _ = r#io::fs::read("x"); }"#,
+        "std::fs::read",
+    );
+    assert_rejected(
+        r#"extern crate r#std as r#io; fn bad() { let _ = r#io::env::var("HOME"); }"#,
+        "std::env",
+    );
+    assert_rejected(
+        r#"fn bad() { serde_json::json!({"x": r#std::fs::read("x")}); }"#,
+        "std::fs::read",
+    );
+    assert_rejected(
+        r#"fn bad() { serde_json::json!({"x": r#env!("HOME")}); }"#,
+        "env!",
+    );
+    assert_rejected(r#"const X: () = r#include!("x.rs");"#, "include!");
+    assert_only_findings(
+        r#"
+            use crate::safe_api as r#std;
+            fn allowed() {
+                r#std::allowed();
+                let r#getrandom = 1;
+                let r#SystemTime = r#getrandom;
+                let _ = r#SystemTime;
+            }
+        "#,
+        &[],
+    );
     assert_rejected(
         r#"fn bad() { serde_json::json!({"x": std::fs::read("x")}); }"#,
         "std::fs::read",
@@ -879,6 +923,8 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
         }
         #[cfg(test)]
         fn top_level_test_only() { let _ = option_env!("HOME"); }
+        #[cfg(r#test)]
+        fn raw_test_cfg_is_test_only() { let _ = std::fs::read("x"); }
         struct GuardedFields {
             #[cfg(test)]
             file: std::fs::File,
