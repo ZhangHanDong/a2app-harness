@@ -4,6 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "test:cfp": "node --experimental-strip-types --test ./tests/cfp-lite-fixtures.test.ts",
     "test:integration": "tsx ./tests/launch-via-extension.integration.ts"
   },
   "dependencies": {

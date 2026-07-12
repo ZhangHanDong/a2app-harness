@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install agent-spec 0.6.0
+        run: cargo install agent-spec --version 0.6.0 --locked
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Test TypeScript CFP-lite fixtures
+        run: npm --prefix .pi/extensions/makepad run test:cfp
+
+      - name: Parse CFP-lite contract
+        run: agent-spec parse specs/cfp-lite-core-s1.spec
+
+      - name: Lint CFP-lite contract
+        run: agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7
