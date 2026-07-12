@@ -31,6 +31,7 @@ tags: [cfp-lite, protocol, core, p0]
 - 内容哈希: canonical JSON 字节的 BLAKE3 小写十六进制字符串
 - 版本协商: 从本地支持列表顺序中选择首个 peer 同时支持的版本；无交集返回 `UnsupportedProtocolVersion`
 - ActionRegistry 与 CapabilityManifest 分离: registry 外 action 返回 `UnknownAction`；registry 内未显式配置 permission 时返回 `RequiresConfirmation`
+- Manifest action pattern 只允许 exact action 或单个末尾 `.*`；匹配时 exact 优先于最长 prefix wildcard
 - 权限枚举: `ReadOnly`、`RequiresConfirmation`、`AutoExecutable`、`Forbidden`
 - Legacy 映射: `ai:init` → `agent.session.init`，`ai:ask` → `agent.ask`，`launch` → `app.launch`，`clear` → `app.clear`，`debug` → `host.debug.<command>`，`send_streaming_end` → `agent.response.completed`
 - 脱敏错误只保留错误码、字段名、action、event_id 和 request_id，不保留 payload、系统提示、文件内容或错误栈
@@ -140,6 +141,21 @@ tags: [cfp-lite, protocol, core, p0]
   假设 ActionRegistry 包含 "agent.ask" 且 CapabilityManifest 未配置该 action
   当查询 "agent.ask" 的 permission
   那么返回 `RequiresConfirmation`
+
+场景: Manifest 通配规则按 exact 和最长 prefix 决定权限
+  测试: test_manifest_prefers_exact_then_longest_prefix
+  Level: unit
+  假设 Manifest 同时配置 "timer.*"、"timer.admin.*" 和 "timer.admin.stop"
+  当查询 "timer.admin.stop" 与 "timer.admin.start" 的 permission
+  那么 "timer.admin.stop" 使用 exact permission
+  并且 "timer.admin.start" 使用 "timer.admin.*" permission
+
+场景: 非末尾通配 pattern 被拒绝
+  测试: test_manifest_rejects_invalid_wildcard_pattern
+  Level: unit
+  假设 Manifest action pattern 为 "timer.*.stop"
+  当校验 CapabilityManifest
+  那么返回错误码 `InvalidManifest`
 
 场景: Legacy 映射覆盖 P0 固定入口
   测试: test_legacy_mapping_is_exhaustive
