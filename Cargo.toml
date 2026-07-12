@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "cfp-lite-core",
   "shared",
   "harness",
   "makepad-host",
