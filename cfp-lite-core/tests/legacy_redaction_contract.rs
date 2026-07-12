@@ -1,5 +1,5 @@
 use cfp_lite_core::{
-    ErrorMetadata, ProtocolError, ProtocolErrorCode, map_legacy_action, redact_error,
+    ErrorMetadata, ProtocolError, ProtocolErrorCode, RedactedError, map_legacy_action, redact_error,
 };
 
 fn error() -> ProtocolError {
@@ -56,11 +56,31 @@ mod legacy_redaction {
     #[test]
     fn test_redacted_error_excludes_sensitive_values() {
         let redacted = redact_error(&error(), &metadata(), "SECRET_PAYLOAD SECRET_STACK");
-        let json = serde_json::to_string(&redacted).unwrap();
 
-        assert!(json.contains("event-1"));
-        assert!(json.contains("request-1"));
-        assert!(json.contains("agent.ask"));
+        assert_eq!(
+            redacted,
+            RedactedError {
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("payload".into()),
+                action: Some("agent.ask".into()),
+                event_id: Some("event-1".into()),
+                request_id: Some("request-1".into()),
+            }
+        );
+
+        let object = serde_json::to_value(&redacted).unwrap();
+        assert_eq!(
+            object,
+            serde_json::json!({
+                "code": "InvalidField",
+                "field": "payload",
+                "action": "agent.ask",
+                "event_id": "event-1",
+                "request_id": "request-1",
+            })
+        );
+
+        let json = serde_json::to_string(&redacted).unwrap();
         assert!(!json.contains("SECRET_PAYLOAD"));
         assert!(!json.contains("SECRET_STACK"));
     }
