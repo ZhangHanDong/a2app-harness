@@ -101,6 +101,17 @@ fn test_manifest_registered_action_defaults_to_confirmation() {
 }
 
 #[test]
+fn test_registered_action_defaults_to_confirmation() {
+    let registry = ActionRegistry::new(["agent.ask"]);
+    let manifest = manifest_with([]);
+
+    assert_eq!(
+        manifest.permission_for(&registry, "agent.ask").unwrap(),
+        PermissionLevel::RequiresConfirmation
+    );
+}
+
+#[test]
 fn test_manifest_rejects_unregistered_action() {
     let registry = ActionRegistry::new(["agent.ask"]);
     let manifest = manifest_with([("fs.*", PermissionLevel::AutoExecutable)]);
