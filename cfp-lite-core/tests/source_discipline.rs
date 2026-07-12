@@ -154,8 +154,28 @@ fn walk_use_tree(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopeKind {
+    File,
+    Module,
+    Block,
+}
+
+#[derive(Clone, Debug)]
+struct AliasBinding {
+    target: AliasTarget,
+    defining_frame: usize,
+}
+
+struct ScopeFrame {
+    kind: ScopeKind,
+    parent: Option<usize>,
+    aliases: BTreeMap<String, AliasBinding>,
+}
+
 struct SideEffectScanner {
-    alias_scopes: Vec<BTreeMap<String, AliasTarget>>,
+    frames: Vec<ScopeFrame>,
+    scope_stack: Vec<usize>,
     findings: Vec<String>,
 }
 
@@ -163,7 +183,8 @@ impl SideEffectScanner {
     fn scan(source: &str) -> Result<Vec<String>, syn::Error> {
         let file = syn::parse_file(source)?;
         let mut scanner = Self {
-            alias_scopes: Vec::new(),
+            frames: Vec::new(),
+            scope_stack: Vec::new(),
             findings: Vec::new(),
         };
         scanner.visit_file(&file);
@@ -214,51 +235,167 @@ impl SideEffectScanner {
 
     fn with_alias_scope(
         &mut self,
+        kind: ScopeKind,
         aliases: BTreeMap<String, AliasTarget>,
         visit: impl FnOnce(&mut Self),
     ) {
-        self.alias_scopes.push(aliases);
+        let frame_id = self.frames.len();
+        let aliases = aliases
+            .into_iter()
+            .map(|(alias, target)| {
+                (
+                    alias,
+                    AliasBinding {
+                        target,
+                        defining_frame: frame_id,
+                    },
+                )
+            })
+            .collect();
+        self.frames.push(ScopeFrame {
+            kind,
+            parent: self.scope_stack.last().copied(),
+            aliases,
+        });
+        self.scope_stack.push(frame_id);
         visit(self);
-        self.alias_scopes
+        self.scope_stack
             .pop()
             .expect("alias scope stack must balance");
     }
 
-    fn lookup_alias(&self, name: &str) -> Option<&AliasTarget> {
-        self.alias_scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name))
+    fn current_frame(&self) -> usize {
+        *self
+            .scope_stack
+            .last()
+            .expect("scanner must always have a current scope")
     }
 
-    fn expand_aliases(&self, segments: &[String], leading_colon: bool) -> (Vec<String>, bool) {
-        let mut expanded = segments.to_vec();
-        if leading_colon {
-            return (expanded, false);
-        }
-        let mut seen = BTreeSet::new();
-        let mut used_external_alias = false;
-        while let Some(first) = expanded.first().cloned() {
-            if !seen.insert(first.clone()) {
-                break;
+    fn lookup_alias(&self, mut frame_id: usize, name: &str) -> Option<&AliasBinding> {
+        loop {
+            let frame = &self.frames[frame_id];
+            if let Some(binding) = frame.aliases.get(name) {
+                return Some(binding);
             }
-            let Some(target) = self.lookup_alias(&first) else {
-                break;
+            frame_id = frame.parent?;
+        }
+    }
+
+    fn nearest_module(&self, mut frame_id: usize) -> usize {
+        loop {
+            let frame = &self.frames[frame_id];
+            if matches!(frame.kind, ScopeKind::File | ScopeKind::Module) {
+                return frame_id;
+            }
+            frame_id = frame
+                .parent
+                .expect("every block scope must have a containing module");
+        }
+    }
+
+    fn parent_module(&self, module_frame: usize) -> Option<usize> {
+        let mut frame_id = self.frames[module_frame].parent?;
+        loop {
+            let frame = &self.frames[frame_id];
+            if matches!(frame.kind, ScopeKind::File | ScopeKind::Module) {
+                return Some(frame_id);
+            }
+            frame_id = frame.parent?;
+        }
+    }
+
+    fn root_module(&self, mut frame_id: usize) -> usize {
+        loop {
+            let frame = &self.frames[frame_id];
+            if frame.kind == ScopeKind::File {
+                return frame_id;
+            }
+            frame_id = frame
+                .parent
+                .expect("every scope must descend from the file");
+        }
+    }
+
+    fn namespace_context(
+        &self,
+        defining_frame: usize,
+        segments: &[String],
+    ) -> Option<(usize, usize)> {
+        match segments.first().map(String::as_str) {
+            Some("self") => Some((self.nearest_module(defining_frame), 1)),
+            Some("crate") => Some((self.root_module(defining_frame), 1)),
+            Some("super") => {
+                let mut module = self.nearest_module(defining_frame);
+                let mut consumed = 0;
+                while segments.get(consumed).is_some_and(|part| part == "super") {
+                    module = self.parent_module(module).unwrap_or(module);
+                    consumed += 1;
+                }
+                Some((module, consumed))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_binding(
+        &self,
+        alias: &str,
+        binding: &AliasBinding,
+        suffix: &[String],
+        seen: &mut BTreeSet<(usize, String)>,
+    ) -> Vec<String> {
+        let key = (binding.defining_frame, alias.to_owned());
+        if !seen.insert(key) {
+            let mut unresolved = vec![alias.to_owned()];
+            unresolved.extend_from_slice(suffix);
+            return unresolved;
+        }
+
+        let mut resolved = if binding.target.absolute {
+            binding.target.segments.clone()
+        } else {
+            self.resolve_from_frame(&binding.target.segments, binding.defining_frame, seen)
+        };
+        resolved.extend_from_slice(suffix);
+        resolved
+    }
+
+    fn resolve_from_frame(
+        &self,
+        segments: &[String],
+        context_frame: usize,
+        seen: &mut BTreeSet<(usize, String)>,
+    ) -> Vec<String> {
+        if segments.is_empty() {
+            return Vec::new();
+        }
+
+        if let Some((module_frame, consumed)) = self.namespace_context(context_frame, segments) {
+            let remaining = &segments[consumed..];
+            let Some(first) = remaining.first() else {
+                return vec!["crate".into()];
             };
-            let mut next = target.segments.clone();
-            next.extend_from_slice(&expanded[1..]);
-            if target.absolute {
-                used_external_alias = true;
+            if let Some(binding) = self.lookup_alias(module_frame, first) {
+                return self.resolve_binding(first, binding, &remaining[1..], seen);
             }
-            if next == expanded {
-                break;
-            }
-            expanded = next;
-            if target.absolute {
-                break;
-            }
+            let mut local = vec!["crate".into()];
+            local.extend_from_slice(remaining);
+            return local;
         }
-        (expanded, used_external_alias)
+
+        let first = &segments[0];
+        if let Some(binding) = self.lookup_alias(context_frame, first) {
+            return self.resolve_binding(first, binding, &segments[1..], seen);
+        }
+
+        segments.to_vec()
+    }
+
+    fn resolve_path(&self, segments: &[String], leading_colon: bool) -> Vec<String> {
+        if leading_colon {
+            return segments.to_vec();
+        }
+        self.resolve_from_frame(segments, self.current_frame(), &mut BTreeSet::new())
     }
 
     fn check_path(&mut self, path: &SynPath) {
@@ -271,7 +408,7 @@ impl SideEffectScanner {
     }
 
     fn check_segments(&mut self, segments: &[String], external_import: bool, leading_colon: bool) {
-        let (expanded, used_external_alias) = self.expand_aliases(segments, leading_colon);
+        let expanded = self.resolve_path(segments, leading_colon);
         let std_module = expanded.first().is_some_and(|segment| segment == "std")
             && expanded.get(1).is_some_and(|segment| {
                 matches!(
@@ -284,7 +421,7 @@ impl SideEffectScanner {
             && expanded.get(2).is_some_and(|segment| {
                 matches!(segment.as_str(), "SystemTime" | "Instant" | "UNIX_EPOCH")
             });
-        let entropy = (external_import || leading_colon || used_external_alias)
+        let entropy = (external_import || leading_colon)
             && expanded.first().is_some_and(|segment| {
                 matches!(
                     segment.as_str(),
@@ -324,7 +461,9 @@ impl SideEffectScanner {
 impl<'ast> Visit<'ast> for SideEffectScanner {
     fn visit_file(&mut self, file: &'ast File) {
         let aliases = Self::collect_scope_aliases(&file.items);
-        self.with_alias_scope(aliases, |scanner| visit::visit_file(scanner, file));
+        self.with_alias_scope(ScopeKind::File, aliases, |scanner| {
+            visit::visit_file(scanner, file)
+        });
     }
 
     fn visit_item(&mut self, item: &'ast Item) {
@@ -336,7 +475,9 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         if let Some((_, items)) = &item.content {
             let aliases = Self::collect_scope_aliases(items);
-            self.with_alias_scope(aliases, |scanner| visit::visit_item_mod(scanner, item));
+            self.with_alias_scope(ScopeKind::Module, aliases, |scanner| {
+                visit::visit_item_mod(scanner, item)
+            });
         } else {
             visit::visit_item_mod(self, item);
         }
@@ -350,7 +491,9 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
                 None
             }
         }));
-        self.with_alias_scope(aliases, |scanner| visit::visit_block(scanner, block));
+        self.with_alias_scope(ScopeKind::Block, aliases, |scanner| {
+            visit::visit_block(scanner, block)
+        });
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -425,6 +568,70 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
 
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_only_findings(
+        r#"
+            use std as io;
+            use self::io as s;
+            fn load() { let _ = s::fs::read("x"); }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            mod parent {
+                use std as io;
+                mod child {
+                    use super::io as s;
+                    fn load() { let _ = s::fs::read("x"); }
+                }
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            use std as io;
+            mod nested {
+                use crate::io as s;
+                fn load() { let _ = s::fs::read("x"); }
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            use std as io;
+            use self::io as s;
+            fn load() {
+                use crate::safe_api as io;
+                let _ = s::fs::read("x");
+                io::fs::allowed();
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            mod safe_self {
+                use crate::safe_api as io;
+                use self::io as s;
+                fn call() { s::fs::allowed(); }
+            }
+            mod safe_parent {
+                use crate::safe_api as io;
+                mod child {
+                    use super::io as s;
+                    fn call() { s::fs::allowed(); }
+                }
+            }
+            use crate::safe_api as root_io;
+            mod safe_crate {
+                use crate::root_io as s;
+                fn call() { s::fs::allowed(); }
+            }
+        "#,
+        &[],
+    );
     assert_only_findings(
         r#"
             fn load() { let _ = io::fs::read("x"); }
