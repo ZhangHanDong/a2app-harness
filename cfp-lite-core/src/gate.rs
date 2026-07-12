@@ -160,5 +160,29 @@ mod tests {
         .unwrap_err();
         assert_eq!(invalid_manifest.code, ProtocolErrorCode::InvalidManifest);
         assert_eq!(invalid_manifest.field.as_deref(), Some("manifest_version"));
+
+        let unregistered_action_and_invalid_manifest = evaluate_gate(
+            ExecutionIntent::try_new("agent.status", serde_json::json!({})).unwrap(),
+            Principal {
+                id: "transport:alice".into(),
+            },
+            Scope {
+                app_id: "app:chat".into(),
+            },
+            &ActionRegistry::new(std::iter::empty::<String>()),
+            &CapabilityManifest {
+                manifest_version: String::new(),
+                actions: BTreeMap::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            unregistered_action_and_invalid_manifest.code,
+            ProtocolErrorCode::InvalidManifest
+        );
+        assert_eq!(
+            unregistered_action_and_invalid_manifest.field.as_deref(),
+            Some("manifest_version")
+        );
     }
 }
