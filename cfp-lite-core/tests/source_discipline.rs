@@ -5,8 +5,8 @@ use std::path::Path;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Field, ForeignItem, ImplItem, Item, ItemExternCrate, ItemUse, Macro, Meta,
-    Path as SynPath, Token, TraitItem, UseTree, Variant,
+    Attribute, Block, Field, File, ForeignItem, ImplItem, Item, ItemExternCrate, ItemMod, ItemUse,
+    Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree, Variant,
 };
 
 fn cfg_meta_requires_test(meta: &Meta) -> bool {
@@ -97,119 +97,168 @@ fn alias_target(prefix: &[String], ident: &str) -> Vec<String> {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AliasTarget {
+    segments: Vec<String>,
+    absolute: bool,
+}
+
 fn walk_use_tree(
     prefix: &mut Vec<String>,
     tree: &UseTree,
-    visit: &mut impl FnMut(Vec<String>, Option<String>),
+    absolute: bool,
+    visit: &mut impl FnMut(AliasTarget, Option<String>),
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(path.ident.to_string());
-            walk_use_tree(prefix, &path.tree, visit);
+            walk_use_tree(prefix, &path.tree, absolute, visit);
             prefix.pop();
         }
         UseTree::Name(name) => {
             let target = alias_target(prefix, &name.ident.to_string());
             let alias = target.last().cloned();
-            visit(target, alias);
+            visit(
+                AliasTarget {
+                    segments: target,
+                    absolute,
+                },
+                alias,
+            );
         }
         UseTree::Rename(rename) => {
             visit(
-                alias_target(prefix, &rename.ident.to_string()),
+                AliasTarget {
+                    segments: alias_target(prefix, &rename.ident.to_string()),
+                    absolute,
+                },
                 Some(rename.rename.to_string()),
             );
         }
         UseTree::Glob(_) => {
             let mut target = prefix.clone();
             target.push("*".into());
-            visit(target, None);
+            visit(
+                AliasTarget {
+                    segments: target,
+                    absolute,
+                },
+                None,
+            );
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                walk_use_tree(prefix, item, visit);
+                walk_use_tree(prefix, item, absolute, visit);
             }
         }
     }
 }
 
-#[derive(Default)]
-struct AliasCollector {
-    aliases: BTreeMap<String, Vec<String>>,
-}
-
-impl AliasCollector {
-    fn record(&mut self, target: Vec<String>, alias: Option<String>) {
-        let Some(alias) = alias else {
-            return;
-        };
-        if !target.is_empty() && target != [alias.as_str()] {
-            self.aliases.insert(alias, target);
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for AliasCollector {
-    fn visit_item(&mut self, item: &'ast Item) {
-        if !cfg_requires_test(item_attrs(item)) {
-            visit::visit_item(self, item);
-        }
-    }
-
-    fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        let mut prefix = Vec::new();
-        walk_use_tree(&mut prefix, &item.tree, &mut |target, alias| {
-            self.record(target, alias);
-        });
-    }
-
-    fn visit_item_extern_crate(&mut self, item: &'ast ItemExternCrate) {
-        self.record(
-            vec![item.ident.to_string()],
-            Some(
-                item.rename
-                    .as_ref()
-                    .map_or_else(|| item.ident.to_string(), |(_, rename)| rename.to_string()),
-            ),
-        );
-    }
-}
-
 struct SideEffectScanner {
-    aliases: BTreeMap<String, Vec<String>>,
+    alias_scopes: Vec<BTreeMap<String, AliasTarget>>,
     findings: Vec<String>,
 }
 
 impl SideEffectScanner {
     fn scan(source: &str) -> Result<Vec<String>, syn::Error> {
         let file = syn::parse_file(source)?;
-        let mut collector = AliasCollector::default();
-        collector.visit_file(&file);
         let mut scanner = Self {
-            aliases: collector.aliases,
+            alias_scopes: Vec::new(),
             findings: Vec::new(),
         };
         scanner.visit_file(&file);
         Ok(scanner.findings)
     }
 
-    fn expand_aliases(&self, segments: &[String]) -> Vec<String> {
+    fn collect_scope_aliases<'a>(
+        items: impl IntoIterator<Item = &'a Item>,
+    ) -> BTreeMap<String, AliasTarget> {
+        let mut aliases = BTreeMap::new();
+        for item in items {
+            if cfg_requires_test(item_attrs(item)) {
+                continue;
+            }
+            match item {
+                Item::Use(item) => {
+                    let mut prefix = Vec::new();
+                    walk_use_tree(
+                        &mut prefix,
+                        &item.tree,
+                        item.leading_colon.is_some(),
+                        &mut |target, alias| {
+                            let Some(alias) = alias else {
+                                return;
+                            };
+                            if !target.segments.is_empty() {
+                                aliases.insert(alias, target);
+                            }
+                        },
+                    );
+                }
+                Item::ExternCrate(item) => {
+                    let alias = item
+                        .rename
+                        .as_ref()
+                        .map_or_else(|| item.ident.to_string(), |(_, rename)| rename.to_string());
+                    let target = AliasTarget {
+                        segments: vec![item.ident.to_string()],
+                        absolute: true,
+                    };
+                    aliases.insert(alias, target);
+                }
+                _ => {}
+            }
+        }
+        aliases
+    }
+
+    fn with_alias_scope(
+        &mut self,
+        aliases: BTreeMap<String, AliasTarget>,
+        visit: impl FnOnce(&mut Self),
+    ) {
+        self.alias_scopes.push(aliases);
+        visit(self);
+        self.alias_scopes
+            .pop()
+            .expect("alias scope stack must balance");
+    }
+
+    fn lookup_alias(&self, name: &str) -> Option<&AliasTarget> {
+        self.alias_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+    }
+
+    fn expand_aliases(&self, segments: &[String], leading_colon: bool) -> (Vec<String>, bool) {
         let mut expanded = segments.to_vec();
+        if leading_colon {
+            return (expanded, false);
+        }
         let mut seen = BTreeSet::new();
+        let mut used_external_alias = false;
         while let Some(first) = expanded.first().cloned() {
             if !seen.insert(first.clone()) {
                 break;
             }
-            let Some(target) = self.aliases.get(&first) else {
+            let Some(target) = self.lookup_alias(&first) else {
                 break;
             };
-            let mut next = target.clone();
+            let mut next = target.segments.clone();
             next.extend_from_slice(&expanded[1..]);
+            if target.absolute {
+                used_external_alias = true;
+            }
             if next == expanded {
                 break;
             }
             expanded = next;
+            if target.absolute {
+                break;
+            }
         }
-        expanded
+        (expanded, used_external_alias)
     }
 
     fn check_path(&mut self, path: &SynPath) {
@@ -218,11 +267,11 @@ impl SideEffectScanner {
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect::<Vec<_>>();
-        self.check_segments(&segments, false);
+        self.check_segments(&segments, false, path.leading_colon.is_some());
     }
 
-    fn check_segments(&mut self, segments: &[String], external_import: bool) {
-        let expanded = self.expand_aliases(segments);
+    fn check_segments(&mut self, segments: &[String], external_import: bool, leading_colon: bool) {
+        let (expanded, used_external_alias) = self.expand_aliases(segments, leading_colon);
         let std_module = expanded.first().is_some_and(|segment| segment == "std")
             && expanded.get(1).is_some_and(|segment| {
                 matches!(
@@ -235,7 +284,7 @@ impl SideEffectScanner {
             && expanded.get(2).is_some_and(|segment| {
                 matches!(segment.as_str(), "SystemTime" | "Instant" | "UNIX_EPOCH")
             });
-        let entropy = (external_import || expanded.len() > 1)
+        let entropy = (external_import || leading_colon || used_external_alias)
             && expanded.first().is_some_and(|segment| {
                 matches!(
                     segment.as_str(),
@@ -248,11 +297,16 @@ impl SideEffectScanner {
         }
     }
 
-    fn check_use_tree(&mut self, tree: &UseTree) {
+    fn check_use_tree(&mut self, item: &ItemUse) {
         let mut prefix = Vec::new();
-        walk_use_tree(&mut prefix, tree, &mut |target, _| {
-            self.check_segments(&target, true);
-        });
+        walk_use_tree(
+            &mut prefix,
+            &item.tree,
+            item.leading_colon.is_some(),
+            &mut |target, _| {
+                self.check_segments(&target.segments, true, target.absolute);
+            },
+        );
     }
 
     fn check_macro(&mut self, mac: &Macro) {
@@ -268,10 +322,35 @@ impl SideEffectScanner {
 }
 
 impl<'ast> Visit<'ast> for SideEffectScanner {
+    fn visit_file(&mut self, file: &'ast File) {
+        let aliases = Self::collect_scope_aliases(&file.items);
+        self.with_alias_scope(aliases, |scanner| visit::visit_file(scanner, file));
+    }
+
     fn visit_item(&mut self, item: &'ast Item) {
         if !cfg_requires_test(item_attrs(item)) {
             visit::visit_item(self, item);
         }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if let Some((_, items)) = &item.content {
+            let aliases = Self::collect_scope_aliases(items);
+            self.with_alias_scope(aliases, |scanner| visit::visit_item_mod(scanner, item));
+        } else {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_block(&mut self, block: &'ast Block) {
+        let aliases = Self::collect_scope_aliases(block.stmts.iter().filter_map(|statement| {
+            if let Stmt::Item(item) = statement {
+                Some(item)
+            } else {
+                None
+            }
+        }));
+        self.with_alias_scope(aliases, |scanner| visit::visit_block(scanner, block));
     }
 
     fn visit_impl_item(&mut self, item: &'ast ImplItem) {
@@ -315,11 +394,11 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        self.check_use_tree(&item.tree);
+        self.check_use_tree(item);
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast ItemExternCrate) {
-        self.check_segments(&[item.ident.to_string()], true);
+        self.check_segments(&[item.ident.to_string()], true, true);
     }
 }
 
@@ -333,8 +412,72 @@ fn assert_rejected(source: &str, expected_fragment: &str) {
     );
 }
 
+fn assert_only_findings(source: &str, expected: &[&str]) {
+    let findings = SideEffectScanner::scan(source).expect("synthetic source must parse");
+    assert_eq!(
+        findings.into_iter().collect::<BTreeSet<_>>(),
+        expected
+            .iter()
+            .map(|finding| (*finding).to_owned())
+            .collect::<BTreeSet<_>>()
+    );
+}
+
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_only_findings(
+        r#"
+            fn load() { let _ = io::fs::read("x"); }
+            use std as io;
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            mod danger {
+                fn load() { let _ = io::fs::read("x"); }
+                use std as io;
+            }
+            mod safe {
+                use crate::safe_api as io;
+                fn call() { io::fs::allowed(); }
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            mod safe {
+                use crate::safe_api as io;
+                fn call() { io::fs::allowed(); }
+            }
+            mod danger {
+                fn load() { let _ = io::fs::read("x"); }
+                use std as io;
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            fn scoped() {
+                use crate::safe_api as io;
+                { let _ = io::fs::read("x"); use std as io; }
+                io::fs::allowed();
+            }
+        "#,
+        &["std::fs::read"],
+    );
+    assert_only_findings(
+        r#"
+            use crate::safe_api as std;
+            fn absolute_path() {
+                std::allowed();
+                let _ = ::std::fs::read("x");
+            }
+        "#,
+        &["std::fs::read"],
+    );
     assert_rejected(
         "use std as s; fn load() { let _ = s::fs::read(\"x\"); }",
         "std::fs",
@@ -349,7 +492,7 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
     );
     assert_rejected(
         "use rand as r; fn entropy() { let _ = r::thread_rng(); }",
-        "rand::thread_rng",
+        "rand",
     );
     assert_rejected(
         "use std::{fs as disk, env}; fn load() { let _ = disk::read(\"x\"); }",
@@ -439,6 +582,11 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
         use local_a as local_b;
         use local_b as local_a;
         fn alias_cycle_is_bounded() { let _ = local_a::Value; }
+        mod rand { pub fn deterministic() {} }
+        fn local_rand_is_allowed() { rand::deterministic(); }
+        #[cfg(test)]
+        use std as test_only_io;
+        fn test_alias_does_not_leak() { test_only_io::allowed(); }
     "#;
     assert_eq!(
         SideEffectScanner::scan(allowed).expect("allowed synthetic source must parse"),
