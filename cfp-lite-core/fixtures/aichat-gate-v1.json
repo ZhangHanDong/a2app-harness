@@ -1,0 +1,229 @@
+{
+  "schema": "aichat-gate-v1",
+  "manifest": {
+    "manifest_version": "1",
+    "actions": {
+      "inc": { "permission": "AutoExecutable" },
+      "agent.status": { "permission": "ReadOnly" },
+      "ask_ai": { "permission": "RequiresConfirmation" },
+      "fs.write": { "permission": "Forbidden" },
+      "host.confirm": { "permission": "AutoExecutable" },
+      "host.deny": { "permission": "AutoExecutable" }
+    }
+  },
+  "registry": [
+    "inc",
+    "agent.status",
+    "ask_ai",
+    "fs.write",
+    "host.confirm",
+    "host.deny"
+  ],
+  "principal": { "id": "transport:aichat" },
+  "scope": { "app_id": "app:aichat-agent2app" },
+  "cases": [
+    {
+      "id": "auto_no_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "inc", "payload": { "delta": 1 } }
+      ],
+      "expected": {
+        "decisions": ["Dispatch"],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": { "action": "inc", "payload": { "delta": 1 } },
+        "adapter": null
+      }
+    },
+    {
+      "id": "auto_preserves_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
+        { "op": "notify", "action": "inc", "payload": { "delta": 1 } }
+      ],
+      "expected": {
+        "decisions": ["Park", "Dispatch"],
+        "active_record": 0,
+        "record_statuses": ["Pending"],
+        "dispatch": { "action": "inc", "payload": { "delta": 1 } },
+        "adapter": null
+      }
+    },
+    {
+      "id": "readonly_no_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "agent.status", "payload": { "detail": true } }
+      ],
+      "expected": {
+        "decisions": ["Dispatch"],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": { "action": "agent.status", "payload": { "detail": true } },
+        "adapter": null
+      }
+    },
+    {
+      "id": "forbidden_no_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "fs.write", "payload": { "path": "/tmp/x" } }
+      ],
+      "expected": {
+        "decisions": ["Refuse:ActionForbidden"],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "forbidden_preserves_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
+        { "op": "notify", "action": "fs.write", "payload": { "path": "/tmp/x" } }
+      ],
+      "expected": {
+        "decisions": ["Park", "Refuse:ActionForbidden"],
+        "active_record": 0,
+        "record_statuses": ["Pending"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "unknown_no_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "not.in.registry", "payload": { "value": 1 } }
+      ],
+      "expected": {
+        "decisions": ["Refuse:UnknownAction"],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "unknown_preserves_pending",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
+        { "op": "notify", "action": "not.in.registry", "payload": { "value": 1 } }
+      ],
+      "expected": {
+        "decisions": ["Park", "Refuse:UnknownAction"],
+        "active_record": 0,
+        "record_statuses": ["Pending"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "park",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } }
+      ],
+      "expected": {
+        "decisions": ["Park"],
+        "active_record": 0,
+        "record_statuses": ["Pending"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "approve",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } },
+        { "op": "approve_active" }
+      ],
+      "expected": {
+        "decisions": ["Park", "Approved"],
+        "active_record": null,
+        "record_statuses": ["Approved"],
+        "dispatch": { "action": "ask_ai", "payload": { "question": "why" } },
+        "adapter": null
+      }
+    },
+    {
+      "id": "reject",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } },
+        { "op": "reject_active" }
+      ],
+      "expected": {
+        "decisions": ["Park", "Rejected"],
+        "active_record": null,
+        "record_statuses": ["Rejected"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "replace_different",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "second" } }
+      ],
+      "expected": {
+        "decisions": ["Park", "Park"],
+        "active_record": 1,
+        "record_statuses": ["Withdrawn", "Pending"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "replace_same",
+      "runner": "core",
+      "steps": [
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "same" } },
+        { "op": "notify", "action": "ask_ai", "payload": { "question": "same" } }
+      ],
+      "expected": {
+        "decisions": ["Park", "Park"],
+        "active_record": 1,
+        "record_statuses": ["Withdrawn", "Pending"],
+        "dispatch": null,
+        "adapter": null
+      }
+    },
+    {
+      "id": "confirm_without_pending",
+      "runner": "adapter",
+      "steps": [
+        { "op": "adapter_notify", "action": "host.confirm", "payload": {} }
+      ],
+      "expected": {
+        "decisions": [],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": null,
+        "adapter": { "kind": "Refuse", "success": false, "discarded": null }
+      }
+    },
+    {
+      "id": "deny_without_pending",
+      "runner": "adapter",
+      "steps": [
+        { "op": "adapter_notify", "action": "host.deny", "payload": {} }
+      ],
+      "expected": {
+        "decisions": [],
+        "active_record": null,
+        "record_statuses": [],
+        "dispatch": null,
+        "adapter": { "kind": "Discard", "success": true, "discarded": null }
+      }
+    }
+  ]
+}

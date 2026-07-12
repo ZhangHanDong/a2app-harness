@@ -1,4 +1,5 @@
 mod envelope;
+pub mod fixtures;
 mod gate;
 mod intent;
 mod legacy;
