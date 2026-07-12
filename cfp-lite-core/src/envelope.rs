@@ -7,8 +7,12 @@ pub enum ProtocolErrorCode {
     UnsupportedProtocolVersion,
     InvalidField,
     UnknownAction,
+    ActionForbidden,
     UnknownLegacyMessage,
     InvalidManifest,
+    ReviewNotFound,
+    ReviewBindingMismatch,
+    InvalidReviewTransition,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
