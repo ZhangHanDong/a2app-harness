@@ -1,9 +1,5 @@
 use cfp_lite_core::{ExecutionIntent, ProtocolErrorCode, canonical_json};
 
-fn blake3_hex(value: &str) -> String {
-    blake3::hash(value.as_bytes()).to_hex().to_string()
-}
-
 fn is_lower_hex_hash(value: &str) -> bool {
     value.len() == 64
         && value
@@ -13,22 +9,20 @@ fn is_lower_hex_hash(value: &str) -> bool {
 
 #[test]
 fn test_execution_intent_hash_is_canonical() {
+    const CANONICAL_PAYLOAD: &str = r#"{"a":{"x":null,"y":true},"z":[{"a":1,"b":2}]}"#;
+    const PAYLOAD_HASH: &str = "f8f727276d7f4b52fa9572a0f810eee59041cc55a690d89cc688dab4250d5fc1";
+    const INTENT_HASH: &str = "4b9240cd7d2ff8f7f0b07b341cb43af36bbac7e0efe6ac43296af45503df852a";
+
     let left_payload: serde_json::Value =
         serde_json::from_str(r#"{"z":[{"b":2,"a":1}],"a":{"y":true,"x":null}}"#).unwrap();
-    let right_payload: serde_json::Value =
-        serde_json::from_str(r#"{"a":{"x":null,"y":true},"z":[{"a":1,"b":2}]}"#).unwrap();
+    let right_payload: serde_json::Value = serde_json::from_str(CANONICAL_PAYLOAD).unwrap();
 
     let left = ExecutionIntent::try_new("agent.ask", left_payload.clone()).unwrap();
     let right = ExecutionIntent::try_new("agent.ask", right_payload).unwrap();
-    let expected_payload_hash = blake3_hex(&canonical_json(&left_payload));
-    let expected_intent_document = serde_json::json!({
-        "action": "agent.ask",
-        "payload_hash": expected_payload_hash,
-    });
-    let expected_intent_hash = blake3_hex(&canonical_json(&expected_intent_document));
 
-    assert_eq!(left.payload_hash(), expected_payload_hash);
-    assert_eq!(left.intent_hash(), expected_intent_hash);
+    assert_eq!(canonical_json(&left_payload), CANONICAL_PAYLOAD);
+    assert_eq!(left.payload_hash(), PAYLOAD_HASH);
+    assert_eq!(left.intent_hash(), INTENT_HASH);
     assert_eq!(left.payload_hash(), right.payload_hash());
     assert_eq!(left.intent_hash(), right.intent_hash());
     assert!(is_lower_hex_hash(left.payload_hash()));
