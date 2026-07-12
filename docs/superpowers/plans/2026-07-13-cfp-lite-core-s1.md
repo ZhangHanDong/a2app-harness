@@ -432,7 +432,8 @@ git commit -m "test(core): enforce cross-language CFP fixtures"
 ### Task 6: Contract lifecycle and S1 acceptance
 
 **Files:**
-- Modify only if evidence requires fixes within the contract boundaries.
+- Modify this plan to record the acceptance baseline; modify product code only if
+  lifecycle evidence requires a fix within the contract boundaries.
 
 **Interfaces:**
 - Consumes: all 14 bound scenarios.
@@ -442,21 +443,35 @@ git commit -m "test(core): enforce cross-language CFP fixtures"
 
 Run: `cargo fmt --all -- --check`
 
+The full-workspace format check is an audit of a known pre-existing baseline: it
+currently reports formatting differences in S1-forbidden `harness` and
+`makepad-host` runtime files. Record the exact files, but do not format or modify
+them as part of S1.
+
+Run: `cargo fmt -p cfp-lite-core -p shared -- --check`
+
 Run: `cargo test --workspace`
 
 Run: `npm --prefix .pi/extensions/makepad run test:cfp`
 
-Expected: all commands exit 0.
+Expected: the focused format check and both test commands exit 0. The full-workspace
+format audit may fail only for the documented pre-existing, S1-forbidden runtime
+files.
 
-- [ ] **Step 2: Run lifecycle with worktree boundaries and logs**
+- [ ] **Step 2: Run lifecycle with the explicit S1 implementation boundary and logs**
 
-Run: `agent-spec lifecycle specs/cfp-lite-core-s1.spec --code . --change-scope worktree --format json --run-log-dir /private/tmp/a2app-agent-spec-runs`
+Derive the implementation audit set with `git diff --name-only 627354c..<S1 implementation HEAD>`.
+Confirm every implementation path is allowed by the spec, exclude this plan from
+the spec change list, and pass every actual implementation path as a repeatable
+`--change` argument:
+
+Run: `agent-spec lifecycle specs/cfp-lite-core-s1.spec --code . <repeatable --change arguments> --format json --run-log-dir /private/tmp/a2app-agent-spec-runs`
 
 Expected: 14/14 pass, 0 fail, 0 skip, 0 uncertain.
 
 - [ ] **Step 3: Run repository guard and review summary**
 
-Run: `agent-spec guard --spec-dir specs --code . --change-scope worktree --min-score 0.7`
+Run: `agent-spec guard --spec-dir specs --code . <repeatable --change arguments> --min-score 0.7`
 
 Run: `agent-spec explain specs/cfp-lite-core-s1.spec --code . --format markdown`
 
@@ -468,10 +483,8 @@ Run: `agent-spec stamp specs/cfp-lite-core-s1.spec --code . --dry-run`
 
 Expected trailers include `Spec-Passing: true` and `Spec-Summary: 14/14 passed`.
 
-- [ ] **Step 5: Push S1 and start S2 authoring**
+- [ ] **Step 5: Hand off S1 for independent full review**
 
-```bash
-git push fork docs/cfp-crdt-evolution-plan
-```
-
-After the push, author `specs/cfp-lite-core-s2-gate-review.spec` before changing makepad-dev.
+Do not push from this task. The controller performs the independent full S1 review,
+pushes `docs/cfp-crdt-evolution-plan` only after that review is clean, and then
+authors `specs/cfp-lite-core-s2-gate-review.spec` before changing makepad-dev.
