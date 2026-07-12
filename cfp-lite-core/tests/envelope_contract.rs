@@ -35,6 +35,23 @@ fn test_envelope_unsupported_protocol_fixture_is_rejected() {
 }
 
 #[test]
+fn test_envelope_rejects_empty_identity_fields() {
+    for field in ["event_id", "request_id", "app_id"] {
+        let mut envelope = valid_envelope();
+        match field {
+            "event_id" => envelope.event_id.clear(),
+            "request_id" => envelope.request_id.clear(),
+            "app_id" => envelope.app_id.clear(),
+            _ => unreachable!(),
+        }
+
+        let error = envelope.validate().unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidField);
+        assert_eq!(error.field.as_deref(), Some(field));
+    }
+}
+
+#[test]
 fn test_envelope_validates_required_strings_in_field_order() {
     let mut envelope = valid_envelope();
     envelope.event_id.clear();
