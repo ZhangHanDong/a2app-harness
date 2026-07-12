@@ -4,16 +4,25 @@
     "manifest_version": "1",
     "actions": {
       "inc": { "permission": "AutoExecutable" },
-      "agent.status": { "permission": "ReadOnly" },
-      "ask_ai": { "permission": "RequiresConfirmation" },
-      "fs.write": { "permission": "Forbidden" },
+      "dec": { "permission": "AutoExecutable" },
+      "reset": { "permission": "AutoExecutable" },
+      "timer.*": { "permission": "AutoExecutable" },
       "host.confirm": { "permission": "AutoExecutable" },
-      "host.deny": { "permission": "AutoExecutable" }
+      "host.deny": { "permission": "AutoExecutable" },
+      "ask_ai": { "permission": "RequiresConfirmation" },
+      "fs.write": { "permission": "Forbidden" }
     }
   },
   "registry": [
     "inc",
-    "agent.status",
+    "dec",
+    "reset",
+    "timer.start",
+    "timer.pause",
+    "timer.toggle",
+    "timer.reset",
+    "timer.add_minute",
+    "timer.subtract_minute",
     "ask_ai",
     "fs.write",
     "host.confirm",
@@ -25,13 +34,17 @@
     {
       "id": "auto_no_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "inc", "payload": { "delta": 1 } }
       ],
       "expected": {
-        "decisions": ["Dispatch"],
+        "decisions": [
+          { "kind": "Dispatch", "permission": "AutoExecutable", "action": "inc" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": { "action": "inc", "payload": { "delta": 1 } },
         "adapter": null
       }
@@ -39,14 +52,30 @@
     {
       "id": "auto_preserves_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
         { "op": "notify", "action": "inc", "payload": { "delta": 1 } }
       ],
       "expected": {
-        "decisions": ["Park", "Dispatch"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b", "replaced_review_id": null },
+          { "kind": "Dispatch", "permission": "AutoExecutable", "action": "inc" }
+        ],
+        "active_review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
         "active_record": 0,
-        "record_statuses": ["Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
+            "intent_hash": "fb29b1d597fac951465bfccdc4a50f5e79d69e154d08b12622dc220936b6e7f0",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "first" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": { "action": "inc", "payload": { "delta": 1 } },
         "adapter": null
       }
@@ -54,13 +83,17 @@
     {
       "id": "readonly_no_pending",
       "runner": "core",
+      "profile": "synthetic_readonly",
       "steps": [
         { "op": "notify", "action": "agent.status", "payload": { "detail": true } }
       ],
       "expected": {
-        "decisions": ["Dispatch"],
+        "decisions": [
+          { "kind": "Dispatch", "permission": "ReadOnly", "action": "agent.status" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": { "action": "agent.status", "payload": { "detail": true } },
         "adapter": null
       }
@@ -68,13 +101,17 @@
     {
       "id": "forbidden_no_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "fs.write", "payload": { "path": "/tmp/x" } }
       ],
       "expected": {
-        "decisions": ["Refuse:ActionForbidden"],
+        "decisions": [
+          { "kind": "Refuse", "code": "ActionForbidden", "action": "fs.write" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": null,
         "adapter": null
       }
@@ -82,14 +119,30 @@
     {
       "id": "forbidden_preserves_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
         { "op": "notify", "action": "fs.write", "payload": { "path": "/tmp/x" } }
       ],
       "expected": {
-        "decisions": ["Park", "Refuse:ActionForbidden"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b", "replaced_review_id": null },
+          { "kind": "Refuse", "code": "ActionForbidden", "action": "fs.write" }
+        ],
+        "active_review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
         "active_record": 0,
-        "record_statuses": ["Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
+            "intent_hash": "fb29b1d597fac951465bfccdc4a50f5e79d69e154d08b12622dc220936b6e7f0",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "first" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -97,13 +150,17 @@
     {
       "id": "unknown_no_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "not.in.registry", "payload": { "value": 1 } }
       ],
       "expected": {
-        "decisions": ["Refuse:UnknownAction"],
+        "decisions": [
+          { "kind": "Refuse", "code": "UnknownAction", "action": "not.in.registry" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": null,
         "adapter": null
       }
@@ -111,14 +168,30 @@
     {
       "id": "unknown_preserves_pending",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
         { "op": "notify", "action": "not.in.registry", "payload": { "value": 1 } }
       ],
       "expected": {
-        "decisions": ["Park", "Refuse:UnknownAction"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b", "replaced_review_id": null },
+          { "kind": "Refuse", "code": "UnknownAction", "action": "not.in.registry" }
+        ],
+        "active_review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
         "active_record": 0,
-        "record_statuses": ["Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
+            "intent_hash": "fb29b1d597fac951465bfccdc4a50f5e79d69e154d08b12622dc220936b6e7f0",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "first" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -126,13 +199,28 @@
     {
       "id": "park",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } }
       ],
       "expected": {
-        "decisions": ["Park"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1", "replaced_review_id": null }
+        ],
+        "active_review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1",
         "active_record": 0,
-        "record_statuses": ["Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1",
+            "intent_hash": "b3c47f5b7a570631aa81c1da629dcb8fbb4b3c5ad110583c423ab8b196dc8286",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "why" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -140,14 +228,30 @@
     {
       "id": "approve",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } },
         { "op": "approve_active" }
       ],
       "expected": {
-        "decisions": ["Park", "Approved"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1", "replaced_review_id": null },
+          { "kind": "Approved", "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1", "action": "ask_ai" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": ["Approved"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1",
+            "intent_hash": "b3c47f5b7a570631aa81c1da629dcb8fbb4b3c5ad110583c423ab8b196dc8286",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "why" } },
+            "status": "Approved"
+          }
+        ],
         "dispatch": { "action": "ask_ai", "payload": { "question": "why" } },
         "adapter": null
       }
@@ -155,14 +259,30 @@
     {
       "id": "reject",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "why" } },
         { "op": "reject_active" }
       ],
       "expected": {
-        "decisions": ["Park", "Rejected"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1", "replaced_review_id": null },
+          { "kind": "Rejected", "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1" }
+        ],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": ["Rejected"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:ee8fe8d310d4b105119d496a023f80ff5512e105cb88623ccdffaf1461766fd1",
+            "intent_hash": "b3c47f5b7a570631aa81c1da629dcb8fbb4b3c5ad110583c423ab8b196dc8286",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "why" } },
+            "status": "Rejected"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -170,14 +290,40 @@
     {
       "id": "replace_different",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "first" } },
         { "op": "notify", "action": "ask_ai", "payload": { "question": "second" } }
       ],
       "expected": {
-        "decisions": ["Park", "Park"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b", "replaced_review_id": null },
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:29962050dfa8773b9e53063b2cd7354daa3bac59722e8cd2b247f61c82a43f01", "replaced_review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b" }
+        ],
+        "active_review_id": "review:29962050dfa8773b9e53063b2cd7354daa3bac59722e8cd2b247f61c82a43f01",
         "active_record": 1,
-        "record_statuses": ["Withdrawn", "Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:e4676e92464013923d7742859fad69493eea4eec3a776b3c62d4196a57ab170b",
+            "intent_hash": "fb29b1d597fac951465bfccdc4a50f5e79d69e154d08b12622dc220936b6e7f0",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "first" } },
+            "status": "Withdrawn"
+          },
+          {
+            "proposal_seq": 2,
+            "review_id": "review:29962050dfa8773b9e53063b2cd7354daa3bac59722e8cd2b247f61c82a43f01",
+            "intent_hash": "2ce4d6963d8f81d11448454aef66548a85ff295bb7790d53ee1a1f81b6301e09",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "second" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -185,14 +331,40 @@
     {
       "id": "replace_same",
       "runner": "core",
+      "profile": "aichat",
       "steps": [
         { "op": "notify", "action": "ask_ai", "payload": { "question": "same" } },
         { "op": "notify", "action": "ask_ai", "payload": { "question": "same" } }
       ],
       "expected": {
-        "decisions": ["Park", "Park"],
+        "decisions": [
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:bf577aa072a7d3ccf467fcf7ce7cc2b7dccadb7b9256f369dd0fe2151d838494", "replaced_review_id": null },
+          { "kind": "Park", "action": "ask_ai" },
+          { "kind": "Proposed", "review_id": "review:6c765bdbf45bb70834a17b3e987a75a814e88e12bfdfa920db58c9691991b57d", "replaced_review_id": "review:bf577aa072a7d3ccf467fcf7ce7cc2b7dccadb7b9256f369dd0fe2151d838494" }
+        ],
+        "active_review_id": "review:6c765bdbf45bb70834a17b3e987a75a814e88e12bfdfa920db58c9691991b57d",
         "active_record": 1,
-        "record_statuses": ["Withdrawn", "Pending"],
+        "records": [
+          {
+            "proposal_seq": 1,
+            "review_id": "review:bf577aa072a7d3ccf467fcf7ce7cc2b7dccadb7b9256f369dd0fe2151d838494",
+            "intent_hash": "88ab8a33168390f1bef1f1dbc336594401bf97a8386fabff57b7dedd28ec6efc",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "same" } },
+            "status": "Withdrawn"
+          },
+          {
+            "proposal_seq": 2,
+            "review_id": "review:6c765bdbf45bb70834a17b3e987a75a814e88e12bfdfa920db58c9691991b57d",
+            "intent_hash": "88ab8a33168390f1bef1f1dbc336594401bf97a8386fabff57b7dedd28ec6efc",
+            "principal": { "id": "transport:aichat" },
+            "scope": { "app_id": "app:aichat-agent2app" },
+            "intent": { "action": "ask_ai", "payload": { "question": "same" } },
+            "status": "Pending"
+          }
+        ],
         "dispatch": null,
         "adapter": null
       }
@@ -200,13 +372,15 @@
     {
       "id": "confirm_without_pending",
       "runner": "adapter",
+      "profile": "aichat",
       "steps": [
         { "op": "adapter_notify", "action": "host.confirm", "payload": {} }
       ],
       "expected": {
         "decisions": [],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": null,
         "adapter": { "kind": "Refuse", "success": false, "discarded": null }
       }
@@ -214,13 +388,15 @@
     {
       "id": "deny_without_pending",
       "runner": "adapter",
+      "profile": "aichat",
       "steps": [
         { "op": "adapter_notify", "action": "host.deny", "payload": {} }
       ],
       "expected": {
         "decisions": [],
+        "active_review_id": null,
         "active_record": null,
-        "record_statuses": [],
+        "records": [],
         "dispatch": null,
         "adapter": { "kind": "Discard", "success": true, "discarded": null }
       }
