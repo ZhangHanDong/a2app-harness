@@ -19,8 +19,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install agent-spec 0.6.0
-        run: cargo install agent-spec --version 0.6.0 --locked
+      - name: Install agent-spec 1.0.0
+        run: cargo install agent-spec --version 1.0.0 --locked
 
       - name: Test Rust workspace
         run: cargo test --workspace

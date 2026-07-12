@@ -6,7 +6,7 @@
 
 **Architecture:** `cfp-lite-core` owns only serializable protocol types and deterministic pure functions. `shared` keeps the existing Automerge-facing `AgentDoc` and re-exports the core under `shared::cfp_lite`; TypeScript consumes the same checked-in JSON fixtures but no runtime bridge behavior changes in S1.
 
-**Tech Stack:** Rust 2024, serde, serde_json, blake3, Node 24 type stripping, agent-spec 0.6.0.
+**Tech Stack:** Rust 2024, serde, serde_json, blake3, Node 24 type stripping, agent-spec 1.0.0.
 
 ## Global Constraints
 
@@ -242,7 +242,10 @@ git commit -m "feat(core): add canonical capability manifest"
 fn test_legacy_mapping_is_exhaustive() {
     assert_eq!(map_legacy_action("ai:init", None).unwrap(), "agent.session.init");
     assert_eq!(map_legacy_action("ai:ask", None).unwrap(), "agent.ask");
+    assert_eq!(map_legacy_action("launch", None).unwrap(), "app.launch");
+    assert_eq!(map_legacy_action("clear", None).unwrap(), "app.clear");
     assert_eq!(map_legacy_action("debug", Some("widget_snapshot")).unwrap(), "host.debug.widget_snapshot");
+    assert_eq!(map_legacy_action("send_streaming_end", None).unwrap(), "agent.response.completed");
     assert_eq!(map_legacy_action("unknown", None).unwrap_err().code, ProtocolErrorCode::UnknownLegacyMessage);
 }
 
@@ -402,10 +405,10 @@ Expected: failure because the `test:cfp` package script is absent.
 "test:cfp": "node --experimental-strip-types --test ./tests/cfp-lite-fixtures.test.ts"
 ```
 
-CI checks out the repository, installs stable Rust, Node 24, and `agent-spec 0.6.0`, then runs:
+CI checks out the repository, installs stable Rust, Node 24, and `agent-spec 1.0.0`, then runs:
 
 ```bash
-cargo install agent-spec --version 0.6.0 --locked
+cargo install agent-spec --version 1.0.0 --locked
 cargo test --workspace
 npm --prefix .pi/extensions/makepad run test:cfp
 agent-spec parse specs/cfp-lite-core-s1.spec
@@ -467,7 +470,8 @@ the spec change list, and pass every actual implementation path as a repeatable
 
 Run: `agent-spec lifecycle specs/cfp-lite-core-s1.spec --code . <repeatable --change arguments> --format json --run-log-dir /private/tmp/a2app-agent-spec-runs`
 
-Expected: 14/14 pass, 0 fail, 0 skip, 0 uncertain.
+Expected: the 14 authored business scenarios plus the synthetic boundary scenario
+pass: 15/15 pass, 0 fail, 0 skip, 0 uncertain.
 
 - [ ] **Step 3: Run repository guard and review summary**
 
@@ -475,13 +479,15 @@ Run: `agent-spec guard --spec-dir specs --code . <repeatable --change arguments>
 
 Run: `agent-spec explain specs/cfp-lite-core-s1.spec --code . --format markdown`
 
-Expected: guard passes and explain reports all scenarios verified.
+Expected: guard passes; explain reports the 14 authored scenarios as 14/14 verified.
 
 - [ ] **Step 4: Preview stamp and commit any verification-only adjustments**
 
 Run: `agent-spec stamp specs/cfp-lite-core-s1.spec --code . --dry-run`
 
 Expected trailers include `Spec-Passing: true` and `Spec-Summary: 14/14 passed`.
+Explain and stamp summarize authored business scenarios only; the lifecycle's
+synthetic boundary scenario is why its total is 15/15.
 
 - [ ] **Step 5: Hand off S1 for independent full review**
 

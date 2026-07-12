@@ -28,9 +28,15 @@ mod legacy_redaction {
             "agent.session.init"
         );
         assert_eq!(map_legacy_action("ai:ask", None).unwrap(), "agent.ask");
+        assert_eq!(map_legacy_action("launch", None).unwrap(), "app.launch");
+        assert_eq!(map_legacy_action("clear", None).unwrap(), "app.clear");
         assert_eq!(
             map_legacy_action("debug", Some("widget_snapshot")).unwrap(),
             "host.debug.widget_snapshot"
+        );
+        assert_eq!(
+            map_legacy_action("send_streaming_end", None).unwrap(),
+            "agent.response.completed"
         );
         assert_eq!(
             map_legacy_action("unknown", None).unwrap_err().code,
