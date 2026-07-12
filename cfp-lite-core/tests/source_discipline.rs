@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use syn::buffer::{Cursor, TokenBuffer};
 use syn::ext::IdentExt;
@@ -43,6 +43,31 @@ fn cfg_requires_test(attrs: &[Attribute]) -> bool {
                 .parse_args::<Meta>()
                 .is_ok_and(|meta| cfg_meta_requires_test(&meta))
     })
+}
+
+fn meta_is_path_override(meta: &Meta) -> bool {
+    let path = match meta {
+        Meta::Path(path) => path,
+        Meta::List(list) => &list.path,
+        Meta::NameValue(name_value) => &name_value.path,
+    };
+    if path_is_ident(path, "path") {
+        return true;
+    }
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    path_is_ident(&list.path, "cfg_attr")
+        && list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|items| items.iter().skip(1).any(meta_is_path_override))
+}
+
+fn module_has_path_override(module: &ItemMod) -> bool {
+    module
+        .attrs
+        .iter()
+        .any(|attribute| meta_is_path_override(&attribute.meta))
 }
 
 fn item_attrs(item: &Item) -> &[Attribute] {
@@ -241,7 +266,11 @@ impl SideEffectScanner {
             if cfg_requires_test(item_attrs(item)) {
                 continue;
             }
-            if let Item::Mod(module) = item {
+            if let Item::Mod(module) = item
+                && module.content.is_some()
+                && !module_has_path_override(module)
+                && ident_text(&module.ident) != "fixtures"
+            {
                 modules.insert(ident_text(&module.ident));
                 if let Some((_, nested)) = &module.content {
                     Self::collect_inline_modules(nested, modules);
@@ -259,7 +288,6 @@ impl SideEffectScanner {
                 Item::Const(item) => Some(&item.ident),
                 Item::Enum(item) => Some(&item.ident),
                 Item::Fn(item) => Some(&item.sig.ident),
-                Item::Mod(item) => Some(&item.ident),
                 Item::Static(item) => Some(&item.ident),
                 Item::Struct(item) => Some(&item.ident),
                 Item::Trait(item) => Some(&item.ident),
@@ -272,7 +300,9 @@ impl SideEffectScanner {
                 symbols.insert(ident_text(ident));
             }
             if let Item::Mod(module) = item
+                && !module_has_path_override(module)
                 && let Some((_, nested)) = &module.content
+                && ident_text(&module.ident) != "fixtures"
             {
                 Self::collect_declared_symbols(nested, symbols);
             }
@@ -832,44 +862,187 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
     );
 }
 
-fn scan_source_set(sources: &[(&str, &str)]) -> Vec<String> {
-    let modules = sources
-        .iter()
-        .filter_map(|(name, _)| Path::new(name).file_stem())
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .collect::<BTreeSet<_>>();
-    let mut symbols = BTreeSet::new();
-    for (name, source) in sources {
-        let file = syn::parse_file(source)
-            .unwrap_or_else(|error| panic!("synthetic source {name} must parse: {error}"));
-        SideEffectScanner::collect_declared_symbols(&file.items, &mut symbols);
-    }
-    sources
-        .iter()
-        .flat_map(|(name, source)| {
-            SideEffectScanner::scan_with_boundary(source, &modules, &symbols)
-                .unwrap_or_else(|error| panic!("synthetic source {name} must parse: {error}"))
-        })
-        .collect()
+#[derive(Clone, Debug)]
+struct SourceUnit {
+    path: PathBuf,
+    source: String,
 }
 
-fn production_sources() -> Vec<(String, String)> {
-    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = fs::read_dir(&source_dir)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source_dir.display()))
-        .map(|entry| {
-            entry
-                .expect("source directory entry must be readable")
-                .path()
-        })
-        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-        .collect::<Vec<_>>();
-    paths.sort();
+impl SourceUnit {
+    fn new(path: impl Into<PathBuf>, source: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: source.into(),
+        }
+    }
+}
 
+fn module_search_base(source_path: &Path) -> PathBuf {
+    let parent = source_path.parent().unwrap_or_else(|| Path::new(""));
+    match source_path.file_name().and_then(|name| name.to_str()) {
+        Some("lib.rs" | "main.rs" | "mod.rs") => parent.to_path_buf(),
+        _ => parent.join(
+            source_path
+                .file_stem()
+                .expect("Rust source path must have a file stem"),
+        ),
+    }
+}
+
+fn discover_modules_in_items(
+    items: &[Item],
+    source_path: &Path,
+    search_base: &Path,
+    scanned_paths: &BTreeSet<PathBuf>,
+    modules: &mut BTreeSet<String>,
+    findings: &mut Vec<String>,
+) {
+    for item in items {
+        let Item::Mod(module) = item else {
+            continue;
+        };
+        let name = ident_text(&module.ident);
+        if module_has_path_override(module) {
+            findings.push(format!("{}: #[path] module {name}", source_path.display()));
+            continue;
+        }
+        if cfg_requires_test(item_attrs(item)) {
+            continue;
+        }
+
+        if let Some((_, nested)) = &module.content {
+            if name == "fixtures" {
+                findings.push(format!(
+                    "{}: reserved module fixtures",
+                    source_path.display()
+                ));
+                continue;
+            }
+            modules.insert(name.clone());
+            discover_modules_in_items(
+                nested,
+                source_path,
+                &search_base.join(&name),
+                scanned_paths,
+                modules,
+                findings,
+            );
+            continue;
+        }
+
+        let canonical_fixture = source_path == Path::new("lib.rs")
+            && search_base.as_os_str().is_empty()
+            && name == "fixtures";
+        if canonical_fixture {
+            continue;
+        }
+
+        let candidates = [
+            search_base.join(format!("{name}.rs")),
+            search_base.join(&name).join("mod.rs"),
+        ];
+        let resolved = candidates
+            .iter()
+            .filter(|candidate| scanned_paths.contains(*candidate))
+            .collect::<Vec<_>>();
+        if resolved.len() == 1 {
+            modules.insert(name);
+        } else {
+            findings.push(format!(
+                "{}: unresolved module {name} (expected {} or {})",
+                source_path.display(),
+                candidates[0].display(),
+                candidates[1].display()
+            ));
+        }
+    }
+}
+
+fn source_boundary(sources: &[SourceUnit]) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
+    let scanned_paths = sources
+        .iter()
+        .map(|unit| unit.path.clone())
+        .collect::<BTreeSet<_>>();
+    let mut modules = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    let mut findings = Vec::new();
+    for unit in sources {
+        let file = syn::parse_file(&unit.source).unwrap_or_else(|error| {
+            panic!(
+                "source {} must parse before purity scanning: {error}",
+                unit.path.display()
+            )
+        });
+        SideEffectScanner::collect_declared_symbols(&file.items, &mut symbols);
+        discover_modules_in_items(
+            &file.items,
+            &unit.path,
+            &module_search_base(&unit.path),
+            &scanned_paths,
+            &mut modules,
+            &mut findings,
+        );
+    }
+    (modules, symbols, findings)
+}
+
+fn scan_source_set(sources: &[SourceUnit]) -> Vec<String> {
+    let (modules, symbols, mut findings) = source_boundary(sources);
+    for unit in sources {
+        let unit_findings = SideEffectScanner::scan_with_boundary(&unit.source, &modules, &symbols)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "source {} must parse before purity scanning: {error}",
+                    unit.path.display()
+                )
+            });
+        findings.extend(
+            unit_findings
+                .into_iter()
+                .map(|finding| format!("{}: {finding}", unit.path.display())),
+        );
+    }
+    findings
+}
+
+fn rust_source_paths(root: &Path) -> Vec<PathBuf> {
+    fn recurse(directory: &Path, paths: &mut Vec<PathBuf>) {
+        let entries = fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()));
+        for entry in entries {
+            let entry = entry.expect("source directory entry must be readable");
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|error| panic!("failed to inspect {:?}: {error}", entry.path()));
+            if file_type.is_dir() {
+                recurse(&entry.path(), paths);
+            } else if file_type.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "rs")
+            {
+                paths.push(entry.path());
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    recurse(root, &mut paths);
+    paths.sort();
+    paths
+}
+
+fn production_sources() -> Vec<SourceUnit> {
+    let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let paths = rust_source_paths(&source_dir);
     let discovered = paths
         .iter()
-        .filter_map(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|path| {
+            path.strip_prefix(&source_dir)
+                .expect("discovered source must be below src")
+                .to_path_buf()
+        })
         .collect::<BTreeSet<_>>();
     let expected = [
         "envelope.rs",
@@ -883,29 +1056,41 @@ fn production_sources() -> Vec<(String, String)> {
     ];
     for module in expected {
         assert!(
-            discovered.contains(module),
+            discovered.contains(Path::new(module)),
             "purity gate source discovery must include {module}; got {discovered:?}"
         );
     }
+    let canonical_fixture = Path::new("fixtures.rs");
     assert!(
-        discovered.contains("fixtures.rs"),
+        discovered.contains(canonical_fixture),
         "the sole excluded read-only embed module must remain explicit"
     );
 
-    paths
+    let sources = paths
         .into_iter()
-        .filter(|path| path.file_name().is_some_and(|name| name != "fixtures.rs"))
         .map(|path| {
-            let name = path
-                .file_name()
-                .expect("Rust source path must have a file name")
-                .to_string_lossy()
-                .into_owned();
+            let logical_path = path
+                .strip_prefix(&source_dir)
+                .expect("discovered source must be below src")
+                .to_path_buf();
+            (logical_path, path)
+        })
+        .filter(|(logical_path, _)| logical_path != canonical_fixture)
+        .map(|(logical_path, path)| {
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-            (name, source)
+            SourceUnit::new(logical_path, source)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    assert!(
+        sources.len() >= expected.len(),
+        "the production scan must include at least the eight known modules"
+    );
+    assert!(
+        sources.iter().all(|unit| unit.path != canonical_fixture),
+        "canonical src/fixtures.rs must be the sole excluded source"
+    );
+    sources
 }
 
 #[test]
@@ -967,20 +1152,98 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
         "#,
         &[],
     );
-    let unscanned_module_findings =
-        scan_source_set(&[("lib.rs", r#"fn bad() { crate::unscanned::mutate(); }"#)]);
+    let unscanned_module_findings = scan_source_set(&[SourceUnit::new(
+        "lib.rs",
+        r#"fn bad() { crate::unscanned::mutate(); }"#,
+    )]);
     assert!(
         unscanned_module_findings
             .iter()
             .any(|finding| finding.contains("crate::unscanned")),
         "an internal-looking path must still target scanned code: {unscanned_module_findings:?}"
     );
+    let path_override_findings = scan_source_set(&[
+        SourceUnit::new(
+            "lib.rs",
+            r#"#[path = "hidden/side.rs"] mod helper; fn run() { helper::pure(); }"#,
+        ),
+        SourceUnit::new("hidden/side.rs", "pub fn pure() {}"),
+    ]);
+    assert!(
+        path_override_findings
+            .iter()
+            .any(|finding| finding.contains("#[path]")),
+        "path-overridden modules must fail closed: {path_override_findings:?}"
+    );
+    for source in [
+        r#"#[r#path = "hidden/side.rs"] mod helper;"#,
+        r#"#[cfg_attr(feature = "hidden", path = "hidden/side.rs")] mod helper;"#,
+        r#"#[cfg_attr(test, r#path = "hidden/side.rs")] mod helper;"#,
+    ] {
+        let findings = scan_source_set(&[SourceUnit::new("lib.rs", source)]);
+        assert!(
+            findings.iter().any(|finding| finding.contains("#[path]")),
+            "raw or conditional path overrides must fail closed: {findings:?}"
+        );
+    }
+    let unresolved_nested_findings = scan_source_set(&[SourceUnit::new(
+        "lib.rs",
+        r#"mod parent { mod helper; fn run() { helper::pure(); } }"#,
+    )]);
+    assert!(
+        unresolved_nested_findings
+            .iter()
+            .any(|finding| finding.contains("unresolved module")),
+        "contentless modules must resolve to scanned source: {unresolved_nested_findings:?}"
+    );
+    let misplaced_module_findings = scan_source_set(&[
+        SourceUnit::new("lib.rs", "mod helper;"),
+        SourceUnit::new("hidden/helper.rs", "pub fn pure() {}"),
+    ]);
+    assert!(
+        misplaced_module_findings
+            .iter()
+            .any(|finding| finding.contains("unresolved module helper")),
+        "a matching file stem at the wrong logical path must not satisfy mod resolution: {misplaced_module_findings:?}"
+    );
+    assert!(
+        scan_source_set(&[
+            SourceUnit::new("lib.rs", "mod directory; fn run() { directory::pure(); }"),
+            SourceUnit::new("directory/mod.rs", "pub fn pure() {}"),
+        ])
+        .is_empty(),
+        "the default x/mod.rs module form must resolve when scanned"
+    );
+    let unqualified_fixtures_findings = scan_source_set(&[SourceUnit::new(
+        "lib.rs",
+        r#"pub mod fixtures; fn bad() { fixtures::fixture_text(); }"#,
+    )]);
+    assert!(
+        unqualified_fixtures_findings
+            .iter()
+            .any(|finding| finding.contains("fixtures::fixture_text")),
+        "the excluded fixture module must not become an allowed symbol: {unqualified_fixtures_findings:?}"
+    );
+    assert!(
+        scan_source_set(&[SourceUnit::new("lib.rs", "pub mod fixtures; fn pure() {}")]).is_empty(),
+        "the canonical fixture declaration itself must remain allowed"
+    );
+    let test_only_path_override = scan_source_set(&[SourceUnit::new(
+        "lib.rs",
+        r#"#[cfg(test)] #[path = "hidden/test.rs"] mod helper; fn pure() {}"#,
+    )]);
+    assert!(
+        test_only_path_override
+            .iter()
+            .any(|finding| finding.contains("#[path]")),
+        "all path-overridden modules must fail closed, including cfg-test declarations: {test_only_path_override:?}"
+    );
     let hidden_helper_findings = scan_source_set(&[
-        (
+        SourceUnit::new(
             "lib.rs",
             r#"mod helper; fn bad() { crate::helper::hidden(); }"#,
         ),
-        (
+        SourceUnit::new(
             "helper.rs",
             r#"pub fn hidden() { let _ = std::path::Path::new("x").exists(); }"#,
         ),
@@ -991,13 +1254,68 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
             .any(|finding| finding.contains("std::path::Path")),
         "a side effect hidden in another scanned module must be rejected: {hidden_helper_findings:?}"
     );
+    let nested_hidden_helper_findings = scan_source_set(&[
+        SourceUnit::new("lib.rs", "mod parent; fn run() { crate::parent::run(); }"),
+        SourceUnit::new(
+            "parent.rs",
+            "mod helper; pub fn run() { helper::hidden(); }",
+        ),
+        SourceUnit::new(
+            "parent/helper.rs",
+            r#"pub fn hidden() { let _ = std::path::Path::new("x").exists(); }"#,
+        ),
+    ]);
+    assert!(
+        nested_hidden_helper_findings
+            .iter()
+            .any(|finding| finding.contains("std::path::Path")),
+        "nested resolved modules must also be scanned: {nested_hidden_helper_findings:?}"
+    );
     assert!(
         scan_source_set(&[
-            (
+            SourceUnit::new("lib.rs", "mod parent; fn run() { crate::parent::run(); }"),
+            SourceUnit::new("parent.rs", "mod helper; pub fn run() { helper::pure(); }",),
+            SourceUnit::new("parent/helper.rs", "pub fn pure() {}"),
+        ])
+        .is_empty(),
+        "nested modules resolved by Rust's default paths must remain usable"
+    );
+    let recursive_fixture =
+        std::env::temp_dir().join(format!("cfp-lite-source-discovery-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&recursive_fixture);
+    fs::create_dir_all(recursive_fixture.join("nested/deeper"))
+        .expect("recursive discovery fixture directory must be created");
+    fs::write(recursive_fixture.join("root.rs"), "fn root() {}")
+        .expect("root discovery fixture must be written");
+    fs::write(
+        recursive_fixture.join("nested/deeper/future.rs"),
+        "fn future() {}",
+    )
+    .expect("nested discovery fixture must be written");
+    let recursively_discovered = rust_source_paths(&recursive_fixture)
+        .into_iter()
+        .map(|path| {
+            path.strip_prefix(&recursive_fixture)
+                .expect("fixture source must remain below fixture root")
+                .to_path_buf()
+        })
+        .collect::<BTreeSet<_>>();
+    fs::remove_dir_all(&recursive_fixture).expect("recursive discovery fixture must be removed");
+    assert_eq!(
+        recursively_discovered,
+        BTreeSet::from([
+            PathBuf::from("nested/deeper/future.rs"),
+            PathBuf::from("root.rs"),
+        ]),
+        "future nested Rust sources must enter the recursive scan automatically"
+    );
+    assert!(
+        scan_source_set(&[
+            SourceUnit::new(
                 "lib.rs",
                 r#"mod helper; fn run() { let _ = helper::canonical_json("null"); }"#,
             ),
-            (
+            SourceUnit::new(
                 "helper.rs",
                 r#"
                     use serde::{Deserialize, Serialize};
@@ -1354,27 +1672,9 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
     );
 
     let sources = production_sources();
-    let production_modules = sources
-        .iter()
-        .filter_map(|(name, _)| Path::new(name).file_stem())
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .collect::<BTreeSet<_>>();
-    let mut production_symbols = BTreeSet::new();
-    for (module, source) in &sources {
-        let file = syn::parse_file(source)
-            .unwrap_or_else(|error| panic!("failed to parse {module}: {error}"));
-        SideEffectScanner::collect_declared_symbols(&file.items, &mut production_symbols);
-    }
-    for (module, source) in sources {
-        assert_eq!(
-            SideEffectScanner::scan_with_boundary(
-                &source,
-                &production_modules,
-                &production_symbols,
-            )
-            .unwrap_or_else(|error| panic!("failed to parse {module}: {error}")),
-            Vec::<String>::new(),
-            "{module} must remain pure and deterministic"
-        );
-    }
+    assert_eq!(
+        scan_source_set(&sources),
+        Vec::<String>::new(),
+        "every recursively discovered production source must remain pure and deterministic"
+    );
 }
