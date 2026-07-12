@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use syn::buffer::{Cursor, TokenBuffer};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, Field, File, ForeignItem, ImplItem, Item, ItemExternCrate, ItemMod, ItemUse,
-    Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree, Variant,
+    Attribute, Block, Field, File, ForeignItem, ImplItem, Item, ItemExternCrate, ItemMacro,
+    ItemMod, ItemUse, Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree, Variant,
 };
 
 fn cfg_meta_requires_test(meta: &Meta) -> bool {
@@ -446,15 +447,101 @@ impl SideEffectScanner {
         );
     }
 
-    fn check_macro(&mut self, mac: &Macro) {
-        let name = mac
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string());
-        if matches!(name.as_deref(), Some("env" | "option_env")) {
-            self.findings.push(format!("{}!", name.unwrap()));
+    fn consume_punct<'a>(cursor: Cursor<'a>, expected: char) -> Option<Cursor<'a>> {
+        let (punct, rest) = cursor.punct()?;
+        (punct.as_char() == expected).then_some(rest)
+    }
+
+    fn consume_double_colon<'a>(cursor: Cursor<'a>) -> Option<Cursor<'a>> {
+        let rest = Self::consume_punct(cursor, ':')?;
+        Self::consume_punct(rest, ':')
+    }
+
+    fn token_path<'a>(cursor: Cursor<'a>) -> Option<(Vec<String>, bool, Cursor<'a>)> {
+        let (leading_colon, cursor) = if let Some(rest) = Self::consume_double_colon(cursor) {
+            (true, rest)
+        } else {
+            (false, cursor)
+        };
+        let (first, mut rest) = cursor.ident()?;
+        let mut segments = vec![first.to_string()];
+        while let Some(after_colons) = Self::consume_double_colon(rest) {
+            let Some((ident, after_ident)) = after_colons.ident() else {
+                break;
+            };
+            segments.push(ident.to_string());
+            rest = after_ident;
         }
+        Some((segments, leading_colon, rest))
+    }
+
+    fn reject_macro_name(&mut self, name: &str) {
+        if matches!(
+            name,
+            "env" | "option_env" | "include" | "include_bytes" | "include_str" | "macro_rules"
+        ) {
+            self.findings.push(format!("{name}!"));
+        }
+    }
+
+    fn scan_macro_cursor(&mut self, mut cursor: Cursor<'_>, definition: bool) {
+        while !cursor.eof() {
+            if let Some((inside, _, _, rest)) = cursor.any_group() {
+                self.scan_macro_cursor(inside, definition);
+                cursor = rest;
+                continue;
+            }
+
+            if let Some((segments, leading_colon, after_path)) = Self::token_path(cursor) {
+                if !definition && segments.first().is_some_and(|segment| segment == "use") {
+                    self.findings.push("macro-token:use".into());
+                }
+                if !definition
+                    && segments.first().is_some_and(|segment| segment == "extern")
+                    && after_path
+                        .ident()
+                        .is_some_and(|(ident, _)| ident == "crate")
+                {
+                    self.findings.push("macro-token:extern crate".into());
+                }
+
+                if leading_colon || segments.len() > 1 {
+                    self.check_segments(&segments, false, leading_colon);
+                }
+
+                if let Some(after_bang) = Self::consume_punct(after_path, '!') {
+                    if let Some(name) = segments.last() {
+                        self.reject_macro_name(name);
+                    }
+                    if let Some((inside, _, _, rest)) = after_bang.any_group() {
+                        self.scan_macro_cursor(inside, definition);
+                        cursor = rest;
+                    } else {
+                        cursor = after_bang;
+                    }
+                } else {
+                    cursor = after_path;
+                }
+                continue;
+            }
+
+            if let Some((_, _, _, rest)) = cursor.any_group() {
+                cursor = rest;
+            } else if let Some((_, rest)) = cursor.token_tree() {
+                cursor = rest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn inspect_macro(&mut self, mac: &Macro, definition: bool) {
+        self.check_path(&mac.path);
+        if let Some(name) = mac.path.segments.last() {
+            self.reject_macro_name(&name.ident.to_string());
+        }
+        let tokens = TokenBuffer::new2(mac.tokens.clone());
+        self.scan_macro_cursor(tokens.begin(), definition);
     }
 }
 
@@ -532,8 +619,11 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
-        self.check_macro(mac);
-        visit::visit_macro(self, mac);
+        self.inspect_macro(mac, false);
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
+        self.inspect_macro(&item.mac, item.mac.path.is_ident("macro_rules"));
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -568,6 +658,46 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
 
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_rejected(
+        r#"fn bad() { serde_json::json!({"x": std::fs::read("x")}); }"#,
+        "std::fs::read",
+    );
+    assert_rejected(
+        r#"use std as io; fn bad() { serde_json::json!({"x": io::fs::read("x")}); }"#,
+        "std::fs::read",
+    );
+    assert_rejected(
+        r#"fn bad() { serde_json::json!({"x": env!("HOME")}); }"#,
+        "env!",
+    );
+    assert_rejected(
+        r#"macro_rules! generated { () => { use std as io; io::fs::read("x"); } }"#,
+        "macro_rules!",
+    );
+    assert_rejected(
+        r#"fn bad() { generator!({ use std as io; io::fs::read("x"); }); }"#,
+        "macro-token:use",
+    );
+    assert_rejected(
+        r#"fn bad() { generator!({ extern crate std as io; io::fs::read("x"); }); }"#,
+        "macro-token:extern crate",
+    );
+    assert_rejected(r#"const X: () = include!("x.rs");"#, "include!");
+    assert_rejected(
+        r#"const X: &[u8] = include_bytes!("x.bin");"#,
+        "include_bytes!",
+    );
+    assert_rejected(r#"const X: &str = include_str!("x.txt");"#, "include_str!");
+    assert_only_findings(
+        r#"
+            fn allowed(local: i32) {
+                serde_json::json!({"text": "std::fs::read", "local": local});
+                serde_json::json!({"map": std::collections::BTreeMap::<String, String>::new()});
+                format!("std::fs::read({})", local);
+            }
+        "#,
+        &[],
+    );
     assert_only_findings(
         r#"
             use std as io;
