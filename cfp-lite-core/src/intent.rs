@@ -80,6 +80,11 @@ impl ExecutionIntent {
 
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_intent_hash_for_test(&mut self) {
+        self.intent_hash = "corrupt".into();
+    }
 }
 
 fn hash_canonical_json(value: &serde_json::Value) -> String {
