@@ -425,7 +425,7 @@ impl SideEffectScanner {
             && expanded.get(1).is_some_and(|segment| {
                 matches!(
                     segment.as_str(),
-                    "fs" | "env" | "net" | "thread" | "process"
+                    "fs" | "env" | "io" | "net" | "thread" | "process"
                 )
             });
         let clock = expanded.first().is_some_and(|segment| segment == "std")
@@ -489,7 +489,17 @@ impl SideEffectScanner {
     fn reject_macro_name(&mut self, name: &str) {
         if matches!(
             name,
-            "env" | "option_env" | "include" | "include_bytes" | "include_str" | "macro_rules"
+            "env"
+                | "option_env"
+                | "include"
+                | "include_bytes"
+                | "include_str"
+                | "macro_rules"
+                | "print"
+                | "println"
+                | "eprint"
+                | "eprintln"
+                | "dbg"
         ) {
             self.findings.push(format!("{name}!"));
         }
@@ -669,6 +679,21 @@ fn assert_only_findings(source: &str, expected: &[&str]) {
 
 #[test]
 fn test_gate_review_sources_exclude_side_effect_apis() {
+    assert_rejected(
+        r#"fn bad() { let _ = std::io::stdin(); }"#,
+        "std::io::stdin",
+    );
+    assert_rejected(
+        r#"use std::io as io; fn bad() { let _ = io::stdout(); }"#,
+        "std::io::stdout",
+    );
+    assert_rejected(r#"fn bad() { println!("x"); }"#, "println!");
+    assert_rejected(r#"fn bad() { eprintln!("x"); }"#, "eprintln!");
+    assert_rejected(r#"fn bad() { serde_json::json!({"x": dbg!(1)}); }"#, "dbg!");
+    assert_rejected(
+        r#"fn bad() { serde_json::json!({"x": r#print!("x")}); }"#,
+        "print!",
+    );
     assert_rejected(
         r#"fn bad() { let _ = r#std::fs::read("x"); }"#,
         "std::fs::read",
