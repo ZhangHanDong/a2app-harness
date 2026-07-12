@@ -43,11 +43,12 @@ tags: [cfp-lite, protocol, core, p0]
 ## 边界
 
 ### 允许修改
-- Cargo.toml
-- Cargo.lock
+- ./Cargo.toml
+- ./Cargo.lock
 - cfp-lite-core/**
 - shared/Cargo.toml
 - shared/src/lib.rs
+- shared/tests/**
 - .pi/extensions/makepad/package.json
 - .pi/extensions/makepad/tests/**
 - .github/workflows/**
