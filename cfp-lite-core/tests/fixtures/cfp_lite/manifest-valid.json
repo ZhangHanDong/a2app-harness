@@ -1,0 +1,14 @@
+{
+  "manifest_version": "1",
+  "actions": {
+    "agent.ask": {
+      "permission": "RequiresConfirmation"
+    },
+    "timer.*": {
+      "permission": "ReadOnly"
+    },
+    "timer.admin.stop": {
+      "permission": "Forbidden"
+    }
+  }
+}
