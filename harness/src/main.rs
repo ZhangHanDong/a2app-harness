@@ -1734,6 +1734,32 @@ fn legacy_agent_command(
     }))
 }
 
+fn rebuild_legacy_pi_context(
+    binding: &GateBindingV1,
+) -> Result<Option<PiDeliveryContext>, execution::ExecutionFailure> {
+    if binding.principal().id != "transport:legacy-runtime-doc" {
+        return Ok(None);
+    }
+    let response = match binding.intent().action() {
+        "agent.ask" => format!("ai:ask:{}", payload_string(binding, "message")?),
+        "agent.session.init" => {
+            format!("ai:init:{}", payload_string(binding, "system_prompt")?)
+        }
+        _ => return Ok(None),
+    };
+    let external_source_event_id = binding.source_event_id().to_owned();
+    let body = serde_json::to_string(&HarnessToPiMsg::UserResponse {
+        app_id: binding.scope().app_id.clone(),
+        response,
+        source_event_id: external_source_event_id.clone(),
+    })
+    .map_err(|_| execution::ExecutionFailure::new("legacy-pi-context-encode"))?;
+    Ok(Some(PiDeliveryContext {
+        external_source_event_id,
+        body,
+    }))
+}
+
 fn work_identity(
     work: &execution::ExecutionWork,
 ) -> Result<(String, GateBindingV1), execution::ExecutionFailure> {
@@ -2312,6 +2338,8 @@ async fn execute_pi_agent_delivery(
         let (linked, body, external_source_event_id) = if let Some(entry) = linked_entry {
             (true, entry.body, entry.event_id)
         } else if let Some(context) = context {
+            (false, context.body, context.external_source_event_id)
+        } else if let Some(context) = rebuild_legacy_pi_context(binding)? {
             (false, context.body, context.external_source_event_id)
         } else {
             return Err(execution::ExecutionFailure::new(
@@ -3214,6 +3242,251 @@ mod tests {
         agent.authority_head = None;
         agent.gate_execution_views.clear();
         agent
+    }
+
+    fn shadow_binding(command: capability::CommandIntent) -> GateBindingV1 {
+        let runtime =
+            capability::CapabilityRuntime::from_parts("shadow", capability::BUILTIN_MANIFEST_JSON)
+                .unwrap();
+        match runtime.plan(command).unwrap() {
+            capability::GatePlan::Persist { binding, .. } => binding,
+            other => panic!("expected a durable Shadow binding, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rebuild_legacy_pi_context_from_durable_binding_is_narrow_and_exact() {
+        for (source, response, action, field, value) in [
+            (
+                "legacy-runtime-doc:restart-ask",
+                "ai:ask:hello",
+                "agent.ask",
+                "message",
+                "hello",
+            ),
+            (
+                "legacy-runtime-doc:restart-init",
+                "ai:init:be concise",
+                "agent.session.init",
+                "system_prompt",
+                "be concise",
+            ),
+        ] {
+            let binding = shadow_binding(test_command_intent(
+                source,
+                "app:legacy-restart",
+                "transport:legacy-runtime-doc",
+                action,
+                serde_json::json!({field:value}),
+            ));
+            let context = rebuild_legacy_pi_context(&binding)
+                .unwrap()
+                .expect("exact durable legacy binding must rebuild without process-local context");
+            assert_eq!(context.external_source_event_id, source);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&context.body).unwrap(),
+                serde_json::json!({
+                    "type":"user_response",
+                    "app_id":"app:legacy-restart",
+                    "response":response,
+                    "source_event_id":source,
+                })
+            );
+        }
+
+        let nonlegacy = shadow_binding(test_command_intent(
+            "host:missing-linked-context",
+            "app:legacy-restart",
+            "transport:makepad-host:restart",
+            "agent.ask",
+            serde_json::json!({"message":"hello"}),
+        ));
+        assert!(rebuild_legacy_pi_context(&nonlegacy).unwrap().is_none());
+
+        let mut forged_snapshot = shadow_binding(test_command_intent(
+            "legacy-runtime-doc:forged",
+            "app:legacy-restart",
+            "transport:legacy-runtime-doc",
+            "agent.ask",
+            serde_json::json!({"message":"hello"}),
+        ))
+        .to_snapshot();
+        forged_snapshot.principal_id = "transport:legacy-runtime-doc:forged".into();
+        let forged = GateBindingV1::try_from_snapshot(forged_snapshot).unwrap();
+        assert!(rebuild_legacy_pi_context(&forged).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_legacy_shadow_execution_rebuilds_context_after_authority_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:restart", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        runtime_doc.with_document(|document| {
+            use autosurgeon::{hydrate, reconcile};
+            let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+            agent.pending_app = Some(shared::PendingApp {
+                id: "app:legacy-restart".into(),
+                splash_body: "Label{}".into(),
+                status: shared::AppStatus::Launched,
+            });
+            let mut tx = document.transaction();
+            reconcile(&mut tx, &agent).unwrap();
+            tx.commit();
+        });
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (first_bridge, first_receiver) = test_bridge(
+            runtime_doc.clone(),
+            ingress_doc.clone(),
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+        );
+        let source_event_id = "legacy-runtime-doc:restart-ask";
+        let response = "ai:ask:hello";
+        let admission = {
+            let mut bridge = first_bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                legacy_agent_command(source_event_id, "app:legacy-restart", response)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let execution_id = match admission {
+            CommandAdmission::Durable { execution_id, .. } => execution_id,
+            other => panic!("legacy Shadow command must be durable, got {other:?}"),
+        };
+        let expected_body = serde_json::to_string(&HarnessToPiMsg::UserResponse {
+            app_id: "app:legacy-restart".into(),
+            response: response.into(),
+            source_event_id: source_event_id.into(),
+        })
+        .unwrap();
+        {
+            let mut bridge = first_bridge.lock().await;
+            bridge.pi_delivery_contexts.insert(
+                execution_id.clone(),
+                PiDeliveryContext {
+                    external_source_event_id: source_event_id.into(),
+                    body: expected_body.clone(),
+                },
+            );
+            assert_eq!(bridge.pi_delivery_contexts.len(), 1);
+            assert_eq!(
+                bridge
+                    .authority_delivery
+                    .store()
+                    .state()
+                    .execution_book
+                    .outbox
+                    .len(),
+                1
+            );
+            assert!(
+                bridge
+                    .authority_delivery
+                    .store()
+                    .state()
+                    .pi_outbox
+                    .is_empty()
+            );
+        }
+        drop(first_receiver);
+        drop(first_bridge);
+
+        let reopened = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut restarted_ingress =
+            ingress::IngressRuntime::new("transport:makepad-host:restart", false);
+        let mut restarted_delivery = AuthorityDeliveryRuntime::new(reopened);
+        restarted_ingress.test_enable_shadow_gating(restarted_delivery.store_mut());
+        let (bridge, execution_receiver) = test_bridge(
+            runtime_doc,
+            ingress_doc,
+            restarted_ingress,
+            restarted_delivery,
+        );
+        assert!(bridge.lock().await.pi_delivery_contexts.is_empty());
+        let (pi_tx, mut pi_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection_epoch = bridge.lock().await.register_typed_sender(pi_tx);
+        let worker = tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
+        schedule_execution(bridge.clone());
+
+        let frame = tokio::time::timeout(Duration::from_secs(1), pi_rx.recv())
+            .await
+            .expect("recovered legacy execution must rebuild its Pi frame")
+            .expect("Pi sender must remain registered");
+        let completion = match frame {
+            PiForwardItem::TypedDelivery {
+                body,
+                delivery_id,
+                event_id,
+                completion,
+            } => {
+                assert_eq!(body, expected_body);
+                assert_eq!(delivery_id, execution_id);
+                assert_eq!(event_id, execution_id);
+                completion
+            }
+            PiForwardItem::Legacy(_) => panic!("recovered execution used legacy broadcast"),
+        };
+        assert!(
+            pi_rx.try_recv().is_err(),
+            "recovery emits exactly one frame"
+        );
+        completion.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let ready = bridge
+                    .lock()
+                    .await
+                    .active_waiter
+                    .as_ref()
+                    .is_some_and(|waiter| waiter.write_succeeded);
+                if ready {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recovered legacy waiter must observe local write success");
+        route_correlated_pi_input(
+            bridge.clone(),
+            connection_epoch,
+            PiAdapterInput::CorrelatedEnd {
+                app_id: "app:legacy-restart".into(),
+                external_source_event_id: source_event_id.into(),
+                final_text: "answer".into(),
+                code: None,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let terminal = {
+                    let bridge = bridge.lock().await;
+                    let state = bridge.authority_delivery.store().state();
+                    state.execution_book.outbox.is_empty()
+                        && state
+                            .execution_index
+                            .get(&execution_id)
+                            .and_then(|index| state.execution_book.ledger.get(*index))
+                            .is_some_and(|entry| entry.state == ExecutionState::ResultObserved)
+                };
+                if terminal {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("correlated recovered legacy response must reach a durable terminal");
+        assert!(pi_rx.try_recv().is_err(), "terminal handling cannot resend");
+        worker.abort();
     }
 
     #[test]
