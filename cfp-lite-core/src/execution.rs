@@ -61,6 +61,31 @@ pub enum ExecutionState {
     ReconcileRequired,
 }
 
+pub fn validate_execution_state_transition(
+    current: ExecutionState,
+    next: ExecutionState,
+    retry_class: RetryClass,
+) -> Result<(), ExecutionError> {
+    match (current, next) {
+        (ExecutionState::Requested, ExecutionState::DispatchStarted)
+        | (
+            ExecutionState::DispatchStarted,
+            ExecutionState::ResultObserved | ExecutionState::Failed,
+        ) => Ok(()),
+        (ExecutionState::DispatchStarted, ExecutionState::ReconcileRequired) => {
+            if retry_class == RetryClass::AmbiguousExternalEffect {
+                Ok(())
+            } else {
+                Err(invalid(
+                    "retry_class",
+                    "only ambiguous external effects require reconciliation",
+                ))
+            }
+        }
+        _ => Err(invalid("state", "invalid execution state transition")),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionError {
     protocol: ProtocolError,
@@ -684,7 +709,11 @@ impl ExecutionBook {
     ) -> Result<ExecutionOutcome, ExecutionError> {
         validate_execution_id("execution_id", &execution_id)?;
         let entry = self.entry(&execution_id)?;
-        require_state(entry, ExecutionState::Requested)?;
+        validate_execution_state_transition(
+            entry.state,
+            ExecutionState::DispatchStarted,
+            entry.retry_class,
+        )?;
         if self.outbox.first().map(|item| item.execution_id.as_str()) != Some(execution_id.as_str())
         {
             return Err(invalid(
@@ -703,7 +732,11 @@ impl ExecutionBook {
     ) -> Result<ExecutionOutcome, ExecutionError> {
         validate_optional_bounded("result_ref", result_ref.as_deref(), STRING_LIMIT)?;
         let entry = self.entry(&execution_id)?;
-        require_state(entry, ExecutionState::DispatchStarted)?;
+        validate_execution_state_transition(
+            entry.state,
+            ExecutionState::ResultObserved,
+            entry.retry_class,
+        )?;
         self.require_outbox_head(&execution_id)?;
         let entry = self.entry_mut(&execution_id)?;
         entry.state = ExecutionState::ResultObserved;
@@ -722,10 +755,11 @@ impl ExecutionBook {
     ) -> Result<ExecutionOutcome, ExecutionError> {
         validate_bounded("code", &code, STRING_LIMIT)?;
         let entry = self.entry(&execution_id)?;
-        match entry.state {
-            ExecutionState::DispatchStarted => {}
-            _ => return Err(invalid("state", "execution cannot fail from current state")),
-        }
+        validate_execution_state_transition(
+            entry.state,
+            ExecutionState::Failed,
+            entry.retry_class,
+        )?;
         self.require_outbox_head(&execution_id)?;
         let entry = self.entry_mut(&execution_id)?;
         entry.state = ExecutionState::Failed;
@@ -741,13 +775,11 @@ impl ExecutionBook {
     ) -> Result<ExecutionOutcome, ExecutionError> {
         validate_bounded("code", &code, STRING_LIMIT)?;
         let entry = self.entry(&execution_id)?;
-        require_state(entry, ExecutionState::DispatchStarted)?;
-        if entry.retry_class != RetryClass::AmbiguousExternalEffect {
-            return Err(invalid(
-                "retry_class",
-                "only ambiguous external effects require reconciliation",
-            ));
-        }
+        validate_execution_state_transition(
+            entry.state,
+            ExecutionState::ReconcileRequired,
+            entry.retry_class,
+        )?;
         self.require_outbox_head(&execution_id)?;
         let entry = self.entry_mut(&execution_id)?;
         entry.state = ExecutionState::ReconcileRequired;
@@ -856,16 +888,6 @@ impl ExecutionBook {
         }
         Ok(())
     }
-}
-
-fn require_state(
-    entry: &ExecutionLedgerEntry,
-    expected: ExecutionState,
-) -> Result<(), ExecutionError> {
-    if entry.state != expected {
-        return Err(invalid("state", "invalid execution state transition"));
-    }
-    Ok(())
 }
 
 fn is_executable(decision: EffectiveDecision) -> bool {

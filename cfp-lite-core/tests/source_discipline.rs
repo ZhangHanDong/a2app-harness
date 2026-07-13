@@ -1123,7 +1123,7 @@ fn production_sources() -> Vec<SourceUnit> {
 }
 
 #[test]
-fn test_runtime_event_module_preserves_core_purity_and_inert_boundary() {
+fn test_runtime_event_module_preserves_pure_hash_only_authority_boundary() {
     let production = production_sources();
     let event_source = &production
         .iter()
@@ -1142,27 +1142,85 @@ fn test_runtime_event_module_preserves_core_purity_and_inert_boundary() {
         "crate::review",
         "evaluate_gate",
         "ReviewChain",
-        "ExecutionRequested",
         "dispatch_action",
+        "payload_json",
+        "prompt",
+        "splash",
+        "model_output",
+        "debug_params",
+        "secret",
+        "error_stack",
+        "std::fs",
+        "std::time",
+        "std::thread",
+        "tokio",
+        "rand::",
+        "SystemTime",
     ] {
         assert!(
             !event_source.contains(forbidden),
-            "the S4c event vocabulary must remain inert; found {forbidden}"
+            "the V2 event authority boundary contains forbidden data/runtime vocabulary {forbidden}"
         );
     }
     assert!(
-        event_source.contains("pub struct RuntimeEvent")
+        event_source.contains("pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 2;")
+            && event_source.contains("pub const RUNTIME_PROJECTION_SCHEMA_VERSION: u32 = 2;")
+            && event_source.contains("pub const RUNTIME_REDUCER_VERSION: u32 = 2;")
+            && event_source.contains("pub enum RuntimeEventBodyV2")
+            && event_source.contains("pub struct RuntimeEvent")
             && event_source.contains("pub struct RuntimeProjection")
+            && event_source.contains("pub struct RuntimeGateProjection")
+            && event_source.contains("pub struct RuntimeExecutionProjection")
             && !event_source.contains("pub struct ExecutionLedgerEntry")
             && !event_source.contains("pub struct ExecutionOutboxItem"),
-        "the event module must keep fact/projection boundaries and shed S4c execution placeholders"
+        "the event module must expose only versioned facts and hash-only projections"
     );
+    assert!(
+        event_source.contains("binding: &GateBindingV1")
+            && event_source.contains("book: &ExecutionBook")
+            && event_source.contains("outcome: &ExecutionOutcome")
+            && !event_source.contains("pub fn from_parts(")
+            && !event_source.contains("pub fn unchecked"),
+        "authoritative constructors must consume validated execution-domain values"
+    );
+    let dispatch_start = event_source
+        .find("fn apply_execution_dispatch_started(")
+        .expect("projection dispatch reducer must exist");
+    let result_start = event_source
+        .find("fn apply_execution_result(")
+        .expect("projection result reducer must exist");
+    let source_start = event_source
+        .find("fn validate_execution_source(")
+        .expect("projection source validator must exist");
+    for reducer in [
+        &event_source[dispatch_start..result_start],
+        &event_source[result_start..source_start],
+    ] {
+        assert!(
+            reducer.contains("validate_execution_state_transition("),
+            "projection execution edges must delegate to the Task 1 transition validator"
+        );
+        assert!(
+            !reducer.contains("execution.state !=")
+                && !reducer.contains("body.state == ExecutionState::ReconcileRequired"),
+            "projection reducers must not retain a parallel execution-state matrix"
+        );
+    }
     assert!(
         event_source.contains("pub fn verify_snapshot(")
             && event_source.contains("history: &[RuntimeEvent]")
             && !event_source.contains("pub fn recompute_hash(")
             && !event_source.contains("pub fn try_from_snapshot("),
         "untrusted projection bytes must only become a projection by exact verified-log replay"
+    );
+
+    let projection_offset = event_source
+        .find("pub struct RuntimeProjection {")
+        .expect("runtime projection declaration must exist");
+    let projection_derive = &event_source[projection_offset.saturating_sub(120)..projection_offset];
+    assert!(
+        !projection_derive.contains("Deserialize"),
+        "validated runtime projections must not gain unchecked Deserialize"
     );
 }
 
@@ -1200,6 +1258,28 @@ fn test_execution_module_preserves_pure_opaque_snapshot_boundary() {
             && execution_source.contains("pub struct ExecutionBookSnapshotV1")
             && execution_source.contains("pub fn try_from_snapshot("),
         "execution identity and persistence must remain domain-separated and validation-gated"
+    );
+    for (method, next_method) in [
+        ("fn dispatch_started(", "fn result_observed("),
+        ("fn result_observed(", "fn failed("),
+        ("fn failed(", "fn reconcile_required("),
+        ("fn reconcile_required(", "fn entry_mut("),
+    ] {
+        let start = execution_source
+            .find(method)
+            .unwrap_or_else(|| panic!("missing execution reducer {method}"));
+        let end = execution_source[start..]
+            .find(next_method)
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("missing execution reducer boundary {next_method}"));
+        assert!(
+            execution_source[start..end].contains("validate_execution_state_transition("),
+            "execution reducer {method} must use the shared transition validator"
+        );
+    }
+    assert!(
+        !execution_source.contains("fn require_state("),
+        "the private parallel state validator must be removed"
     );
 
     for declaration in [

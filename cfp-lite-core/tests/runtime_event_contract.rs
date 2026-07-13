@@ -1,7 +1,10 @@
 use cfp_lite_core::{
-    ClaimedActor, IngressState, IngressTerminalFact, Principal, RUNTIME_REDUCER_VERSION,
-    RawIngressItem, RuntimeEvent, RuntimeEventBodyV1, RuntimeEventErrorCode, RuntimeProjection,
-    RuntimeProjectionSnapshotV1, canonical_json, plan_ingress,
+    ClaimedActor, EffectiveDecision, ExecutionBook, ExecutionIntent, ExecutionOutcome,
+    ExecutionState, ExecutionTransition, ExecutorKind, GateBindingV1, GateProfile, IngressState,
+    IngressTerminalFact, PermissionLevel, PolicyDecision, Principal, RUNTIME_EVENT_SCHEMA_VERSION,
+    RUNTIME_PROJECTION_SCHEMA_VERSION, RUNTIME_REDUCER_VERSION, RawIngressItem, RetryClass,
+    RuntimeEvent, RuntimeEventBodyV2, RuntimeEventErrorCode, RuntimeProjection,
+    RuntimeProjectionSnapshotV2, Scope, canonical_json, plan_ingress,
 };
 
 fn canonical_hash(value: &serde_json::Value) -> String {
@@ -10,7 +13,7 @@ fn canonical_hash(value: &serde_json::Value) -> String {
         .to_string()
 }
 
-fn recompute_untrusted_snapshot_hash(snapshot: &mut RuntimeProjectionSnapshotV1) {
+fn recompute_untrusted_snapshot_hash(snapshot: &mut RuntimeProjectionSnapshotV2) {
     let mut value = serde_json::to_value(&*snapshot).unwrap();
     value.as_object_mut().unwrap().remove("projection_hash");
     snapshot.projection_hash = canonical_hash(&value);
@@ -70,9 +73,566 @@ fn rejected_event(log_seq: u64, ingress_id: &str, parent: Option<&str>) -> Runti
         .expect("redacted ingress must form a rejected event")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gate_binding(
+    source_event_id: &str,
+    profile: GateProfile,
+    permission: Option<PermissionLevel>,
+    policy_decision: PolicyDecision,
+    effective_decision: EffectiveDecision,
+    enforced: bool,
+    compatibility_override: bool,
+    executor_kind: Option<ExecutorKind>,
+    retry_class: Option<RetryClass>,
+) -> GateBindingV1 {
+    let intent = ExecutionIntent::try_new(
+        "agent.ask",
+        serde_json::json!({
+            "payload": "payload-secret",
+            "prompt": "SYSTEM PROMPT SECRET",
+            "splash_source": "RoundedView{SECRET}",
+            "model_output": "MODEL OUTPUT SECRET",
+            "debug_params": "DEBUG PARAMS SECRET",
+            "secret": "sk-secret",
+            "error_stack": "STACK TRACE SECRET",
+        }),
+    )
+    .unwrap();
+    GateBindingV1::try_new(
+        source_event_id,
+        intent,
+        Principal {
+            id: "transport:alice".into(),
+        },
+        Scope {
+            app_id: "app:chat".into(),
+        },
+        "a".repeat(64),
+        profile,
+        permission,
+        policy_decision,
+        effective_decision,
+        enforced,
+        compatibility_override,
+        executor_kind,
+        retry_class,
+    )
+    .unwrap()
+}
+
+fn executable_binding(source_event_id: &str, retry_class: RetryClass) -> GateBindingV1 {
+    gate_binding(
+        source_event_id,
+        GateProfile::Enforce,
+        Some(PermissionLevel::AutoExecutable),
+        PolicyDecision::AutoExecutable,
+        EffectiveDecision::Dispatch,
+        true,
+        false,
+        Some(ExecutorKind::RuntimeMutation),
+        Some(retry_class),
+    )
+}
+
+fn apply_execution(
+    book: &ExecutionBook,
+    transition: ExecutionTransition,
+) -> (ExecutionBook, ExecutionOutcome) {
+    book.apply(transition)
+        .expect("execution fixture transition must be valid")
+}
+
+#[test]
+fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
+    assert_eq!(RUNTIME_EVENT_SCHEMA_VERSION, 2);
+    assert_eq!(RUNTIME_PROJECTION_SCHEMA_VERSION, 2);
+    assert_eq!(RUNTIME_REDUCER_VERSION, 2);
+
+    let mut history = Vec::new();
+    let main = executable_binding("source:main", RetryClass::ReplaySafe);
+    history.push(RuntimeEvent::command_received(1, &main, None).unwrap());
+    history.push(
+        RuntimeEvent::capability_evaluated(2, "event:main:gate", &main, Some("source:main".into()))
+            .unwrap(),
+    );
+    let (requested_book, requested) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: main.clone(),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_requested(
+            3,
+            "event:main:requested",
+            &requested_book,
+            &requested,
+            Some("event:main:gate".into()),
+        )
+        .unwrap(),
+    );
+    let execution_id = requested_book.to_snapshot().ledger[0].execution_id.clone();
+    let (started_book, started) = apply_execution(
+        &requested_book,
+        ExecutionTransition::DispatchStarted {
+            execution_id: execution_id.clone(),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_dispatch_started(
+            4,
+            "event:main:started",
+            &started_book,
+            &started,
+            Some("event:main:requested".into()),
+        )
+        .unwrap(),
+    );
+    let (observed_book, observed) = apply_execution(
+        &started_book,
+        ExecutionTransition::ResultObserved {
+            execution_id: execution_id.clone(),
+            result_ref: Some("result:sha256:main".into()),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_result_observed(
+            5,
+            "event:main:observed",
+            &observed_book,
+            &observed,
+            Some("event:main:started".into()),
+        )
+        .unwrap(),
+    );
+
+    let shadow = gate_binding(
+        "source:shadow",
+        GateProfile::Shadow,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::CompatibilityDispatch,
+        false,
+        true,
+        Some(ExecutorKind::Control),
+        Some(RetryClass::ReplaySafe),
+    );
+    history.push(
+        RuntimeEvent::command_received(6, &shadow, Some("event:main:observed".into())).unwrap(),
+    );
+    history.push(
+        RuntimeEvent::capability_evaluated(
+            7,
+            "event:shadow:gate",
+            &shadow,
+            Some("source:shadow".into()),
+        )
+        .unwrap(),
+    );
+
+    let parked = gate_binding(
+        "source:park",
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    );
+    history.push(
+        RuntimeEvent::command_received(8, &parked, Some("event:shadow:gate".into())).unwrap(),
+    );
+    history.push(
+        RuntimeEvent::capability_evaluated(
+            9,
+            "event:park:gate",
+            &parked,
+            Some("source:park".into()),
+        )
+        .unwrap(),
+    );
+
+    let refused = gate_binding(
+        "source:refuse",
+        GateProfile::Enforce,
+        Some(PermissionLevel::Forbidden),
+        PolicyDecision::RefuseForbidden,
+        EffectiveDecision::Refuse,
+        true,
+        false,
+        None,
+        None,
+    );
+    history.push(
+        RuntimeEvent::command_received(10, &refused, Some("event:park:gate".into())).unwrap(),
+    );
+    history.push(
+        RuntimeEvent::capability_evaluated(
+            11,
+            "event:refuse:gate",
+            &refused,
+            Some("source:refuse".into()),
+        )
+        .unwrap(),
+    );
+
+    let ambiguous = executable_binding("source:reconcile", RetryClass::AmbiguousExternalEffect);
+    history.push(
+        RuntimeEvent::command_received(12, &ambiguous, Some("event:refuse:gate".into())).unwrap(),
+    );
+    history.push(
+        RuntimeEvent::capability_evaluated(
+            13,
+            "event:reconcile:gate",
+            &ambiguous,
+            Some("source:reconcile".into()),
+        )
+        .unwrap(),
+    );
+    let (ambiguous_requested_book, ambiguous_requested) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: ambiguous.clone(),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_requested(
+            14,
+            "event:reconcile:requested",
+            &ambiguous_requested_book,
+            &ambiguous_requested,
+            Some("event:reconcile:gate".into()),
+        )
+        .unwrap(),
+    );
+    let ambiguous_execution_id = ambiguous_requested_book.to_snapshot().ledger[0]
+        .execution_id
+        .clone();
+    let (ambiguous_started_book, ambiguous_started) = apply_execution(
+        &ambiguous_requested_book,
+        ExecutionTransition::DispatchStarted {
+            execution_id: ambiguous_execution_id.clone(),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_dispatch_started(
+            15,
+            "event:reconcile:started",
+            &ambiguous_started_book,
+            &ambiguous_started,
+            Some("event:reconcile:requested".into()),
+        )
+        .unwrap(),
+    );
+    let (reconciled_book, reconciled) = apply_execution(
+        &ambiguous_started_book,
+        ExecutionTransition::ReconcileRequired {
+            execution_id: ambiguous_execution_id.clone(),
+            code: "external-effect-uncertain".into(),
+        },
+    );
+    history.push(
+        RuntimeEvent::execution_reconcile_required(
+            16,
+            "event:reconcile:required",
+            &reconciled_book,
+            &reconciled,
+            Some("event:reconcile:started".into()),
+        )
+        .unwrap(),
+    );
+
+    let projection = RuntimeProjection::rebuild(&history).expect("valid V2 history must rebuild");
+    let replayed = RuntimeProjection::rebuild(&history).expect("replay must be deterministic");
+    assert_eq!(projection, replayed);
+    assert_eq!(projection.head_log_seq(), 16);
+    assert_eq!(
+        projection.source_event_ids(),
+        &[
+            "source:main",
+            "source:shadow",
+            "source:park",
+            "source:refuse",
+            "source:reconcile",
+        ]
+    );
+    assert_eq!(projection.gates()["source:main"].action, "agent.ask");
+    assert_eq!(
+        projection.gates()["source:main"].permission,
+        Some(PermissionLevel::AutoExecutable)
+    );
+    assert_eq!(
+        projection.gates()["source:shadow"].effective_decision,
+        EffectiveDecision::CompatibilityDispatch
+    );
+    assert!(projection.gates()["source:shadow"].compatibility_override);
+    assert_eq!(
+        projection.gates()["source:park"].effective_decision,
+        EffectiveDecision::Park
+    );
+    assert_eq!(
+        projection.gates()["source:park"].permission,
+        Some(PermissionLevel::RequiresConfirmation)
+    );
+    assert_eq!(
+        projection.gates()["source:refuse"].effective_decision,
+        EffectiveDecision::Refuse
+    );
+    assert_eq!(
+        projection.gates()["source:refuse"].permission,
+        Some(PermissionLevel::Forbidden)
+    );
+    assert_eq!(
+        projection.executions()[&execution_id].state,
+        ExecutionState::ResultObserved
+    );
+    assert_eq!(
+        projection.executions()[&execution_id].result_ref.as_deref(),
+        Some("result:sha256:main")
+    );
+    assert_eq!(
+        projection.executions()[&ambiguous_execution_id].state,
+        ExecutionState::ReconcileRequired
+    );
+    assert_eq!(
+        projection.executions()[&ambiguous_execution_id]
+            .code
+            .as_deref(),
+        Some("external-effect-uncertain")
+    );
+    assert_eq!(projection.projection_hash().len(), 64);
+
+    let before = serde_json::to_vec(&projection).unwrap();
+    let next_seq = projection.head_log_seq() + 1;
+    let next = executable_binding("source:next", RetryClass::ReplaySafe);
+    let valid_command =
+        RuntimeEvent::command_received(next_seq, &next, Some("event:reconcile:required".into()))
+            .unwrap();
+    let mut corrupt_event_id = valid_command.clone();
+    corrupt_event_id.event_id = "event:not-the-source".into();
+    let mut corrupt_log_seq = valid_command.clone();
+    corrupt_log_seq.log_seq += 1;
+    let mut corrupt_parent = valid_command.clone();
+    corrupt_parent.parent_event_id = Some("event:missing".into());
+    let valid_capability = RuntimeEvent::capability_evaluated(
+        next_seq,
+        "event:next:gate",
+        &next,
+        Some("event:reconcile:required".into()),
+    )
+    .unwrap();
+    let mut corrupt_source_id = valid_capability.clone();
+    let RuntimeEventBodyV2::CapabilityEvaluated(body) = &mut corrupt_source_id.body else {
+        panic!("fixture must be a capability event")
+    };
+    body.source_event_id = "source:missing".into();
+    let mut corrupt_intent_hash = RuntimeEvent::capability_evaluated(
+        next_seq,
+        "event:corrupt:intent",
+        &shadow,
+        Some("event:reconcile:required".into()),
+    )
+    .unwrap();
+    let RuntimeEventBodyV2::CapabilityEvaluated(body) = &mut corrupt_intent_hash.body else {
+        panic!("fixture must be a capability event")
+    };
+    body.intent_hash = "0".repeat(64);
+
+    let (next_requested_book, next_requested) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: next.clone(),
+        },
+    );
+    let valid_requested = RuntimeEvent::execution_requested(
+        next_seq,
+        "event:next:requested",
+        &next_requested_book,
+        &next_requested,
+        Some("event:reconcile:required".into()),
+    )
+    .unwrap();
+    let mut corrupt_execution_id = valid_requested;
+    let RuntimeEventBodyV2::ExecutionRequested(body) = &mut corrupt_execution_id.body else {
+        panic!("fixture must be an execution request")
+    };
+    body.execution_id = format!("execution:{}", "0".repeat(64));
+
+    let (shadow_requested_book, _) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: shadow.clone(),
+        },
+    );
+    let shadow_execution_id = shadow_requested_book.to_snapshot().ledger[0]
+        .execution_id
+        .clone();
+    let (shadow_started_book, _) = apply_execution(
+        &shadow_requested_book,
+        ExecutionTransition::DispatchStarted {
+            execution_id: shadow_execution_id.clone(),
+        },
+    );
+    let (shadow_observed_book, shadow_observed) = apply_execution(
+        &shadow_started_book,
+        ExecutionTransition::ResultObserved {
+            execution_id: shadow_execution_id,
+            result_ref: Some("result:sha256:next".into()),
+        },
+    );
+    let invalid_state_order = RuntimeEvent::execution_result_observed(
+        next_seq,
+        "event:next:observed",
+        &shadow_observed_book,
+        &shadow_observed,
+        Some("event:reconcile:required".into()),
+    )
+    .unwrap();
+
+    for (candidate, expected_code, expected_field) in [
+        (
+            corrupt_event_id,
+            RuntimeEventErrorCode::InvalidSourceBinding,
+            "event_id",
+        ),
+        (
+            corrupt_log_seq,
+            RuntimeEventErrorCode::InvalidLogSequence,
+            "log_seq",
+        ),
+        (
+            corrupt_parent,
+            RuntimeEventErrorCode::InvalidParent,
+            "parent_event_id",
+        ),
+        (
+            corrupt_source_id,
+            RuntimeEventErrorCode::InvalidSourceBinding,
+            "body.source_event_id",
+        ),
+        (
+            corrupt_execution_id,
+            RuntimeEventErrorCode::InvalidExecutionBinding,
+            "body.execution_id",
+        ),
+        (
+            corrupt_intent_hash,
+            RuntimeEventErrorCode::InvalidSourceBinding,
+            "body.intent_hash",
+        ),
+        (
+            invalid_state_order,
+            RuntimeEventErrorCode::InvalidStateTransition,
+            "body.state",
+        ),
+    ] {
+        let error = projection.apply(&[candidate]).unwrap_err();
+        assert_eq!(error.code, expected_code);
+        assert_eq!(error.field.as_deref(), Some(expected_field));
+        assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+    }
+
+    let query = gate_binding(
+        "source:query",
+        GateProfile::Enforce,
+        Some(PermissionLevel::ReadOnly),
+        PolicyDecision::ReadOnly,
+        EffectiveDecision::Query,
+        true,
+        false,
+        Some(ExecutorKind::RuntimeQuery),
+        Some(RetryClass::ReplaySafe),
+    );
+    let refused_unknown = gate_binding(
+        "source:refuse-unknown",
+        GateProfile::Enforce,
+        None,
+        PolicyDecision::RefuseUnknown,
+        EffectiveDecision::Refuse,
+        true,
+        false,
+        None,
+        None,
+    );
+    for (index, binding, forged_permission) in [
+        (0, &main, Some(PermissionLevel::ReadOnly)),
+        (1, &query, Some(PermissionLevel::AutoExecutable)),
+        (2, &parked, None),
+        (3, &refused_unknown, Some(PermissionLevel::Forbidden)),
+        (4, &refused, None),
+    ] {
+        let mut forged = RuntimeEvent::capability_evaluated(
+            next_seq,
+            format!("event:forged-permission:{index}"),
+            binding,
+            Some("event:reconcile:required".into()),
+        )
+        .unwrap();
+        let RuntimeEventBodyV2::CapabilityEvaluated(body) = &mut forged.body else {
+            panic!("fixture must be a capability event")
+        };
+        body.permission = forged_permission;
+        let error = projection.apply(&[forged]).unwrap_err();
+        assert_eq!(error.code, RuntimeEventErrorCode::InvalidField);
+        assert_eq!(error.field.as_deref(), Some("body.permission"));
+        assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+    }
+
+    let query_command =
+        RuntimeEvent::command_received(next_seq, &query, Some("event:reconcile:required".into()))
+            .unwrap();
+    let query_gate = RuntimeEvent::capability_evaluated(
+        next_seq + 1,
+        "event:query:gate",
+        &query,
+        Some("source:query".into()),
+    )
+    .unwrap();
+    let (query_book, query_outcome) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request { binding: query },
+    );
+    let mut forged_query_retry = RuntimeEvent::execution_requested(
+        next_seq + 2,
+        "event:query:requested",
+        &query_book,
+        &query_outcome,
+        Some("event:query:gate".into()),
+    )
+    .unwrap();
+    let RuntimeEventBodyV2::ExecutionRequested(body) = &mut forged_query_retry.body else {
+        panic!("fixture must be an execution request")
+    };
+    body.retry_class = RetryClass::AmbiguousExternalEffect;
+    let error = projection
+        .apply(&[query_command, query_gate, forged_query_retry])
+        .unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidExecutionBinding);
+    assert_eq!(error.field.as_deref(), Some("body.retry_class"));
+    assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+
+    let serialized = serde_json::to_string(&history).unwrap();
+    for secret in [
+        "payload-secret",
+        "SYSTEM PROMPT SECRET",
+        "RoundedView{SECRET}",
+        "MODEL OUTPUT SECRET",
+        "DEBUG PARAMS SECRET",
+        "sk-secret",
+        "STACK TRACE SECRET",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "authoritative event history leaked {secret}"
+        );
+    }
+}
+
 #[test]
 fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
-    assert_eq!(RUNTIME_REDUCER_VERSION, 1u32);
+    assert_eq!(RUNTIME_REDUCER_VERSION, 2u32);
     let event_1 = proposed_event(1, "event-1", "request-1", "app:a");
     let mut event_2 = rejected_event(2, "event-2", Some("event-1"));
     let mut event_3 = proposed_event(3, "event-3", "request-3", "app:b");
@@ -103,7 +663,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     );
     assert_eq!(rebuilt_a.projection_hash().len(), 64);
 
-    let RuntimeEventBodyV1::InteractionProposed(proposed) = &event_1.body else {
+    let RuntimeEventBodyV2::InteractionProposed(proposed) = &event_1.body else {
         panic!("fixture must be proposed")
     };
     let expected_actor_hash = canonical_hash(&serde_json::json!({
@@ -126,7 +686,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     assert_eq!(
         serde_json::to_value(&event_1).unwrap(),
         serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "log_seq": 1,
             "event_id": "event-1",
             "parent_event_id": null,
@@ -151,35 +711,53 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
 
     let empty = RuntimeProjection::default();
     let empty_hash = canonical_hash(&serde_json::json!({
-        "schema_version": 1,
-        "reducer_version": 1,
+        "schema_version": 2,
+        "reducer_version": 2,
         "head_log_seq": 0,
         "event_order": [],
+        "source_event_ids": [],
+        "execution_order": [],
         "requests": {},
         "apps": {},
+        "commands": {},
+        "gates": {},
+        "executions": {},
     }));
     assert_eq!(
         serde_json::to_value(&empty).unwrap(),
         serde_json::json!({
-            "schema_version": 1,
-            "reducer_version": 1,
+            "schema_version": 2,
+            "reducer_version": 2,
             "head_log_seq": 0,
             "event_order": [],
+            "source_event_ids": [],
+            "execution_order": [],
             "requests": {},
             "apps": {},
+            "commands": {},
+            "gates": {},
+            "executions": {},
             "projection_hash": empty_hash,
         })
     );
     assert_eq!(
         serde_json::to_string(&empty).unwrap(),
         format!(
-            "{{\"schema_version\":1,\"reducer_version\":1,\"head_log_seq\":0,\"event_order\":[],\"requests\":{{}},\"apps\":{{}},\"projection_hash\":\"{}\"}}",
+            "{{\"schema_version\":2,\"reducer_version\":2,\"head_log_seq\":0,\"event_order\":[],\"source_event_ids\":[],\"execution_order\":[],\"requests\":{{}},\"apps\":{{}},\"commands\":{{}},\"gates\":{{}},\"executions\":{{}},\"projection_hash\":\"{}\"}}",
             empty.projection_hash()
         )
     );
 
     let before = serde_json::to_vec(&rebuilt_a).unwrap();
     let mut invalid_batches = Vec::new();
+
+    let mut legacy_event = event_1.clone();
+    legacy_event.schema_version = 1;
+    invalid_batches.push((
+        vec![legacy_event],
+        RuntimeEventErrorCode::UnsupportedSchemaVersion,
+        "schema_version",
+    ));
 
     let mut duplicate = proposed_event(4, "event-4", "request-4", "app:a");
     duplicate.event_id = "event-2".into();
@@ -227,7 +805,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     ));
 
     let mut malformed_hash = proposed_event(4, "event-hash", "request-hash", "app:a");
-    let RuntimeEventBodyV1::InteractionProposed(body) = &mut malformed_hash.body else {
+    let RuntimeEventBodyV2::InteractionProposed(body) = &mut malformed_hash.body else {
         panic!("fixture must be proposed")
     };
     body.payload_hash = "not-a-hash".into();
@@ -238,7 +816,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     ));
 
     let mut valid_hex_wrong_intent = proposed_event(4, "event-intent", "request-intent", "app:a");
-    let RuntimeEventBodyV1::InteractionProposed(body) = &mut valid_hex_wrong_intent.body else {
+    let RuntimeEventBodyV2::InteractionProposed(body) = &mut valid_hex_wrong_intent.body else {
         panic!("fixture must be proposed")
     };
     body.intent_hash = "0".repeat(64);
@@ -261,7 +839,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
 
     let valid_first = proposed_event(4, "event-valid", "request-valid", "app:a");
     let mut invalid_second = proposed_event(5, "event-invalid", "request-invalid", "app:a");
-    let RuntimeEventBodyV1::InteractionProposed(body) = &mut invalid_second.body else {
+    let RuntimeEventBodyV2::InteractionProposed(body) = &mut invalid_second.body else {
         panic!("fixture must be proposed")
     };
     body.intent_hash = "f".repeat(64);
@@ -271,7 +849,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     assert_eq!(serde_json::to_vec(&rebuilt_a).unwrap(), before);
 
     let mut wrong_actor = proposed_event(4, "event-actor", "request-actor", "app:a");
-    let RuntimeEventBodyV1::InteractionProposed(body) = &mut wrong_actor.body else {
+    let RuntimeEventBodyV2::InteractionProposed(body) = &mut wrong_actor.body else {
         panic!("fixture must be proposed")
     };
     body.claimed_actor_hash = Some("0".repeat(64));
@@ -284,7 +862,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
         proposed_event(4, "event-actor", "request-actor", "app:a")
     );
 
-    let mut cursor: RuntimeProjectionSnapshotV1 = rebuilt_a.to_snapshot();
+    let mut cursor: RuntimeProjectionSnapshotV2 = rebuilt_a.to_snapshot();
     cursor.head_log_seq = 4;
     recompute_untrusted_snapshot_hash(&mut cursor);
     let error = RuntimeProjection::verify_snapshot(&history, &cursor).unwrap_err();
@@ -292,8 +870,31 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     assert_eq!(error.field.as_deref(), Some("projection.head_log_seq"));
     assert_eq!(serde_json::to_vec(&rebuilt_a).unwrap(), before);
 
+    let mut legacy_snapshot = rebuilt_a.to_snapshot();
+    legacy_snapshot.schema_version = 1;
+    legacy_snapshot.reducer_version = 1;
+    recompute_untrusted_snapshot_hash(&mut legacy_snapshot);
+    let error = RuntimeProjection::verify_snapshot(&history, &legacy_snapshot).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::UnsupportedSchemaVersion);
+    assert_eq!(error.field.as_deref(), Some("projection.schema_version"));
+    assert_eq!(serde_json::to_vec(&rebuilt_a).unwrap(), before);
+
+    let legacy_snapshot_bytes = serde_json::json!({
+        "schema_version": 1,
+        "reducer_version": 1,
+        "head_log_seq": 0,
+        "event_order": [],
+        "requests": {},
+        "apps": {},
+        "projection_hash": "0".repeat(64),
+    });
+    assert!(
+        serde_json::from_value::<RuntimeProjectionSnapshotV2>(legacy_snapshot_bytes).is_err(),
+        "an S4c snapshot without V2 maps must fail closed during decoding"
+    );
+
     for mutate in [
-        |snapshot: &mut RuntimeProjectionSnapshotV1| {
+        |snapshot: &mut RuntimeProjectionSnapshotV2| {
             let forged_request = snapshot.requests["app:a"]["request-1"].clone();
             snapshot
                 .apps
@@ -307,7 +908,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
                 .or_default()
                 .insert("forged-request".into(), forged_request);
         },
-        |snapshot: &mut RuntimeProjectionSnapshotV1| {
+        |snapshot: &mut RuntimeProjectionSnapshotV2| {
             snapshot
                 .requests
                 .get_mut("app:a")

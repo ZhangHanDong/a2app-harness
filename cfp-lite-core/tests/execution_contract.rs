@@ -2,7 +2,7 @@ use cfp_lite_core::{
     EXECUTION_SCHEMA_VERSION, EffectiveDecision, ExecutionBook, ExecutionBookSnapshotV1,
     ExecutionIntent, ExecutionIntentSnapshotV1, ExecutionState, ExecutionTransition, ExecutorKind,
     GateBindingSnapshotV1, GateBindingV1, GateProfile, PermissionLevel, PolicyDecision, Principal,
-    RetryClass, Scope, canonical_json, stable_execution_id,
+    RetryClass, Scope, canonical_json, stable_execution_id, validate_execution_state_transition,
 };
 
 fn intent() -> ExecutionIntent {
@@ -45,6 +45,50 @@ fn assert_failed_without_change(
     let error = book.apply(transition).unwrap_err();
     assert_eq!(error.field(), Some(expected_field));
     assert_eq!(canonical_bytes(book), before);
+}
+
+#[test]
+fn test_execution_state_transition_validator_is_the_shared_rule() {
+    let states = [
+        ExecutionState::Requested,
+        ExecutionState::DispatchStarted,
+        ExecutionState::ResultObserved,
+        ExecutionState::Failed,
+        ExecutionState::ReconcileRequired,
+    ];
+    for current in states {
+        for next in states {
+            for retry_class in [RetryClass::ReplaySafe, RetryClass::AmbiguousExternalEffect] {
+                let expected = matches!(
+                    (current, next),
+                    (ExecutionState::Requested, ExecutionState::DispatchStarted)
+                        | (
+                            ExecutionState::DispatchStarted,
+                            ExecutionState::ResultObserved | ExecutionState::Failed
+                        )
+                ) || (current == ExecutionState::DispatchStarted
+                    && next == ExecutionState::ReconcileRequired
+                    && retry_class == RetryClass::AmbiguousExternalEffect);
+                let result = validate_execution_state_transition(current, next, retry_class);
+                assert_eq!(
+                    result.is_ok(),
+                    expected,
+                    "unexpected transition verdict for {current:?} -> {next:?} ({retry_class:?})"
+                );
+                if !expected {
+                    let error = result.unwrap_err();
+                    let expected_field = if current == ExecutionState::DispatchStarted
+                        && next == ExecutionState::ReconcileRequired
+                    {
+                        "retry_class"
+                    } else {
+                        "state"
+                    };
+                    assert_eq!(error.field(), Some(expected_field));
+                }
+            }
+        }
+    }
 }
 
 #[test]
