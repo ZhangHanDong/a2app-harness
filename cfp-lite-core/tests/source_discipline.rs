@@ -1196,6 +1196,29 @@ fn test_ingress_module_preserves_core_purity() {
         "the production superset containing ingress must remain pure and deterministic"
     );
 
+    let ingress_source = &production
+        .iter()
+        .find(|unit| unit.path == Path::new("ingress.rs"))
+        .expect("ingress production source must be discovered")
+        .source;
+    let state_offset = ingress_source
+        .find("pub struct IngressState {")
+        .expect("IngressState declaration must remain explicit");
+    let state_derive = &ingress_source[state_offset.saturating_sub(160)..state_offset];
+    assert!(
+        !state_derive.contains("Deserialize"),
+        "IngressState must not gain unchecked Deserialize; restore through the validated DTO"
+    );
+    assert!(
+        ingress_source.contains("pub struct IngressStateSnapshotV1")
+            && ingress_source.contains("pub fn try_from_snapshot("),
+        "ingress persistence must remain versioned and validation-gated"
+    );
+    assert!(
+        !ingress_source.contains("1..=stream_snapshot.ack_cursor"),
+        "snapshot cursor validation must iterate the bounded entry set, never the claimed cursor range"
+    );
+
     let forbidden_oracle = vec![
         SourceUnit::new("lib.rs", "mod ingress;"),
         SourceUnit::new(

@@ -1,7 +1,8 @@
 use cfp_lite_core::{
     AcceptedIngress, ClaimedActor, EventSink, IngressAcceptance, IngressOutcome,
-    IngressProcessError, IngressProcessor, IngressState, Principal, ProtocolErrorCode,
-    RawIngressItem, accept_ingress, plan_ingress,
+    IngressProcessError, IngressProcessor, IngressSnapshotErrorCode, IngressState,
+    IngressTerminalFact, Principal, ProtocolErrorCode, RawIngressItem, StoredIngressSnapshotV1,
+    accept_ingress, plan_ingress,
 };
 
 const ID_LIMIT: usize = 128;
@@ -246,6 +247,410 @@ fn accepted_batch_bytes(items: impl IntoIterator<Item = RawIngressItem>) -> Vec<
         .map(|raw| accepted(raw, principal()))
         .collect::<Vec<_>>();
     serde_json::to_vec(&accepted).unwrap()
+}
+
+#[test]
+fn test_ingress_state_snapshot_round_trip_and_redaction() {
+    fn assert_restore_error(
+        mut snapshot: cfp_lite_core::IngressStateSnapshotV1,
+        expected_code: IngressSnapshotErrorCode,
+        expected_field: &str,
+        mutate: impl FnOnce(&mut cfp_lite_core::IngressStateSnapshotV1),
+    ) {
+        mutate(&mut snapshot);
+        snapshot.recompute_checksum();
+        let error = IngressState::try_from_snapshot(snapshot)
+            .expect_err("mutated snapshot must fail closed");
+        assert_eq!(error.code, expected_code);
+        assert_eq!(error.field.as_deref(), Some(expected_field));
+    }
+
+    let mut terminal_one = with_sequence(1, "ingress-1");
+    terminal_one.payload_json = r#"{"message":"TERMINAL_ACCEPTED_SECRET_1"}"#.into();
+    terminal_one.claimed_actor = Some(ClaimedActor {
+        kind: "agent".into(),
+        id: "TERMINAL_ACCEPTED_ACTOR_SECRET_1".into(),
+    });
+    let first = plan_ingress(&IngressState::default(), principal(), terminal_one).unwrap();
+    assert_eq!(first.accepted_batch.len(), 1);
+
+    let mut pending_three = with_sequence(3, "ingress-3");
+    pending_three.payload_json = r#"{"message":"PENDING_ACCEPTED_VALUE_3"}"#.into();
+    pending_three.claimed_actor = Some(ClaimedActor {
+        kind: "agent".into(),
+        id: "PENDING_ACCEPTED_ACTOR_3".into(),
+    });
+    let buffered = plan_ingress(&first.next_state, principal(), pending_three).unwrap();
+    assert_eq!(
+        buffered.outcomes,
+        vec![IngressOutcome::Buffered {
+            stream_key: stream_key(),
+            producer_sequence: 3,
+            ingress_id: "ingress-3".into(),
+            ack_cursor_after: 1,
+        }]
+    );
+
+    let pending_rejected_secret = "BUFFERED_REJECTED_RAW_SECRET_4";
+    let pending_rejected_actor_secret = "BUFFERED_REJECTED_ACTOR_SECRET_4";
+    let pending_rejected_oversized = "BUFFERED_REJECTED_OVERSIZED_SECRET_4".repeat(5);
+    let mut pending_rejected_four = with_sequence(4, "ingress-4");
+    pending_rejected_four.request_id = pending_rejected_oversized.clone();
+    pending_rejected_four.payload_json = format!(r#"{{"secret":"{pending_rejected_secret}""#);
+    pending_rejected_four.claimed_actor = Some(ClaimedActor {
+        kind: "agent".into(),
+        id: pending_rejected_actor_secret.into(),
+    });
+    let buffered_rejected =
+        plan_ingress(&buffered.next_state, principal(), pending_rejected_four).unwrap();
+    assert!(matches!(
+        buffered_rejected.outcomes.as_slice(),
+        [IngressOutcome::Buffered {
+            producer_sequence: 4,
+            ack_cursor_after: 1,
+            ..
+        }]
+    ));
+
+    let snapshot = buffered_rejected.next_state.to_snapshot();
+    let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap();
+    let snapshot_json = String::from_utf8(snapshot_bytes.clone()).unwrap();
+    assert!(!snapshot_json.contains("TERMINAL_ACCEPTED_SECRET_1"));
+    assert!(!snapshot_json.contains("TERMINAL_ACCEPTED_ACTOR_SECRET_1"));
+    assert!(snapshot_json.contains("PENDING_ACCEPTED_VALUE_3"));
+    assert!(snapshot_json.contains("PENDING_ACCEPTED_ACTOR_3"));
+    assert!(!snapshot_json.contains(pending_rejected_secret));
+    assert!(!snapshot_json.contains(pending_rejected_actor_secret));
+    assert!(!snapshot_json.contains(&pending_rejected_oversized));
+
+    let decoded: cfp_lite_core::IngressStateSnapshotV1 =
+        serde_json::from_slice(&snapshot_bytes).unwrap();
+    let restored = IngressState::try_from_snapshot(decoded).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&restored).unwrap(),
+        serde_json::to_vec(&buffered_rejected.next_state).unwrap()
+    );
+    assert_eq!(restored.ack_cursor(&principal(), "makepad-host"), 1);
+
+    let oversized_secret = "OVERSIZED_REJECTED_SECRET_2".repeat(8);
+    let rejected_payload_secret = "REJECTED_RAW_PAYLOAD_SECRET_2";
+    let rejected_actor_secret = "REJECTED_CLAIMED_ACTOR_SECRET_2";
+    let mut rejected_two = with_sequence(2, "ingress-2");
+    rejected_two.request_id = oversized_secret.clone();
+    rejected_two.payload_json = format!(r#"{{"secret":"{rejected_payload_secret}""#);
+    rejected_two.claimed_actor = Some(ClaimedActor {
+        kind: "agent".into(),
+        id: rejected_actor_secret.into(),
+    });
+
+    let original_close = plan_ingress(
+        &buffered_rejected.next_state,
+        principal(),
+        rejected_two.clone(),
+    )
+    .unwrap();
+    let restored_close = plan_ingress(&restored, principal(), rejected_two).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&original_close.outcomes).unwrap(),
+        serde_json::to_vec(&restored_close.outcomes).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&original_close.accepted_batch).unwrap(),
+        serde_json::to_vec(&restored_close.accepted_batch).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&original_close.terminal_facts).unwrap(),
+        serde_json::to_vec(&restored_close.terminal_facts).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&original_close.next_state).unwrap(),
+        serde_json::to_vec(&restored_close.next_state).unwrap()
+    );
+    assert_eq!(
+        original_close
+            .next_state
+            .ack_cursor(&principal(), "makepad-host"),
+        4
+    );
+    assert!(matches!(
+        original_close.terminal_facts.as_slice(),
+        [IngressTerminalFact::Rejected(rejected), IngressTerminalFact::Accepted(accepted), IngressTerminalFact::Rejected(buffered_rejected)]
+            if rejected.producer_sequence == 2
+                && rejected.ingress_id == "ingress-2"
+                && rejected.request_id.is_none()
+                && rejected.app_id.as_deref() == Some("app:chat")
+                && rejected.action.as_deref() == Some("agent.ask")
+                && rejected.created_at.as_deref() == Some("2026-07-13T00:00:00Z")
+                && rejected.code == ProtocolErrorCode::InvalidField
+                && rejected.field.as_deref() == Some("request_id")
+                && accepted.item().producer_sequence() == 3
+                && buffered_rejected.producer_sequence == 4
+                && buffered_rejected.request_id.is_none()
+                && buffered_rejected.code == ProtocolErrorCode::InvalidField
+                && buffered_rejected.field.as_deref() == Some("request_id")
+    ));
+
+    let final_snapshot_json =
+        serde_json::to_string(&original_close.next_state.to_snapshot()).unwrap();
+    for secret in [
+        oversized_secret.as_str(),
+        rejected_payload_secret,
+        rejected_actor_secret,
+        pending_rejected_secret,
+        pending_rejected_actor_secret,
+        pending_rejected_oversized.as_str(),
+        "PENDING_ACCEPTED_VALUE_3",
+        "PENDING_ACCEPTED_ACTOR_3",
+    ] {
+        assert!(
+            !final_snapshot_json.contains(secret),
+            "terminal snapshot leaked {secret}"
+        );
+    }
+
+    let mut wrong_schema = snapshot.clone();
+    wrong_schema.schema_version += 1;
+    wrong_schema.recompute_checksum();
+    let error = IngressState::try_from_snapshot(wrong_schema).unwrap_err();
+    assert_eq!(
+        error.code,
+        IngressSnapshotErrorCode::UnsupportedSchemaVersion
+    );
+    assert_eq!(error.field.as_deref(), Some("schema_version"));
+
+    let mut wrong_checksum = snapshot.clone();
+    wrong_checksum.state_checksum = "0".repeat(64);
+    let error = IngressState::try_from_snapshot(wrong_checksum).unwrap_err();
+    assert_eq!(error.code, IngressSnapshotErrorCode::InvalidChecksum);
+    assert_eq!(error.field.as_deref(), Some("state_checksum"));
+
+    let mut huge_cursor = snapshot.clone();
+    huge_cursor
+        .streams
+        .get_mut("transport:makepad-host")
+        .unwrap()
+        .get_mut("makepad-host")
+        .unwrap()
+        .ack_cursor = u64::MAX;
+    huge_cursor.recompute_checksum();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = finished_tx.send(IngressState::try_from_snapshot(huge_cursor));
+    });
+    let error = finished_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("a tiny snapshot with a huge cursor must fail in bounded time")
+        .expect_err("a cursor beyond the ordered terminal prefix must fail closed");
+    assert_eq!(error.code, IngressSnapshotErrorCode::InvalidState);
+    assert_eq!(error.field.as_deref(), Some("streams.ack_cursor"));
+
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.ack_cursor",
+        |snapshot| {
+            let entries = &mut snapshot
+                .streams
+                .get_mut("transport:makepad-host")
+                .unwrap()
+                .get_mut("makepad-host")
+                .unwrap()
+                .entries;
+            let mut pending = entries.remove(&3).unwrap();
+            let StoredIngressSnapshotV1::PendingAccepted { accepted, .. } = &mut pending else {
+                panic!("expected pending accepted entry, got {pending:?}");
+            };
+            accepted.producer_sequence = 2;
+            entries.insert(2, pending);
+            snapshot
+                .ingress_ids
+                .get_mut("ingress-3")
+                .unwrap()
+                .producer_sequence = 2;
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.ack_cursor",
+        |snapshot| {
+            let entries = &mut snapshot
+                .streams
+                .get_mut("transport:makepad-host")
+                .unwrap()
+                .get_mut("makepad-host")
+                .unwrap()
+                .entries;
+            let mut rejected = entries.remove(&4).unwrap();
+            let StoredIngressSnapshotV1::Rejected(fact) = &mut rejected else {
+                panic!("expected buffered rejected entry, got {rejected:?}");
+            };
+            fact.producer_sequence = 2;
+            entries.insert(2, rejected);
+            snapshot
+                .ingress_ids
+                .get_mut("ingress-4")
+                .unwrap()
+                .producer_sequence = 2;
+        },
+    );
+
+    for (rejection_field, expected_error_field) in [
+        ("request_id", "streams.entries.rejected.request_id"),
+        ("app_id", "streams.entries.rejected.app_id"),
+        ("action", "streams.entries.rejected.action"),
+        ("created_at", "streams.entries.rejected.created_at"),
+    ] {
+        assert_restore_error(
+            snapshot.clone(),
+            IngressSnapshotErrorCode::InvalidState,
+            expected_error_field,
+            |snapshot| {
+                let entry = snapshot
+                    .streams
+                    .get_mut("transport:makepad-host")
+                    .unwrap()
+                    .get_mut("makepad-host")
+                    .unwrap()
+                    .entries
+                    .get_mut(&4)
+                    .unwrap();
+                let StoredIngressSnapshotV1::Rejected(fact) = entry else {
+                    panic!("expected buffered rejected entry, got {entry:?}");
+                };
+                fact.field = Some(rejection_field.into());
+                match rejection_field {
+                    "request_id" => fact.request_id = Some("impossible-safe-request".into()),
+                    "app_id" => fact.app_id = Some("impossible-safe-app".into()),
+                    "action" => fact.action = Some("impossible.safe.action".into()),
+                    "created_at" => fact.created_at = Some("impossible-safe-time".into()),
+                    _ => unreachable!(),
+                }
+            },
+        );
+    }
+
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.principal_id",
+        |snapshot| {
+            let producers = snapshot.streams.remove("transport:makepad-host").unwrap();
+            snapshot.streams.insert("transport:other".into(), producers);
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.producer_id",
+        |snapshot| {
+            let producers = snapshot.streams.get_mut("transport:makepad-host").unwrap();
+            let stream = producers.remove("makepad-host").unwrap();
+            producers.insert("other-producer".into(), stream);
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.entries.producer_sequence",
+        |snapshot| {
+            let entries = &mut snapshot
+                .streams
+                .get_mut("transport:makepad-host")
+                .unwrap()
+                .get_mut("makepad-host")
+                .unwrap()
+                .entries;
+            let entry = entries.remove(&3).unwrap();
+            entries.insert(4, entry);
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "ingress_ids.binding",
+        |snapshot| {
+            snapshot
+                .ingress_ids
+                .get_mut("ingress-3")
+                .unwrap()
+                .producer_sequence = 4
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.ack_cursor",
+        |snapshot| {
+            snapshot
+                .streams
+                .get_mut("transport:makepad-host")
+                .unwrap()
+                .get_mut("makepad-host")
+                .unwrap()
+                .ack_cursor = 2;
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "ingress_ids.fingerprint",
+        |snapshot| match snapshot
+            .streams
+            .get_mut("transport:makepad-host")
+            .unwrap()
+            .get_mut("makepad-host")
+            .unwrap()
+            .entries
+            .get_mut(&3)
+            .unwrap()
+        {
+            StoredIngressSnapshotV1::PendingAccepted { fingerprint, .. } => {
+                *fingerprint = "f".repeat(64)
+            }
+            entry => panic!("expected pending accepted entry, got {entry:?}"),
+        },
+    );
+    assert_restore_error(
+        snapshot.clone(),
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.entries.accepted.principal",
+        |snapshot| match snapshot
+            .streams
+            .get_mut("transport:makepad-host")
+            .unwrap()
+            .get_mut("makepad-host")
+            .unwrap()
+            .entries
+            .get_mut(&3)
+            .unwrap()
+        {
+            StoredIngressSnapshotV1::PendingAccepted { accepted, .. } => {
+                accepted.principal_id = "transport:other".into()
+            }
+            entry => panic!("expected pending accepted entry, got {entry:?}"),
+        },
+    );
+    assert_restore_error(
+        snapshot,
+        IngressSnapshotErrorCode::InvalidState,
+        "streams.entries.accepted.intent_hash",
+        |snapshot| match snapshot
+            .streams
+            .get_mut("transport:makepad-host")
+            .unwrap()
+            .get_mut("makepad-host")
+            .unwrap()
+            .entries
+            .get_mut(&3)
+            .unwrap()
+        {
+            StoredIngressSnapshotV1::PendingAccepted { accepted, .. } => {
+                accepted.intent_hash = "0".repeat(64)
+            }
+            entry => panic!("expected pending accepted entry, got {entry:?}"),
+        },
+    );
 }
 
 #[test]
