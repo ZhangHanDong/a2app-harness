@@ -608,16 +608,21 @@ fn validate_payload(
 
 fn exceeds_json_depth(value: &serde_json::Value, maximum: usize) -> bool {
     let mut pending = vec![(value, 0usize)];
-    while let Some((value, depth)) = pending.pop() {
-        if depth > maximum {
-            return true;
-        }
+    while let Some((value, enclosing_depth)) = pending.pop() {
         match value {
             serde_json::Value::Array(values) => {
-                pending.extend(values.iter().map(|value| (value, depth + 1)));
+                let container_depth = enclosing_depth + 1;
+                if container_depth > maximum {
+                    return true;
+                }
+                pending.extend(values.iter().map(|value| (value, container_depth)));
             }
             serde_json::Value::Object(values) => {
-                pending.extend(values.values().map(|value| (value, depth + 1)));
+                let container_depth = enclosing_depth + 1;
+                if container_depth > maximum {
+                    return true;
+                }
+                pending.extend(values.values().map(|value| (value, container_depth)));
             }
             _ => {}
         }
@@ -1365,6 +1370,37 @@ mod tests {
                     "unknown.depth-boundary",
                     depth_33_payload,
                     "app:unknown-depth",
+                    PI_LOOPBACK_PRINCIPAL,
+                ))
+                .unwrap(),
+            "payload",
+        );
+
+        let mut depth_32_empty_container = serde_json::json!([]);
+        for _ in 1..32 {
+            depth_32_empty_container = serde_json::json!([depth_32_empty_container]);
+        }
+        assert!(matches!(
+            runtime
+                .plan(command(
+                    "unknown.empty-depth-boundary",
+                    depth_32_empty_container.clone(),
+                    "app:unknown-empty-depth",
+                    PI_LOOPBACK_PRINCIPAL,
+                ))
+                .unwrap(),
+            GatePlan::Persist {
+                disposition: GateDisposition::DispatchCompatibility,
+                ..
+            }
+        ));
+        let depth_33_empty_container = serde_json::json!([depth_32_empty_container]);
+        assert_rejected(
+            runtime
+                .plan(command(
+                    "unknown.empty-depth-boundary",
+                    depth_33_empty_container,
+                    "app:unknown-empty-depth",
                     PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
