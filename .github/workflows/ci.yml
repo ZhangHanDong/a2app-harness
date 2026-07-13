@@ -22,6 +22,21 @@ jobs:
       - name: Install agent-spec 1.0.0
         run: cargo install agent-spec --version 1.0.0 --locked
 
+      - name: Install Makepad extension dependencies
+        run: npm --prefix .pi/extensions/makepad install --ignore-scripts --no-package-lock
+
+      - name: Typecheck Makepad extension
+        run: npm --prefix .pi/extensions/makepad run typecheck
+
+      - name: Build Makepad extension
+        run: npm --prefix .pi/extensions/makepad run build
+
+      - name: Test typed ingress
+        run: npm --prefix .pi/extensions/makepad run test:typed
+
+      - name: Remove ignored extension build artifacts
+        run: rm -rf .pi/extensions/makepad/dist
+
       - name: Test Rust workspace
         run: cargo test --workspace
 
@@ -51,3 +66,9 @@ jobs:
 
       - name: Lint CFP-lite S4a contract
         run: agent-spec lint specs/cfp-lite-s4a-typed-ingress-kernel.spec --min-score 0.7
+
+      - name: Parse CFP-lite S4b contract
+        run: agent-spec parse specs/cfp-lite-s4b-host-ingress-vertical.spec
+
+      - name: Lint CFP-lite S4b contract
+        run: agent-spec lint specs/cfp-lite-s4b-host-ingress-vertical.spec --min-score 0.7

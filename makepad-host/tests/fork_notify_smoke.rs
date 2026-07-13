@@ -96,6 +96,66 @@ fn test_s3_ci_contract_gate_is_present() {
 }
 
 #[test]
+fn test_s4b_ci_contract_gate_is_present() {
+    let workflow = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
+    let run_commands = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run:"))
+        .map(str::trim)
+        .collect::<Vec<_>>();
+
+    let required_commands = [
+        "npm --prefix .pi/extensions/makepad install --ignore-scripts --no-package-lock",
+        "npm --prefix .pi/extensions/makepad run typecheck",
+        "npm --prefix .pi/extensions/makepad run build",
+        "npm --prefix .pi/extensions/makepad run test:typed",
+        "rm -rf .pi/extensions/makepad/dist",
+        "cargo test --workspace",
+        "npm --prefix .pi/extensions/makepad run test:cfp",
+        "agent-spec parse specs/cfp-lite-core-s1.spec",
+        "agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-core-s2-gate-review.spec",
+        "agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec",
+        "agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4a-typed-ingress-kernel.spec",
+        "agent-spec lint specs/cfp-lite-s4a-typed-ingress-kernel.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4b-host-ingress-vertical.spec",
+        "agent-spec lint specs/cfp-lite-s4b-host-ingress-vertical.spec --min-score 0.7",
+    ];
+
+    for command in required_commands {
+        assert!(
+            run_commands.contains(&command),
+            "CI workflow is missing exact S4b command: {command}"
+        );
+    }
+
+    let position = |command: &str| {
+        run_commands
+            .iter()
+            .position(|candidate| *candidate == command)
+            .unwrap_or_else(|| panic!("CI workflow is missing ordered command: {command}"))
+    };
+    let ordered_before_workspace = [
+        "npm --prefix .pi/extensions/makepad install --ignore-scripts --no-package-lock",
+        "npm --prefix .pi/extensions/makepad run typecheck",
+        "npm --prefix .pi/extensions/makepad run build",
+        "npm --prefix .pi/extensions/makepad run test:typed",
+        "rm -rf .pi/extensions/makepad/dist",
+        "cargo test --workspace",
+    ];
+    for pair in ordered_before_workspace.windows(2) {
+        assert!(
+            position(pair[0]) < position(pair[1]),
+            "CI command '{}' must run before '{}'",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+#[test]
 fn test_makepad_fork_dependency_is_pinned() {
     let manifest_text = fs::read_to_string(manifest_path()).expect("read makepad-host manifest");
     let manifest: toml::Value =

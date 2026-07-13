@@ -3,11 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 
+use automerge::{ObjType, ROOT, ReadDoc, Value as AutomergeValue};
 use autosurgeon::hydrate;
 use futures::{SinkExt, StreamExt};
 use samod::{ConnDirection, DocumentId, Repo};
 use serde_json::{Value, json};
-use shared::{AgentDoc, AppStatus, IngressDoc, JSON_WS_PORT, SAMOD_WS_PORT};
+use shared::cfp_lite::ExecutionIntent;
+use shared::{
+    AgentDoc, AppStatus, IngressAck, IngressDoc, JSON_WS_PORT, NotifyInboxItem, SAMOD_WS_PORT,
+    WireClaimedActor,
+};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::time::{Duration, Instant, sleep, timeout};
@@ -26,6 +31,9 @@ const TODO_SPLASH_BODY: &str = r#"RoundedView{
 const DEBUG_COMMAND: &str = "widget_snapshot";
 const DEBUG_PARAMS: &str = r#"{"scope":"s3-smoke"}"#;
 const FINAL_STREAMING_TEXT: &str = "hello (final)";
+const TYPED_PRODUCER_ID: &str = "makepad-host:smoke";
+const TYPED_INGRESS_ID: &str = "makepad-host:smoke:1";
+const TYPED_CREATED_AT: &str = "1783872000123";
 const MAX_WAIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -100,6 +108,126 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     .await?;
     eprintln!("[test] JSON WS welcome: {welcome}");
 
+    let typed_payload = json!({"message": "hello from typed ingress"});
+    let forged_actor = WireClaimedActor {
+        kind: "admin".to_owned(),
+        id: "forged-admin".to_owned(),
+    };
+    let typed_item = NotifyInboxItem {
+        protocol: "cfp-lite/0.1".to_owned(),
+        producer_id: TYPED_PRODUCER_ID.to_owned(),
+        producer_sequence: 1,
+        ingress_id: TYPED_INGRESS_ID.to_owned(),
+        request_id: TYPED_INGRESS_ID.to_owned(),
+        app_id: SMOKE_APP_ID.to_owned(),
+        claimed_actor: Some(forged_actor.clone()),
+        action: "agent.ask".to_owned(),
+        payload_json: typed_payload.to_string(),
+        created_at: TYPED_CREATED_AT.to_owned(),
+    };
+    append_ingress_item(&ingress_doc_handle, &typed_item)?;
+
+    let typed_message = wait_for_ws_json(&mut json_ws, "interaction.proposed", |message| {
+        message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
+    })
+    .await?;
+    let transport_principal_id = typed_message
+        .get("transport_principal_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "typed message is missing transport_principal_id".to_owned())?;
+    let channel_id = transport_principal_id
+        .strip_prefix("transport:makepad-host:")
+        .ok_or_else(|| {
+            format!("typed principal is not a Harness host channel: {transport_principal_id}")
+        })?;
+    let channel_uuid = uuid::Uuid::parse_str(channel_id)
+        .map_err(|error| format!("parse Harness channel UUID '{channel_id}': {error}"))?;
+    if channel_uuid.get_version_num() != 4 {
+        return Err(format!(
+            "Harness channel UUID must be v4, got version {}",
+            channel_uuid.get_version_num()
+        ));
+    }
+    if transport_principal_id == forged_actor.id {
+        return Err("forged claimed actor replaced Harness transport principal".to_owned());
+    }
+    let expected_intent_hash = ExecutionIntent::try_new("agent.ask", typed_payload.clone())
+        .map_err(|error| format!("construct expected typed intent: {error:?}"))?
+        .intent_hash()
+        .to_owned();
+    if expected_intent_hash.len() != 64
+        || !expected_intent_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(format!(
+            "expected intent hash is not lowercase hex: {expected_intent_hash}"
+        ));
+    }
+    let expected_typed_message = json!({
+        "type": "interaction.proposed",
+        "protocol": "cfp-lite/0.1",
+        "event_id": TYPED_INGRESS_ID,
+        "request_id": TYPED_INGRESS_ID,
+        "parent_event_id": null,
+        "app_id": SMOKE_APP_ID,
+        "claimed_actor": {
+            "kind": forged_actor.kind,
+            "id": forged_actor.id,
+        },
+        "action": "agent.ask",
+        "payload": typed_payload,
+        "created_at": TYPED_CREATED_AT,
+        "producer_id": TYPED_PRODUCER_ID,
+        "producer_sequence": 1,
+        "transport_principal_id": transport_principal_id,
+        "intent_hash": expected_intent_hash,
+    });
+    if typed_message != expected_typed_message {
+        return Err(format!(
+            "typed interaction mismatch\nexpected: {expected_typed_message}\nactual:   {typed_message}"
+        ));
+    }
+
+    let acked =
+        wait_for_ingress_doc_state(&ingress_doc_handle, "typed ingress ack cursor 1", |doc| {
+            doc.notify_items == vec![typed_item.clone()]
+                && doc.acks
+                    == vec![IngressAck {
+                        transport_principal_id: transport_principal_id.to_owned(),
+                        producer_id: TYPED_PRODUCER_ID.to_owned(),
+                        through_sequence: 1,
+                    }]
+        })
+        .await?;
+    eprintln!(
+        "[test] typed ingress accepted: event={} principal={} hash={} ack={}",
+        TYPED_INGRESS_ID,
+        transport_principal_id,
+        expected_typed_message["intent_hash"],
+        acked.acks[0].through_sequence
+    );
+
+    append_ingress_item(&ingress_doc_handle, &typed_item)?;
+    wait_for_ingress_doc_state(&ingress_doc_handle, "exact duplicate replicated", |doc| {
+        doc.notify_items == vec![typed_item.clone(), typed_item.clone()]
+            && doc.acks
+                == vec![IngressAck {
+                    transport_principal_id: transport_principal_id.to_owned(),
+                    producer_id: TYPED_PRODUCER_ID.to_owned(),
+                    through_sequence: 1,
+                }]
+    })
+    .await?;
+    assert_no_ws_json_matching(
+        &mut json_ws,
+        "duplicate interaction.proposed",
+        Duration::from_millis(750),
+        |message| message.get("type").and_then(Value::as_str) == Some("interaction.proposed"),
+    )
+    .await?;
+    eprintln!("[test] exact ingress duplicate produced no second typed message");
+
     send_ws_json(
         &mut json_ws,
         json!({
@@ -128,14 +256,20 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
         launched_app.status,
         launched_app.splash_body.len()
     );
-    let status = wait_for_ws_json(&mut json_ws, "matching Launched status", |message| {
-        message
-            == &json!({
-                "type": "status",
-                "app_id": SMOKE_APP_ID,
-                "status": "Launched",
-            })
-    })
+    let status = wait_for_ws_json_rejecting(
+        &mut json_ws,
+        "matching Launched status",
+        |message| {
+            message
+                == &json!({
+                    "type": "status",
+                    "app_id": SMOKE_APP_ID,
+                    "status": "Launched",
+                })
+        },
+        "second interaction.proposed while awaiting legacy status",
+        |message| message.get("type").and_then(Value::as_str) == Some("interaction.proposed"),
+    )
     .await?;
     eprintln!("[test] JSON WS status: {status}");
 
@@ -238,6 +372,13 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     wait_for_doc_state(&doc_handle, "cleared pending app", |agent| {
         agent.pending_app.is_none()
     })
+    .await?;
+    assert_no_ws_json_matching(
+        &mut json_ws,
+        "late duplicate interaction.proposed after legacy flow",
+        Duration::from_millis(750),
+        |message| message.get("type").and_then(Value::as_str) == Some("interaction.proposed"),
+    )
     .await?;
     eprintln!("[test] CRDT clear: pending_app=None");
 
@@ -366,6 +507,56 @@ where
     ))
 }
 
+async fn wait_for_ingress_doc_state<F>(
+    doc_handle: &samod::DocHandle,
+    description: &str,
+    predicate: F,
+) -> Result<IngressDoc, String>
+where
+    F: Fn(&IngressDoc) -> bool,
+{
+    let started = Instant::now();
+    let mut last_state = IngressDoc::default();
+
+    while started.elapsed() < MAX_WAIT {
+        last_state = doc_handle
+            .with_document(|doc| hydrate::<_, IngressDoc>(doc))
+            .map_err(|err| format!("hydrate ingress document: {err}"))?;
+        if predicate(&last_state) {
+            return Ok(last_state);
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+
+    Err(format!(
+        "timed out waiting for {description}; last ingress state: {last_state:?}"
+    ))
+}
+
+fn append_ingress_item(
+    doc_handle: &samod::DocHandle,
+    item: &NotifyInboxItem,
+) -> Result<(), String> {
+    doc_handle.with_document(|document| {
+        let Some((value, notify_items)) = document
+            .get(&ROOT, "notify_items")
+            .map_err(|error| format!("read notify_items: {error}"))?
+        else {
+            return Err("ingress document has no notify_items list".to_owned());
+        };
+        if !matches!(value, AutomergeValue::Object(ObjType::List)) {
+            return Err("ingress notify_items field is not a list".to_owned());
+        }
+
+        let insert_at = document.length(&notify_items);
+        let mut tx = document.transaction();
+        autosurgeon::reconcile_insert(&mut tx, notify_items, insert_at, item.clone())
+            .map_err(|error| format!("append ingress item: {error}"))?;
+        tx.commit();
+        Ok(())
+    })
+}
+
 async fn send_ws_json(socket: &mut JsonWebSocket, message: Value) -> Result<(), String> {
     socket
         .send(Message::Text(message.to_string().into()))
@@ -380,6 +571,27 @@ async fn wait_for_ws_json<F>(
 ) -> Result<Value, String>
 where
     F: Fn(&Value) -> bool,
+{
+    wait_for_ws_json_rejecting(
+        socket,
+        description,
+        predicate,
+        "unreachable rejected JSON WS message",
+        |_| false,
+    )
+    .await
+}
+
+async fn wait_for_ws_json_rejecting<F, R>(
+    socket: &mut JsonWebSocket,
+    description: &str,
+    predicate: F,
+    rejected_description: &str,
+    rejected: R,
+) -> Result<Value, String>
+where
+    F: Fn(&Value) -> bool,
+    R: Fn(&Value) -> bool,
 {
     let started = Instant::now();
 
@@ -404,12 +616,69 @@ where
         };
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| format!("parse JSON WS frame '{text}': {err}"))?;
+        if rejected(&value) {
+            return Err(format!(
+                "unexpected JSON WS {rejected_description}: {value}"
+            ));
+        }
         if predicate(&value) {
             return Ok(value);
         }
     }
 
     Err(format!("timed out waiting for JSON WS {description}"))
+}
+
+async fn assert_no_ws_json_matching<F>(
+    socket: &mut JsonWebSocket,
+    description: &str,
+    duration: Duration,
+    predicate: F,
+) -> Result<(), String>
+where
+    F: Fn(&Value) -> bool,
+{
+    let deadline = Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+
+        let frame = match timeout(remaining, socket.next()).await {
+            Err(_) => return Ok(()),
+            Ok(None) => {
+                return Err(format!(
+                    "JSON WS closed while checking absence of {description}"
+                ));
+            }
+            Ok(Some(Err(error))) => {
+                return Err(format!(
+                    "read JSON WS while checking absence of {description}: {error}"
+                ));
+            }
+            Ok(Some(Ok(frame))) => frame,
+        };
+
+        let text = match frame {
+            Message::Text(text) => text,
+            Message::Close(frame) => {
+                return Err(format!(
+                    "JSON WS closed while checking absence of {description}: {frame:?}"
+                ));
+            }
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+                continue;
+            }
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("parse JSON WS frame '{text}': {error}"))?;
+        if predicate(&value) {
+            return Err(format!(
+                "unexpected JSON WS {description} received: {value}"
+            ));
+        }
+    }
 }
 
 fn assert_sole_fixed_port_harness_smoke() {
