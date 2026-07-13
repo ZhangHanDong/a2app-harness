@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -30,6 +30,25 @@ const JSON_WS_PORT: u16 = 2341;
 
 /// samod WebSocket — harness ↔ makepad-host (CRDT sync between two Rust processes)
 const SAMOD_WS_PORT: u16 = 2342;
+
+fn unix_epoch_millis() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn review_proposal_context() -> authority_store::ReviewProposalContext {
+    authority_store::ReviewProposalContext {
+        expected_reviewer: Principal {
+            id: authority_store::LOCAL_REVIEW_PRINCIPAL_ID.into(),
+        },
+        proposed_at_ms: unix_epoch_millis(),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FieldPresence<T> {
@@ -531,11 +550,16 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
         profile: capability_runtime.profile(),
         manifest_hash: capability_runtime.manifest_hash().to_owned(),
     };
-    authority_store.activate_policy(&authority_store.fence(), activation, |binding| {
-        capability_runtime
-            .replan_binding(binding)
-            .map_err(|error| authority_store::AuthorityStoreError::policy_regate(error.to_string()))
-    })?;
+    authority_store.activate_policy_with_review(
+        &authority_store.fence(),
+        activation,
+        review_proposal_context(),
+        |binding| {
+            capability_runtime.replan_binding(binding).map_err(|error| {
+                authority_store::AuthorityStoreError::policy_regate(error.to_string())
+            })
+        },
+    )?;
     let mut execution_runtime = execution::ExecutionRuntime::recover(&mut authority_store)?;
 
     let repo = samod::Repo::build_tokio().load().await;
@@ -1531,11 +1555,15 @@ fn accept_command(
                 .projection
                 .head_log_seq;
             let fence = bridge.authority_delivery.store().fence();
-            let execution_id = bridge.authority_delivery.store_mut().commit_gated_command(
-                &fence,
-                command,
-                persisted_plan,
-            )?;
+            let execution_id = bridge
+                .authority_delivery
+                .store_mut()
+                .commit_gated_command_with_review(
+                    &fence,
+                    command,
+                    persisted_plan,
+                    review_proposal_context(),
+                )?;
             broadcast_authority_events_since(bridge, before_log_seq);
             let projection_failed = !project_authority_views(bridge);
             match disposition {
@@ -3331,11 +3359,16 @@ mod tests {
         let activation_fence = authority_delivery.store().fence();
         authority_delivery
             .store_mut()
-            .activate_policy(&activation_fence, activation, |binding| {
-                capability_runtime.replan_binding(binding).map_err(|error| {
-                    authority_store::AuthorityStoreError::policy_regate(error.to_string())
-                })
-            })
+            .activate_policy_with_review(
+                &activation_fence,
+                activation,
+                review_proposal_context(),
+                |binding| {
+                    capability_runtime.replan_binding(binding).map_err(|error| {
+                        authority_store::AuthorityStoreError::policy_regate(error.to_string())
+                    })
+                },
+            )
             .unwrap();
         let mut execution_runtime =
             execution::ExecutionRuntime::recover(authority_delivery.store_mut()).unwrap();
@@ -6015,7 +6048,12 @@ mod tests {
             };
             let plan = runtime.plan(command.clone()).unwrap();
             store
-                .commit_gated_command(&store.fence(), command, plan)
+                .commit_gated_command_with_review(
+                    &store.fence(),
+                    command,
+                    plan,
+                    review_proposal_context(),
+                )
                 .unwrap();
         }
 

@@ -11,18 +11,20 @@ use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    AcceptedIngress, EffectiveDecision, ExecutionBook, ExecutionBookSnapshotV1, ExecutionOutcome,
-    ExecutionTransition, ExecutorKind, GateBindingSnapshotV1, GateBindingV1, GateProfile,
-    IngressOutcome, IngressState, IngressStateSnapshotV1, IngressTerminalFact, Principal,
-    ProtocolError, ProtocolErrorCode, RUNTIME_REDUCER_VERSION, RawIngressItem, RejectedIngressFact,
-    RuntimeEvent, RuntimeEventBodyV2, RuntimeProjection, RuntimeProjectionSnapshotV2,
-    canonical_json, plan_ingress, stable_execution_id,
+    AcceptedIngress, BoundReviewDecisionV1, BoundReviewProposalV1, EffectiveDecision,
+    ExecutionBook, ExecutionBookSnapshotV1, ExecutionOutcome, ExecutionTransition, ExecutorKind,
+    GateBindingSnapshotV1, GateBindingV1, GateProfile, IngressOutcome, IngressState,
+    IngressStateSnapshotV1, IngressTerminalFact, PersistentReviewChain,
+    PersistentReviewChainSnapshotV1, PersistentReviewEvent, PersistentReviewOutcome, Principal,
+    ProtocolError, ProtocolErrorCode, REVIEW_LIFETIME_MS, RUNTIME_REDUCER_VERSION, RawIngressItem,
+    RejectedIngressFact, ReviewStatus, RuntimeEvent, RuntimeEventBodyV2, RuntimeProjection,
+    RuntimeProjectionSnapshotV2, Scope, canonical_json, plan_ingress, stable_execution_id,
 };
 use uuid::Uuid;
 
 use crate::capability::{CommandIntent, GateDisposition, GatePlan};
 
-const AUTHORITY_SCHEMA_VERSION: u32 = 2;
+const AUTHORITY_SCHEMA_VERSION: u32 = 3;
 const AUTHORITY_LOCK_FILE: &str = "authority.lock";
 const AUTHORITY_WAL_FILE: &str = "authority.wal";
 const AUTHORITY_SNAPSHOT_FILE: &str = "authority.snapshot";
@@ -33,6 +35,7 @@ const WAL_FIXED_BYTES: usize = WAL_MAGIC.len() + 8 + 32 + WAL_COMMIT_MARKER.len(
 const MAX_WAL_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const GENESIS_PREVIOUS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) const LOCAL_REVIEW_PRINCIPAL_ID: &str = "transport:makepad-host-review:local";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthorityStoreErrorCode {
@@ -164,11 +167,25 @@ pub(crate) struct PolicyActivation {
     pub manifest_hash: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReviewProposalContext {
+    pub(crate) expected_reviewer: Principal,
+    pub(crate) proposed_at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GatedIngressCommit {
     pub outcomes: Vec<IngressOutcome>,
     pub appended_events: Vec<RuntimeEvent>,
     pub execution_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReviewCommitResult {
+    pub(crate) outcomes: Vec<IngressOutcome>,
+    pub(crate) committed: bool,
+    pub(crate) appended_events: Vec<RuntimeEvent>,
+    pub(crate) execution_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +196,9 @@ pub(crate) struct AuthorityState {
     pub(crate) runtime_events: Vec<RuntimeEvent>,
     pub(crate) event_index: BTreeMap<String, u64>,
     pub(crate) ack_cursors: BTreeMap<String, BTreeMap<String, u64>>,
+    pub(crate) review_ingress_state: IngressStateSnapshotV1,
+    pub(crate) review_ack_cursors: BTreeMap<String, BTreeMap<String, u64>>,
+    pub(crate) review_chain: PersistentReviewChainSnapshotV1,
     pub(crate) pi_outbox: Vec<PiOutboxEntry>,
     pub(crate) policy_activation: Option<PolicyActivation>,
     pub(crate) profile_watermark: Option<GateProfile>,
@@ -199,6 +219,9 @@ impl AuthorityState {
             runtime_events: Vec::new(),
             event_index: BTreeMap::new(),
             ack_cursors: BTreeMap::new(),
+            review_ingress_state: IngressState::default().to_snapshot(),
+            review_ack_cursors: BTreeMap::new(),
+            review_chain: PersistentReviewChain::new().to_snapshot(),
             pi_outbox: Vec::new(),
             policy_activation: None,
             profile_watermark: None,
@@ -229,6 +252,9 @@ struct AuthorityCommitV2 {
     ingress_state_after: IngressStateSnapshotV1,
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
+    review_ingress_state_after: IngressStateSnapshotV1,
+    review_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
+    review_chain_after: PersistentReviewChainSnapshotV1,
     pi_outbox_ops: Vec<PiOutboxOp>,
     policy_activation_after: Option<PolicyActivation>,
     profile_watermark_after: Option<GateProfile>,
@@ -246,6 +272,9 @@ struct AuthorityCommitCandidate {
     ingress_state_after: IngressStateSnapshotV1,
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
+    review_ingress_state_after: IngressStateSnapshotV1,
+    review_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
+    review_chain_after: PersistentReviewChainSnapshotV1,
     pi_outbox_ops: Vec<PiOutboxOp>,
     policy_activation_after: Option<PolicyActivation>,
     profile_watermark_after: Option<GateProfile>,
@@ -259,6 +288,9 @@ impl AuthorityCommitCandidate {
             ingress_state_after: state.ingress_state.clone(),
             appended_events: Vec::new(),
             durable_ack_cursors_after: state.ack_cursors.clone(),
+            review_ingress_state_after: state.review_ingress_state.clone(),
+            review_ack_cursors_after: state.review_ack_cursors.clone(),
+            review_chain_after: state.review_chain.clone(),
             pi_outbox_ops: Vec::new(),
             policy_activation_after: state.policy_activation.clone(),
             profile_watermark_after: state.profile_watermark,
@@ -442,6 +474,9 @@ impl AuthorityStore {
                 ingress_state_after: state.ingress_state.clone(),
                 appended_events: Vec::new(),
                 durable_ack_cursors_after: BTreeMap::new(),
+                review_ingress_state_after: state.review_ingress_state.clone(),
+                review_ack_cursors_after: BTreeMap::new(),
+                review_chain_after: state.review_chain.clone(),
                 pi_outbox_ops: Vec::new(),
                 policy_activation_after: None,
                 profile_watermark_after: None,
@@ -511,6 +546,26 @@ impl AuthorityStore {
         activation: PolicyActivation,
         regate: impl Fn(&GateBindingV1) -> Result<GatePlan, AuthorityStoreError>,
     ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.activate_policy_inner(fence, activation, None, regate)
+    }
+
+    pub(crate) fn activate_policy_with_review(
+        &mut self,
+        fence: &WriterFence,
+        activation: PolicyActivation,
+        review_context: ReviewProposalContext,
+        regate: impl Fn(&GateBindingV1) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.activate_policy_inner(fence, activation, Some(&review_context), regate)
+    }
+
+    fn activate_policy_inner(
+        &mut self,
+        fence: &WriterFence,
+        activation: PolicyActivation,
+        review_context: Option<&ReviewProposalContext>,
+        regate: impl Fn(&GateBindingV1) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
         self.validate_fence(fence)?;
         validate_policy_activation(&activation)?;
         if self.state.profile_watermark == Some(GateProfile::Enforce)
@@ -539,6 +594,9 @@ impl AuthorityStore {
         if manifest_changed {
             let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
                 .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+            let mut review_chain =
+                PersistentReviewChain::try_from_snapshot(self.state.review_chain.clone())
+                    .map_err(|_| invalid_candidate("state.review_chain", "invalid review chain"))?;
             let mut parked_after = Vec::new();
             let mut appended_events = Vec::new();
             let mut last_log_seq = self.state.head_log_seq();
@@ -549,10 +607,69 @@ impl AuthorityStore {
                 .map(|event| event.event_id.clone());
 
             for snapshot in &self.state.parked_bindings {
+                let context = review_context.ok_or_else(|| {
+                    invalid_candidate(
+                        "activation.review_context",
+                        "manifest re-gate of an active review requires authoritative time",
+                    )
+                })?;
                 let old_binding =
                     GateBindingV1::try_from_snapshot(snapshot.clone()).map_err(|_| {
                         invalid_candidate("state.parked_bindings", "invalid parked binding")
                     })?;
+                let active_review_id = review_chain
+                    .active_review_id()
+                    .ok_or_else(|| {
+                        invalid_candidate("activation.review", "parked binding has no review")
+                    })?
+                    .to_owned();
+                let (withdrawn_chain, withdrawn_outcome) = review_chain
+                    .apply(PersistentReviewEvent::Withdraw {
+                        review_id: active_review_id.clone(),
+                        intent_hash: old_binding.intent_hash().to_owned(),
+                        manifest_hash: old_binding.manifest_hash().to_owned(),
+                        observed_at_ms: context.proposed_at_ms,
+                    })
+                    .map_err(|_| {
+                        invalid_candidate("activation.review", "review withdrawal failed")
+                    })?;
+                let PersistentReviewOutcome::Withdrawn { review_id } = withdrawn_outcome else {
+                    return Err(invalid_candidate(
+                        "activation.review",
+                        "manifest re-gate did not withdraw the review",
+                    ));
+                };
+                let withdrawn_record = withdrawn_chain
+                    .records()
+                    .iter()
+                    .find(|record| record.review_id() == review_id)
+                    .ok_or_else(|| {
+                        invalid_candidate("activation.review", "withdrawn review is missing")
+                    })?;
+                let withdrawn = RuntimeEvent::review_withdrawn(
+                    next_log_seq(last_log_seq)?,
+                    derived_event_id(
+                        "review-withdrawn",
+                        &[
+                            withdrawn_record.review_id(),
+                            &context.proposed_at_ms.to_string(),
+                        ],
+                    ),
+                    withdrawn_record,
+                    context.proposed_at_ms,
+                    parent_event_id.clone(),
+                )
+                .map_err(|_| {
+                    invalid_candidate(
+                        "runtime.review_withdrawn",
+                        "invalid manifest withdrawal event",
+                    )
+                })?;
+                last_log_seq = withdrawn.log_seq;
+                parent_event_id = Some(withdrawn.event_id.clone());
+                appended_events.push(withdrawn);
+                review_chain = withdrawn_chain;
+
                 let plan = regate(&old_binding)?;
                 let (binding, disposition) = persisted_gate_plan(plan)?;
                 validate_regated_binding(&old_binding, &binding, &activation)?;
@@ -563,7 +680,67 @@ impl AuthorityStore {
                     &binding,
                 )?;
                 match disposition {
-                    GateDisposition::Park => parked_after.push(binding.to_snapshot()),
+                    GateDisposition::Park => {
+                        let expires_at_ms = context
+                            .proposed_at_ms
+                            .checked_add(REVIEW_LIFETIME_MS)
+                            .ok_or_else(|| {
+                                invalid_candidate("activation.review", "review lifetime overflows")
+                            })?;
+                        let proposal = BoundReviewProposalV1::try_new(
+                            binding.clone(),
+                            context.expected_reviewer.clone(),
+                            context.proposed_at_ms,
+                            expires_at_ms,
+                        )
+                        .map_err(|_| {
+                            invalid_candidate(
+                                "activation.review",
+                                "regated review proposal is invalid",
+                            )
+                        })?;
+                        let (proposed_chain, outcome) = review_chain
+                            .apply(PersistentReviewEvent::Propose { proposal })
+                            .map_err(|_| {
+                                invalid_candidate(
+                                    "activation.review",
+                                    "regated review proposal failed",
+                                )
+                            })?;
+                        let PersistentReviewOutcome::Proposed { review_id, .. } = outcome else {
+                            return Err(invalid_candidate(
+                                "activation.review",
+                                "regated proposal produced an invalid outcome",
+                            ));
+                        };
+                        let proposed_record = proposed_chain
+                            .records()
+                            .iter()
+                            .find(|record| record.review_id() == review_id)
+                            .ok_or_else(|| {
+                                invalid_candidate(
+                                    "activation.review",
+                                    "regated proposal record is missing",
+                                )
+                            })?;
+                        let proposed = RuntimeEvent::review_proposed(
+                            next_log_seq(last_log_seq)?,
+                            derived_event_id("review-proposed", &[proposed_record.review_id()]),
+                            proposed_record,
+                            parent_event_id.clone(),
+                        )
+                        .map_err(|_| {
+                            invalid_candidate(
+                                "runtime.review_proposed",
+                                "invalid regated review event",
+                            )
+                        })?;
+                        last_log_seq = proposed.log_seq;
+                        parent_event_id = Some(proposed.event_id.clone());
+                        appended_events.push(proposed);
+                        review_chain = proposed_chain;
+                        parked_after.push(binding.to_snapshot());
+                    }
                     GateDisposition::Query
                     | GateDisposition::Dispatch
                     | GateDisposition::DispatchCompatibility => {
@@ -592,6 +769,7 @@ impl AuthorityStore {
             }
             candidate.appended_events = appended_events;
             candidate.parked_bindings_after = parked_after;
+            candidate.review_chain_after = review_chain.to_snapshot();
             candidate.execution_book_after = book.to_snapshot();
         }
 
@@ -603,6 +781,28 @@ impl AuthorityStore {
         fence: &WriterFence,
         principal: Principal,
         raw: RawIngressItem,
+        plan: impl Fn(&AcceptedIngress) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<GatedIngressCommit, AuthorityStoreError> {
+        self.commit_gated_ingress_inner(fence, principal, raw, None, plan)
+    }
+
+    pub(crate) fn commit_gated_ingress_with_review(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+        review_context: ReviewProposalContext,
+        plan: impl Fn(&AcceptedIngress) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<GatedIngressCommit, AuthorityStoreError> {
+        self.commit_gated_ingress_inner(fence, principal, raw, Some(&review_context), plan)
+    }
+
+    fn commit_gated_ingress_inner(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+        review_context: Option<&ReviewProposalContext>,
         plan: impl Fn(&AcceptedIngress) -> Result<GatePlan, AuthorityStoreError>,
     ) -> Result<GatedIngressCommit, AuthorityStoreError> {
         self.validate_fence(fence)?;
@@ -660,6 +860,10 @@ impl AuthorityStore {
         let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
             .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
         let mut parked = self.state.parked_bindings.clone();
+        let mut review_chain = PersistentReviewChain::try_from_snapshot(
+            self.state.review_chain.clone(),
+        )
+        .map_err(|_| invalid_candidate("state.review_chain", "invalid persistent review chain"))?;
         let mut appended_events = Vec::new();
         let mut pi_outbox_ops = Vec::new();
         let mut execution_ids = Vec::new();
@@ -739,10 +943,12 @@ impl AuthorityStore {
                         &mut last_log_seq,
                         &mut parent_event_id,
                         &mut parked,
+                        &mut review_chain,
                         &mut book,
                         binding.clone(),
                         disposition,
                         self.state.policy_activation.as_ref(),
+                        review_context,
                     )?;
                     if let Some(execution_id) = execution_id {
                         if compatibility_pi_delivery(&binding) {
@@ -770,6 +976,7 @@ impl AuthorityStore {
         candidate.appended_events = appended_events.clone();
         candidate.pi_outbox_ops = pi_outbox_ops;
         candidate.parked_bindings_after = parked;
+        candidate.review_chain_after = review_chain.to_snapshot();
         candidate.execution_book_after = book.to_snapshot();
         self.commit_candidate(fence, candidate)?;
         Ok(GatedIngressCommit {
@@ -784,6 +991,26 @@ impl AuthorityStore {
         fence: &WriterFence,
         command: CommandIntent,
         plan: GatePlan,
+    ) -> Result<String, AuthorityStoreError> {
+        self.commit_gated_command_inner(fence, command, plan, None)
+    }
+
+    pub(crate) fn commit_gated_command_with_review(
+        &mut self,
+        fence: &WriterFence,
+        command: CommandIntent,
+        plan: GatePlan,
+        review_context: ReviewProposalContext,
+    ) -> Result<String, AuthorityStoreError> {
+        self.commit_gated_command_inner(fence, command, plan, Some(&review_context))
+    }
+
+    fn commit_gated_command_inner(
+        &mut self,
+        fence: &WriterFence,
+        command: CommandIntent,
+        plan: GatePlan,
+        review_context: Option<&ReviewProposalContext>,
     ) -> Result<String, AuthorityStoreError> {
         self.validate_fence(fence)?;
         let expected_execution_id =
@@ -813,6 +1040,10 @@ impl AuthorityStore {
         let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
         let mut events = Vec::new();
         let mut parked = self.state.parked_bindings.clone();
+        let mut review_chain = PersistentReviewChain::try_from_snapshot(
+            self.state.review_chain.clone(),
+        )
+        .map_err(|_| invalid_candidate("state.review_chain", "invalid persistent review chain"))?;
         let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
             .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
         let mut last_log_seq = self.state.head_log_seq();
@@ -826,16 +1057,335 @@ impl AuthorityStore {
             &mut last_log_seq,
             &mut parent_event_id,
             &mut parked,
+            &mut review_chain,
             &mut book,
             binding,
             disposition,
             self.state.policy_activation.as_ref(),
+            review_context,
         )?;
         candidate.appended_events = events;
         candidate.parked_bindings_after = parked;
+        candidate.review_chain_after = review_chain.to_snapshot();
         candidate.execution_book_after = book.to_snapshot();
         self.commit_candidate(fence, candidate)?;
         Ok(outcome_execution_id.unwrap_or(expected_execution_id))
+    }
+
+    pub(crate) fn commit_review_response(
+        &mut self,
+        fence: &WriterFence,
+        reviewer: Principal,
+        raw: RawIngressItem,
+        observed_at_ms: u64,
+    ) -> Result<ReviewCommitResult, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let ingress = IngressState::try_from_snapshot(self.state.review_ingress_state.clone())
+            .map_err(|_| {
+                invalid_candidate("state.review_ingress_state", "invalid review ingress state")
+            })?;
+        let transition = plan_ingress(&ingress, reviewer.clone(), raw)
+            .map_err(|_| invalid_candidate("review.ingress", "review ingress planning failed"))?;
+        if transition.outcomes.iter().all(|outcome| {
+            matches!(
+                outcome,
+                IngressOutcome::Duplicate { .. } | IngressOutcome::Conflict { .. }
+            )
+        }) {
+            return Ok(ReviewCommitResult {
+                outcomes: transition.outcomes,
+                committed: false,
+                appended_events: Vec::new(),
+                execution_ids: Vec::new(),
+            });
+        }
+
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        candidate.review_ingress_state_after = transition.next_state.to_snapshot();
+        candidate.review_ack_cursors_after =
+            ack_cursors_from_ingress(&candidate.review_ingress_state_after);
+        let mut chain =
+            PersistentReviewChain::try_from_snapshot(self.state.review_chain.clone())
+                .map_err(|_| invalid_candidate("state.review_chain", "invalid review chain"))?;
+        let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+            .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+        let mut parked = self.state.parked_bindings.clone();
+        let mut appended_events = Vec::new();
+        let mut execution_ids = Vec::new();
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+
+        for fact in &transition.terminal_facts {
+            let IngressTerminalFact::Accepted(accepted) = fact else {
+                let IngressTerminalFact::Rejected(rejected) = fact else {
+                    unreachable!("review ingress terminal fact is exhaustive")
+                };
+                // Bind the diagnostic to the current authority subject while
+                // persisting only the response ID and a stable redacted code.
+                append_ignored_review_decision(
+                    &mut appended_events,
+                    &mut last_log_seq,
+                    &mut parent_event_id,
+                    &chain,
+                    None,
+                    &rejected.ingress_id,
+                    observed_at_ms,
+                    "invalid_review_ingress",
+                )?;
+                continue;
+            };
+            let response_id = accepted.item().ingress_id().to_owned();
+            let parsed = parse_review_response(accepted);
+            let parsed = match parsed {
+                Ok(parsed) => parsed,
+                Err(code) => {
+                    append_ignored_review_decision(
+                        &mut appended_events,
+                        &mut last_log_seq,
+                        &mut parent_event_id,
+                        &chain,
+                        None,
+                        &response_id,
+                        observed_at_ms,
+                        code,
+                    )?;
+                    continue;
+                }
+            };
+            let decision = BoundReviewDecisionV1::try_new(
+                parsed.review_id.clone(),
+                parsed.intent_hash.clone(),
+                parsed.manifest_hash.clone(),
+                reviewer.clone(),
+                Scope {
+                    app_id: accepted.item().app_id().to_owned(),
+                },
+                observed_at_ms,
+            );
+            let decision = match decision {
+                Ok(decision) => decision,
+                Err(_) => {
+                    append_ignored_review_decision(
+                        &mut appended_events,
+                        &mut last_log_seq,
+                        &mut parent_event_id,
+                        &chain,
+                        Some(&parsed.review_id),
+                        &response_id,
+                        observed_at_ms,
+                        "invalid_review_binding",
+                    )?;
+                    continue;
+                }
+            };
+            let review_event = match parsed.action {
+                ReviewResponseAction::Approve => PersistentReviewEvent::Approve {
+                    decision: decision.clone(),
+                },
+                ReviewResponseAction::Reject => PersistentReviewEvent::Reject {
+                    decision: decision.clone(),
+                },
+                ReviewResponseAction::Defer => PersistentReviewEvent::Defer {
+                    decision: decision.clone(),
+                },
+            };
+            let (next_chain, outcome) = match chain.apply(review_event) {
+                Ok(result) => result,
+                Err(_) => {
+                    append_ignored_review_decision(
+                        &mut appended_events,
+                        &mut last_log_seq,
+                        &mut parent_event_id,
+                        &chain,
+                        Some(&parsed.review_id),
+                        &response_id,
+                        observed_at_ms,
+                        "invalid_review_transition",
+                    )?;
+                    continue;
+                }
+            };
+            let record = next_chain
+                .records()
+                .iter()
+                .find(|record| record.review_id() == parsed.review_id)
+                .ok_or_else(|| {
+                    invalid_candidate("review.outcome", "review outcome record is missing")
+                })?;
+
+            match outcome {
+                PersistentReviewOutcome::Approved { review_id, binding } => {
+                    let reviewed = binding.authorize_review(&review_id).map_err(|_| {
+                        invalid_candidate("review.approve", "review authorization failed")
+                    })?;
+                    let (next_book, execution_outcome) = book
+                        .apply(ExecutionTransition::Request { binding: reviewed })
+                        .map_err(|_| {
+                            invalid_candidate(
+                                "review.execution",
+                                "approved review execution request failed",
+                            )
+                        })?;
+                    book = next_book;
+                    let execution_id = execution_outcome_id(&execution_outcome).to_owned();
+                    let approved = RuntimeEvent::review_approved(
+                        next_log_seq(last_log_seq)?,
+                        derived_event_id("review-approved", &[&response_id]),
+                        response_id.clone(),
+                        record,
+                        &decision,
+                        &execution_id,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        invalid_candidate("runtime.review_approved", "invalid approved event")
+                    })?;
+                    last_log_seq = approved.log_seq;
+                    parent_event_id = Some(approved.event_id.clone());
+                    appended_events.push(approved);
+                    append_execution_event(
+                        &mut appended_events,
+                        &mut last_log_seq,
+                        &mut parent_event_id,
+                        &book,
+                        &execution_outcome,
+                    )?;
+                    remove_parked_binding(&mut parked, binding.source_event_id())?;
+                    execution_ids.push(execution_id);
+                }
+                PersistentReviewOutcome::Rejected { .. } => {
+                    let rejected = RuntimeEvent::review_rejected(
+                        next_log_seq(last_log_seq)?,
+                        derived_event_id("review-rejected", &[&response_id]),
+                        response_id,
+                        record,
+                        &decision,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        invalid_candidate("runtime.review_rejected", "invalid rejected event")
+                    })?;
+                    last_log_seq = rejected.log_seq;
+                    parent_event_id = Some(rejected.event_id.clone());
+                    appended_events.push(rejected);
+                    remove_parked_binding(
+                        &mut parked,
+                        record.proposal().binding().source_event_id(),
+                    )?;
+                }
+                PersistentReviewOutcome::Deferred { .. } => {
+                    let deferred = RuntimeEvent::review_deferred(
+                        next_log_seq(last_log_seq)?,
+                        derived_event_id("review-deferred", &[&response_id]),
+                        response_id,
+                        record,
+                        &decision,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        invalid_candidate("runtime.review_deferred", "invalid deferred event")
+                    })?;
+                    last_log_seq = deferred.log_seq;
+                    parent_event_id = Some(deferred.event_id.clone());
+                    appended_events.push(deferred);
+                }
+                _ => {
+                    return Err(invalid_candidate(
+                        "review.outcome",
+                        "wire review produced a system-only outcome",
+                    ));
+                }
+            }
+            chain = next_chain;
+        }
+
+        candidate.appended_events = appended_events.clone();
+        candidate.review_chain_after = chain.to_snapshot();
+        candidate.parked_bindings_after = parked;
+        candidate.execution_book_after = book.to_snapshot();
+        self.commit_candidate(fence, candidate)?;
+        Ok(ReviewCommitResult {
+            outcomes: transition.outcomes,
+            committed: true,
+            appended_events,
+            execution_ids,
+        })
+    }
+
+    pub(crate) fn commit_due_review_expiries(
+        &mut self,
+        fence: &WriterFence,
+        observed_at_ms: u64,
+    ) -> Result<bool, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let chain = PersistentReviewChain::try_from_snapshot(self.state.review_chain.clone())
+            .map_err(|_| invalid_candidate("state.review_chain", "invalid review chain"))?;
+        let Some(active_review_id) = chain.active_review_id() else {
+            return Ok(false);
+        };
+        let record = chain
+            .records()
+            .iter()
+            .find(|record| record.review_id() == active_review_id)
+            .ok_or_else(|| invalid_candidate("review.expiry", "active review is missing"))?;
+        if observed_at_ms < record.proposal().expires_at_ms() {
+            return Ok(false);
+        }
+        let binding = record.proposal().binding();
+        let (next_chain, outcome) = chain
+            .apply(PersistentReviewEvent::Expire {
+                review_id: active_review_id.to_owned(),
+                intent_hash: binding.intent_hash().to_owned(),
+                manifest_hash: binding.manifest_hash().to_owned(),
+                observed_at_ms,
+            })
+            .map_err(|_| invalid_candidate("review.expiry", "invalid expiry transition"))?;
+        let PersistentReviewOutcome::Expired { review_id } = outcome else {
+            return Err(invalid_candidate(
+                "review.expiry",
+                "expiry did not produce an expired outcome",
+            ));
+        };
+        let expired_record = next_chain
+            .records()
+            .iter()
+            .find(|record| record.review_id() == review_id)
+            .ok_or_else(|| invalid_candidate("review.expiry", "expired review is missing"))?;
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+        let event = RuntimeEvent::review_expired(
+            next_log_seq(last_log_seq)?,
+            derived_event_id(
+                "review-expired",
+                &[expired_record.review_id(), &observed_at_ms.to_string()],
+            ),
+            expired_record,
+            observed_at_ms,
+            parent_event_id.clone(),
+        )
+        .map_err(|_| invalid_candidate("runtime.review_expired", "invalid expired event"))?;
+        last_log_seq = event.log_seq;
+        parent_event_id = Some(event.event_id.clone());
+        debug_assert_eq!(last_log_seq, self.state.head_log_seq() + 1);
+        debug_assert!(parent_event_id.is_some());
+        candidate.appended_events.push(event);
+        candidate.review_chain_after = next_chain.to_snapshot();
+        candidate.parked_bindings_after = self.state.parked_bindings.clone();
+        remove_parked_binding(
+            &mut candidate.parked_bindings_after,
+            expired_record.proposal().binding().source_event_id(),
+        )?;
+        self.commit_candidate(fence, candidate)?;
+        Ok(true)
     }
 
     pub(crate) fn commit_execution_transition(
@@ -1070,6 +1620,9 @@ impl AuthorityStore {
         let candidate = AuthorityCommitCandidate {
             durable_ack_cursors_after: ack_cursors_from_ingress(&ingress_state_after),
             ingress_state_after,
+            review_ingress_state_after: self.state.review_ingress_state.clone(),
+            review_ack_cursors_after: self.state.review_ack_cursors.clone(),
+            review_chain_after: self.state.review_chain.clone(),
             appended_events,
             pi_outbox_ops,
             policy_activation_after: self.state.policy_activation.clone(),
@@ -1149,6 +1702,26 @@ impl AuthorityStore {
                 "candidate ack cursors do not match ingress state",
             ));
         }
+        IngressState::try_from_snapshot(candidate.review_ingress_state_after.clone()).map_err(
+            |_| {
+                AuthorityStoreError::new(
+                    AuthorityStoreErrorCode::InvalidCandidate,
+                    Some("candidate.review_ingress_state_after"),
+                    "candidate review ingress snapshot is invalid",
+                )
+            },
+        )?;
+        if ack_cursors_from_ingress(&candidate.review_ingress_state_after)
+            != candidate.review_ack_cursors_after
+        {
+            return Err(invalid_candidate(
+                "candidate.review_ack_cursors_after",
+                "candidate review ack cursors do not match review ingress state",
+            ));
+        }
+        PersistentReviewChain::try_from_snapshot(candidate.review_chain_after.clone()).map_err(
+            |_| invalid_candidate("candidate.review_chain_after", "invalid review chain"),
+        )?;
         let execution_book = ExecutionBook::try_from_snapshot(
             candidate.execution_book_after.clone(),
         )
@@ -1181,6 +1754,9 @@ impl AuthorityStore {
         let mut next = self.state.clone();
         next.ingress_state = candidate.ingress_state_after.clone();
         next.ack_cursors = candidate.durable_ack_cursors_after.clone();
+        next.review_ingress_state = candidate.review_ingress_state_after.clone();
+        next.review_ack_cursors = candidate.review_ack_cursors_after.clone();
+        next.review_chain = candidate.review_chain_after.clone();
         for event in &candidate.appended_events {
             if next.event_index.contains_key(&event.event_id) {
                 return Err(AuthorityStoreError::new(
@@ -1258,6 +1834,9 @@ impl AuthorityStore {
             ingress_state_after: candidate.ingress_state_after,
             appended_events: candidate.appended_events,
             durable_ack_cursors_after: candidate.durable_ack_cursors_after,
+            review_ingress_state_after: candidate.review_ingress_state_after,
+            review_ack_cursors_after: candidate.review_ack_cursors_after,
+            review_chain_after: candidate.review_chain_after,
             pi_outbox_ops: candidate.pi_outbox_ops,
             policy_activation_after: candidate.policy_activation_after,
             profile_watermark_after: candidate.profile_watermark_after,
@@ -1931,10 +2510,12 @@ fn append_initial_gate(
     last_log_seq: &mut u64,
     parent_event_id: &mut Option<String>,
     parked: &mut Vec<GateBindingSnapshotV1>,
+    review_chain: &mut PersistentReviewChain,
     book: &mut ExecutionBook,
     binding: GateBindingV1,
     disposition: GateDisposition,
     activation: Option<&PolicyActivation>,
+    review_context: Option<&ReviewProposalContext>,
 ) -> Result<Option<String>, AuthorityStoreError> {
     validate_binding_activation(&binding, activation)?;
     validate_disposition(&binding, disposition)?;
@@ -1951,7 +2532,95 @@ fn append_initial_gate(
 
     match disposition {
         GateDisposition::Park => {
+            let context = review_context.ok_or_else(|| {
+                invalid_candidate(
+                    "review.proposal_context",
+                    "an enforced Park requires authoritative reviewer and proposal time",
+                )
+            })?;
+            let expires_at_ms = context
+                .proposed_at_ms
+                .checked_add(REVIEW_LIFETIME_MS)
+                .ok_or_else(|| {
+                    invalid_candidate("review.proposed_at_ms", "review lifetime overflows")
+                })?;
+            let proposal = BoundReviewProposalV1::try_new(
+                binding.clone(),
+                context.expected_reviewer.clone(),
+                context.proposed_at_ms,
+                expires_at_ms,
+            )
+            .map_err(|_| invalid_candidate("review.proposal", "invalid review proposal"))?;
+            let (next_chain, outcome) = review_chain
+                .apply(PersistentReviewEvent::Propose { proposal })
+                .map_err(|_| invalid_candidate("review.propose", "invalid review transition"))?;
+            let PersistentReviewOutcome::Proposed {
+                review_id,
+                replaced_review_id,
+            } = outcome
+            else {
+                return Err(invalid_candidate(
+                    "review.propose",
+                    "proposal did not produce a proposed outcome",
+                ));
+            };
+
+            if let Some(replaced_review_id) = replaced_review_id {
+                let replaced = next_chain
+                    .records()
+                    .iter()
+                    .find(|record| record.review_id() == replaced_review_id)
+                    .ok_or_else(|| {
+                        invalid_candidate("review.replaced", "replaced review is missing")
+                    })?;
+                let replaced_source = replaced.proposal().binding().source_event_id();
+                let Some(position) = parked
+                    .iter()
+                    .position(|snapshot| snapshot.source_event_id == replaced_source)
+                else {
+                    return Err(invalid_candidate(
+                        "review.replaced",
+                        "replaced review has no parked binding",
+                    ));
+                };
+                parked.remove(position);
+                let withdrawn = RuntimeEvent::review_withdrawn(
+                    next_log_seq(*last_log_seq)?,
+                    derived_event_id(
+                        "review-withdrawn",
+                        &[replaced.review_id(), &context.proposed_at_ms.to_string()],
+                    ),
+                    replaced,
+                    context.proposed_at_ms,
+                    parent_event_id.clone(),
+                )
+                .map_err(|_| {
+                    invalid_candidate("runtime.review_withdrawn", "invalid review event")
+                })?;
+                *last_log_seq = withdrawn.log_seq;
+                *parent_event_id = Some(withdrawn.event_id.clone());
+                events.push(withdrawn);
+            }
+
+            let proposed_record = next_chain
+                .records()
+                .iter()
+                .find(|record| record.review_id() == review_id)
+                .ok_or_else(|| invalid_candidate("review.proposed", "new review is missing"))?;
             parked.push(binding.to_snapshot());
+            let proposed = RuntimeEvent::review_proposed(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id("review-proposed", &[proposed_record.review_id()]),
+                proposed_record,
+                parent_event_id.clone(),
+            )
+            .map_err(|_| {
+                invalid_candidate("runtime.review_proposed", "invalid review proposal event")
+            })?;
+            *last_log_seq = proposed.log_seq;
+            *parent_event_id = Some(proposed.event_id.clone());
+            events.push(proposed);
+            *review_chain = next_chain;
             Ok(None)
         }
         GateDisposition::Refuse => Ok(None),
@@ -1967,6 +2636,130 @@ fn append_initial_gate(
             Ok(Some(execution_id))
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReviewResponseAction {
+    Approve,
+    Reject,
+    Defer,
+}
+
+struct ParsedReviewResponse {
+    action: ReviewResponseAction,
+    review_id: String,
+    intent_hash: String,
+    manifest_hash: String,
+}
+
+fn parse_review_response(accepted: &AcceptedIngress) -> Result<ParsedReviewResponse, &'static str> {
+    let action = match accepted.item().action() {
+        "review.approve" => ReviewResponseAction::Approve,
+        "review.reject" => ReviewResponseAction::Reject,
+        "review.defer" => ReviewResponseAction::Defer,
+        _ => return Err("unsupported_review_action"),
+    };
+    let object = accepted
+        .item()
+        .payload()
+        .as_object()
+        .filter(|object| object.len() == 3)
+        .ok_or("invalid_review_payload")?;
+    if !["review_id", "intent_hash", "manifest_hash"]
+        .iter()
+        .all(|key| object.contains_key(*key))
+    {
+        return Err("invalid_review_payload");
+    }
+    let string = |key| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or("invalid_review_payload")
+    };
+    Ok(ParsedReviewResponse {
+        action,
+        review_id: string("review_id")?,
+        intent_hash: string("intent_hash")?,
+        manifest_hash: string("manifest_hash")?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_ignored_review_decision(
+    events: &mut Vec<RuntimeEvent>,
+    last_log_seq: &mut u64,
+    parent_event_id: &mut Option<String>,
+    chain: &PersistentReviewChain,
+    candidate_review_id: Option<&str>,
+    response_id: &str,
+    observed_at_ms: u64,
+    code: &str,
+) -> Result<(), AuthorityStoreError> {
+    let record = candidate_review_id
+        .and_then(|review_id| {
+            chain
+                .records()
+                .iter()
+                .find(|record| record.review_id() == review_id)
+        })
+        .or_else(|| {
+            chain.active_review_id().and_then(|active| {
+                chain
+                    .records()
+                    .iter()
+                    .find(|record| record.review_id() == active)
+            })
+        })
+        .or_else(|| chain.records().last());
+    let Some(record) = record else {
+        // There is no authoritative subject to which an ignored decision can
+        // bind. The isolated ingress cursor is still durably advanced.
+        return Ok(());
+    };
+    let proposal = record.proposal();
+    let binding = proposal.binding();
+    let decision = BoundReviewDecisionV1::try_new(
+        record.review_id(),
+        binding.intent_hash(),
+        binding.manifest_hash(),
+        proposal.expected_reviewer().clone(),
+        binding.scope().clone(),
+        observed_at_ms,
+    )
+    .map_err(|_| invalid_candidate("review.ignored", "invalid ignored review binding"))?;
+    let event = RuntimeEvent::review_decision_ignored(
+        next_log_seq(*last_log_seq)?,
+        derived_event_id("review-decision-ignored", &[response_id]),
+        response_id,
+        record,
+        &decision,
+        code,
+        parent_event_id.clone(),
+    )
+    .map_err(|_| invalid_candidate("runtime.review_ignored", "invalid ignored review event"))?;
+    *last_log_seq = event.log_seq;
+    *parent_event_id = Some(event.event_id.clone());
+    events.push(event);
+    Ok(())
+}
+
+fn remove_parked_binding(
+    parked: &mut Vec<GateBindingSnapshotV1>,
+    source_event_id: &str,
+) -> Result<(), AuthorityStoreError> {
+    let Some(position) = parked
+        .iter()
+        .position(|binding| binding.source_event_id == source_event_id)
+    else {
+        return Err(invalid_candidate(
+            "review.parked_binding",
+            "review subject has no parked binding",
+        ));
+    };
+    parked.remove(position);
+    Ok(())
 }
 
 fn terminal_execution_id(transition: &ExecutionTransition) -> Option<&str> {
@@ -2334,6 +3127,9 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
     let mut previous_state_hash = genesis.commit.state_hash_after.clone();
     let mut previous_ingress = genesis.commit.ingress_state_after.clone();
     let mut previous_acks = genesis.commit.durable_ack_cursors_after.clone();
+    let mut previous_review_ingress = genesis.commit.review_ingress_state_after.clone();
+    let mut previous_review_acks = genesis.commit.review_ack_cursors_after.clone();
+    let mut previous_review_chain = genesis.commit.review_chain_after.clone();
     let mut previous_policy_activation = genesis.commit.policy_activation_after.clone();
     let mut previous_profile_watermark = genesis.commit.profile_watermark_after;
     let mut previous_parked_bindings = genesis.commit.parked_bindings_after.clone();
@@ -2372,6 +3168,24 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
                 "ack cursor projection mismatch",
             ));
         }
+        IngressState::try_from_snapshot(frame.commit.review_ingress_state_after.clone()).map_err(
+            |_| {
+                corrupt_wal(
+                    "commit.review_ingress_state_after",
+                    "invalid review ingress",
+                )
+            },
+        )?;
+        if ack_cursors_from_ingress(&frame.commit.review_ingress_state_after)
+            != frame.commit.review_ack_cursors_after
+        {
+            return Err(corrupt_wal(
+                "commit.review_ack_cursors",
+                "review ack cursor projection mismatch",
+            ));
+        }
+        PersistentReviewChain::try_from_snapshot(frame.commit.review_chain_after.clone())
+            .map_err(|_| corrupt_wal("commit.review_chain_after", "invalid review chain"))?;
         ExecutionBook::try_from_snapshot(frame.commit.execution_book_after.clone())
             .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
         validate_policy_fields(
@@ -2441,7 +3255,13 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
                 .event_index
                 .insert(event.event_id.clone(), event.log_seq);
         }
+        pi_validation_state.generation = frame.commit.generation;
+        pi_validation_state.ingress_state = frame.commit.ingress_state_after.clone();
+        pi_validation_state.ack_cursors = frame.commit.durable_ack_cursors_after.clone();
         pi_validation_state.policy_activation = frame.commit.policy_activation_after.clone();
+        pi_validation_state.review_ingress_state = frame.commit.review_ingress_state_after.clone();
+        pi_validation_state.review_ack_cursors = frame.commit.review_ack_cursors_after.clone();
+        pi_validation_state.review_chain = frame.commit.review_chain_after.clone();
         pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
         pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
         pi_validation_state.parked_source_index = parked_index;
@@ -2449,12 +3269,24 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         pi_validation_state.execution_book = frame.commit.execution_book_after.clone();
         pi_validation_state.execution_index = execution_index;
         pi_validation_state.source_execution_index = source_execution_index;
+        pi_validation_state.projection = frame.commit.projection_after.clone();
         apply_pi_outbox_enqueues(&mut pi_validation_state, &frame.commit.pi_outbox_ops)?;
+        if hash_serialized(&pi_validation_state)? != frame.commit.state_hash_after {
+            return Err(corrupt_wal(
+                "commit.state_hash_after",
+                "WAL frame state hash does not match semantic replay",
+            ));
+        }
+        validate_authority_state(&pi_validation_state)
+            .map_err(|_| corrupt_wal("commit.state", "WAL frame authority state is invalid"))?;
 
         if index > 0
             && frame.commit.ingress_state_after == previous_ingress
             && frame.commit.appended_events.is_empty()
             && frame.commit.durable_ack_cursors_after == previous_acks
+            && frame.commit.review_ingress_state_after == previous_review_ingress
+            && frame.commit.review_ack_cursors_after == previous_review_acks
+            && frame.commit.review_chain_after == previous_review_chain
             && frame.commit.pi_outbox_ops.is_empty()
             && frame.commit.policy_activation_after == previous_policy_activation
             && frame.commit.profile_watermark_after == previous_profile_watermark
@@ -2468,6 +3300,9 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         previous_state_hash = frame.commit.state_hash_after.clone();
         previous_ingress = frame.commit.ingress_state_after.clone();
         previous_acks = frame.commit.durable_ack_cursors_after.clone();
+        previous_review_ingress = frame.commit.review_ingress_state_after.clone();
+        previous_review_acks = frame.commit.review_ack_cursors_after.clone();
+        previous_review_chain = frame.commit.review_chain_after.clone();
         previous_policy_activation = frame.commit.policy_activation_after.clone();
         previous_profile_watermark = frame.commit.profile_watermark_after;
         previous_parked_bindings = frame.commit.parked_bindings_after.clone();
@@ -2534,6 +3369,9 @@ fn validate_exact_genesis(commit: &AuthorityCommitV2) -> Result<(), AuthoritySto
         || commit.ingress_state_after != expected.ingress_state
         || !commit.appended_events.is_empty()
         || !commit.durable_ack_cursors_after.is_empty()
+        || commit.review_ingress_state_after != expected.review_ingress_state
+        || !commit.review_ack_cursors_after.is_empty()
+        || commit.review_chain_after != expected.review_chain
         || !commit.pi_outbox_ops.is_empty()
         || commit.policy_activation_after.is_some()
         || commit.profile_watermark_after.is_some()
@@ -2598,6 +3436,25 @@ fn apply_commit(
         ));
     }
     next.ack_cursors = commit.durable_ack_cursors_after.clone();
+    IngressState::try_from_snapshot(commit.review_ingress_state_after.clone()).map_err(|_| {
+        corrupt_wal(
+            "commit.review_ingress_state_after",
+            "invalid review ingress",
+        )
+    })?;
+    if ack_cursors_from_ingress(&commit.review_ingress_state_after)
+        != commit.review_ack_cursors_after
+    {
+        return Err(corrupt_wal(
+            "commit.review_ack_cursors",
+            "review ack cursor projection mismatch",
+        ));
+    }
+    PersistentReviewChain::try_from_snapshot(commit.review_chain_after.clone())
+        .map_err(|_| corrupt_wal("commit.review_chain_after", "invalid review chain"))?;
+    next.review_ingress_state = commit.review_ingress_state_after.clone();
+    next.review_ack_cursors = commit.review_ack_cursors_after.clone();
+    next.review_chain = commit.review_chain_after.clone();
 
     for event in &commit.appended_events {
         if next.event_index.contains_key(&event.event_id) {
@@ -2962,6 +3819,9 @@ fn validate_snapshot(
         || snapshot.head_commit_hash != frame.commit_hash
         || snapshot.state.ingress_state != frame.commit.ingress_state_after
         || snapshot.state.ack_cursors != frame.commit.durable_ack_cursors_after
+        || snapshot.state.review_ingress_state != frame.commit.review_ingress_state_after
+        || snapshot.state.review_ack_cursors != frame.commit.review_ack_cursors_after
+        || snapshot.state.review_chain != frame.commit.review_chain_after
         || snapshot.state.policy_activation != frame.commit.policy_activation_after
         || snapshot.state.profile_watermark != frame.commit.profile_watermark_after
         || snapshot.state.parked_bindings != frame.commit.parked_bindings_after
@@ -3000,6 +3860,9 @@ fn validate_snapshot(
                 .insert(event.event_id.clone(), event.log_seq);
         }
         pi_validation_state.policy_activation = frame.commit.policy_activation_after.clone();
+        pi_validation_state.review_ingress_state = frame.commit.review_ingress_state_after.clone();
+        pi_validation_state.review_ack_cursors = frame.commit.review_ack_cursors_after.clone();
+        pi_validation_state.review_chain = frame.commit.review_chain_after.clone();
         pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
         pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
         pi_validation_state.parked_source_index = frame.commit.parked_source_index_after.clone();
@@ -3066,6 +3929,20 @@ fn validate_active_execution_authority_facts(
                     "active execution ledger facts are missing",
                 )
             })?;
+        let reviewed_gate = binding.effective_decision() == EffectiveDecision::ReviewedDispatch
+            && gate.effective_decision == EffectiveDecision::Park
+            && binding.review_authorization_id().is_some_and(|review_id| {
+                state
+                    .projection
+                    .reviews
+                    .get(review_id)
+                    .is_some_and(|review| {
+                        review.status == ReviewStatus::Approved
+                            && review.source_event_id == source_event_id
+                            && review.intent_hash == binding.intent_hash()
+                            && review.execution_id.as_deref() == Some(item.execution_id.as_str())
+                    })
+            });
 
         if command.source_event_id != source_event_id
             || command.action != binding.intent().action()
@@ -3082,7 +3959,7 @@ fn validate_active_execution_authority_facts(
             || gate.profile != binding.profile()
             || gate.permission != binding.permission()
             || gate.policy_decision != binding.policy_decision()
-            || gate.effective_decision != binding.effective_decision()
+            || (gate.effective_decision != binding.effective_decision() && !reviewed_gate)
             || gate.enforced != binding.enforced()
             || gate.compatibility_override != binding.compatibility_override()
             || ledger.execution_id != item.execution_id
@@ -3096,6 +3973,78 @@ fn validate_active_execution_authority_facts(
                 "active execution facts do not match authority events",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_review_authority(
+    state: &AuthorityState,
+    chain: &PersistentReviewChain,
+) -> Result<(), AuthorityStoreError> {
+    if chain.records().len() != state.projection.reviews.len() {
+        return Err(corrupt_snapshot(
+            "snapshot.review_projection",
+            "review chain and projection cardinality differ",
+        ));
+    }
+    for record in chain.records() {
+        let proposal = record.proposal();
+        let binding = proposal.binding();
+        let projected = state
+            .projection
+            .reviews
+            .get(record.review_id())
+            .ok_or_else(|| {
+                corrupt_snapshot(
+                    "snapshot.review_projection",
+                    "review projection record is missing",
+                )
+            })?;
+        if projected.source_event_id != binding.source_event_id()
+            || projected.action != binding.intent().action()
+            || projected.intent_hash != binding.intent_hash()
+            || projected.principal_id != proposal.expected_reviewer().id
+            || projected.scope_app_id != binding.scope().app_id
+            || projected.manifest_hash != binding.manifest_hash()
+            || projected.proposed_at_ms != proposal.proposed_at_ms()
+            || projected.expires_at_ms != proposal.expires_at_ms()
+            || projected.status != record.status()
+        {
+            return Err(corrupt_snapshot(
+                "snapshot.review_projection",
+                "review projection does not match persistent subject",
+            ));
+        }
+    }
+
+    match chain.active_review_id() {
+        Some(active_review_id) => {
+            let active = chain
+                .records()
+                .iter()
+                .find(|record| record.review_id() == active_review_id)
+                .ok_or_else(|| {
+                    corrupt_snapshot("snapshot.review_chain", "active review is missing")
+                })?;
+            if !matches!(
+                active.status(),
+                ReviewStatus::Pending | ReviewStatus::Deferred
+            ) || state.parked_bindings.as_slice()
+                != [active.proposal().binding().to_snapshot()].as_slice()
+            {
+                return Err(corrupt_snapshot(
+                    "snapshot.review_binding",
+                    "active review must own the only parked binding",
+                ));
+            }
+        }
+        None if !state.parked_bindings.is_empty() => {
+            return Err(corrupt_snapshot(
+                "snapshot.review_binding",
+                "terminal review state cannot retain a parked binding",
+            ));
+        }
+        None => {}
     }
     Ok(())
 }
@@ -3117,6 +4066,16 @@ fn validate_authority_state(
             "snapshot ack mismatch",
         ));
     }
+    IngressState::try_from_snapshot(state.review_ingress_state.clone())
+        .map_err(|_| corrupt_snapshot("snapshot.review_ingress_state", "invalid review ingress"))?;
+    if state.review_ack_cursors != ack_cursors_from_ingress(&state.review_ingress_state) {
+        return Err(corrupt_snapshot(
+            "snapshot.review_ack_cursors",
+            "snapshot review ack mismatch",
+        ));
+    }
+    let review_chain = PersistentReviewChain::try_from_snapshot(state.review_chain.clone())
+        .map_err(|_| corrupt_snapshot("snapshot.review_chain", "invalid review chain"))?;
     let projection = RuntimeProjection::rebuild(&state.runtime_events)
         .map_err(|_| corrupt_snapshot("snapshot.runtime_events", "snapshot events invalid"))?;
     if projection.to_snapshot() != state.projection
@@ -3162,6 +4121,7 @@ fn validate_authority_state(
             "snapshot derived indexes mismatch",
         ));
     }
+    validate_review_authority(state, &review_chain)?;
     if state.execution_book.ledger.len() != state.projection.executions.len()
         || state.execution_book.ledger.iter().any(|entry| {
             state
@@ -3307,6 +4267,9 @@ mod tests {
             durable_ack_cursors_after: ack_cursors_from_ingress(
                 &transition.next_state.to_snapshot(),
             ),
+            review_ingress_state_after: state.review_ingress_state.clone(),
+            review_ack_cursors_after: state.review_ack_cursors.clone(),
+            review_chain_after: state.review_chain.clone(),
             pi_outbox_ops: Vec::new(),
             policy_activation_after: state.policy_activation.clone(),
             profile_watermark_after: state.profile_watermark,
@@ -3486,6 +4449,726 @@ mod tests {
             .unwrap(),
             disposition,
         }
+    }
+
+    fn review_context(proposed_at_ms: u64) -> ReviewProposalContext {
+        ReviewProposalContext {
+            expected_reviewer: Principal {
+                id: "transport:makepad-host-review:authority-test".into(),
+            },
+            proposed_at_ms,
+        }
+    }
+
+    fn review_response_item(
+        sequence: u64,
+        action: &str,
+        record: &shared::cfp_lite::PersistentReviewRecordSnapshotV1,
+    ) -> RawIngressItem {
+        RawIngressItem {
+            protocol: "cfp-lite/0.1".into(),
+            producer_id: "makepad-host-review:authority-test".into(),
+            producer_sequence: sequence,
+            ingress_id: format!("review-response-{sequence}"),
+            request_id: format!("review-response-{sequence}"),
+            app_id: record.proposal.binding.scope_app_id.clone(),
+            claimed_actor: Some(ClaimedActor {
+                kind: "reviewer".into(),
+                id: "untrusted-reviewer-claim".into(),
+            }),
+            action: action.into(),
+            payload_json: canonical_json(&serde_json::json!({
+                "review_id": record.review_id,
+                "intent_hash": record.proposal.binding.intent.intent_hash,
+                "manifest_hash": record.proposal.binding.manifest_hash,
+            })),
+            created_at: "2026-07-14T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn test_park_atomically_proposes_review_and_replaces_active_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let principal = Principal {
+            id: "transport:makepad-host:authority-test".into(),
+        };
+
+        let first = store
+            .commit_gated_ingress_with_review(
+                &store.fence(),
+                principal.clone(),
+                raw_item(1),
+                review_context(1_000),
+                |accepted| {
+                    runtime
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .map_err(|error| {
+                            AuthorityStoreError::new(
+                                AuthorityStoreErrorCode::InvalidCandidate,
+                                Some("gate.plan"),
+                                error.to_string(),
+                            )
+                        })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            first
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interaction.proposed",
+                "command.received",
+                "capability.evaluated",
+                "review.proposed",
+            ]
+        );
+        assert_eq!(
+            store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
+            1
+        );
+        assert_eq!(store.state().parked_bindings.len(), 1);
+        assert!(store.state().execution_book.ledger.is_empty());
+        let first_review_id = store
+            .state()
+            .review_chain
+            .active_review_id
+            .clone()
+            .expect("the first Park owns the active review slot");
+        let first_source_id = store.state().parked_bindings[0].source_event_id.clone();
+
+        let second = store
+            .commit_gated_ingress_with_review(
+                &store.fence(),
+                principal.clone(),
+                raw_item(2),
+                review_context(2_000),
+                |accepted| {
+                    runtime
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .map_err(|error| {
+                            AuthorityStoreError::new(
+                                AuthorityStoreErrorCode::InvalidCandidate,
+                                Some("gate.plan"),
+                                error.to_string(),
+                            )
+                        })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            second
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interaction.proposed",
+                "command.received",
+                "capability.evaluated",
+                "review.withdrawn",
+                "review.proposed",
+            ]
+        );
+        assert_eq!(
+            store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
+            2
+        );
+        assert_eq!(store.state().parked_bindings.len(), 1);
+        assert_ne!(
+            store.state().parked_bindings[0].source_event_id,
+            first_source_id
+        );
+        assert!(store.state().execution_book.ledger.is_empty());
+        assert_ne!(
+            store.state().review_chain.active_review_id.as_deref(),
+            Some(first_review_id.as_str())
+        );
+        assert_eq!(
+            store
+                .state()
+                .review_chain
+                .records
+                .iter()
+                .map(|record| record.status)
+                .collect::<Vec<_>>(),
+            [ReviewStatus::Withdrawn, ReviewStatus::Pending]
+        );
+
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        let last = commits.last().unwrap();
+        assert_eq!(last.review_chain_after, store.state().review_chain);
+        assert!(last.execution_book_after.ledger.is_empty());
+        let expected = store.state().clone();
+        drop(store);
+        assert_eq!(
+            AuthorityStore::open(directory.path()).unwrap().state(),
+            &expected
+        );
+
+        for fault in [TestIoFault::Encode, TestIoFault::PrepareSync] {
+            let fault_directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(fault_directory.path()).unwrap();
+            activate_test_policy(&mut faulted, &runtime);
+            let parked = command(
+                "park-fault-source",
+                "agent.ask",
+                serde_json::json!({"message":"fault"}),
+                "app:review-fault",
+                "transport:makepad-host:authority-test",
+            );
+            let plan = runtime.plan(parked.clone()).unwrap();
+            let before = faulted.state().clone();
+            let wal_before = fs::read(fault_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+            faulted.test_inject_io_fault(fault);
+            assert!(
+                faulted
+                    .commit_gated_command_with_review(
+                        &faulted.fence(),
+                        parked.clone(),
+                        plan.clone(),
+                        review_context(10_000),
+                    )
+                    .is_err()
+            );
+            assert_eq!(faulted.state(), &before);
+            assert_eq!(
+                fs::read(fault_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+                wal_before
+            );
+            faulted
+                .commit_gated_command_with_review(
+                    &faulted.fence(),
+                    parked,
+                    plan,
+                    review_context(10_000),
+                )
+                .unwrap();
+            assert_eq!(faulted.state().review_chain.records.len(), 1);
+            assert_eq!(faulted.state().parked_bindings.len(), 1);
+            assert!(faulted.state().execution_book.ledger.is_empty());
+        }
+
+        for (fault, committed_after_reopen) in [
+            (TestIoFault::MarkerPartialWrite, false),
+            (TestIoFault::MarkerSync, true),
+        ] {
+            let fault_directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(fault_directory.path()).unwrap();
+            activate_test_policy(&mut faulted, &runtime);
+            let parked = command(
+                "park-indeterminate-source",
+                "agent.ask",
+                serde_json::json!({"message":"indeterminate"}),
+                "app:review-fault",
+                "transport:makepad-host:authority-test",
+            );
+            let plan = runtime.plan(parked.clone()).unwrap();
+            faulted.test_inject_io_fault(fault);
+            assert_eq!(
+                faulted
+                    .commit_gated_command_with_review(
+                        &faulted.fence(),
+                        parked.clone(),
+                        plan.clone(),
+                        review_context(20_000),
+                    )
+                    .unwrap_err()
+                    .code(),
+                AuthorityStoreErrorCode::Indeterminate
+            );
+            drop(faulted);
+            let mut reopened = AuthorityStore::open(fault_directory.path()).unwrap();
+            assert_eq!(
+                reopened.state().review_chain.records.len(),
+                usize::from(committed_after_reopen)
+            );
+            reopened
+                .commit_gated_command_with_review(
+                    &reopened.fence(),
+                    parked,
+                    plan,
+                    review_context(20_000),
+                )
+                .unwrap();
+            assert_eq!(reopened.state().review_chain.records.len(), 1);
+            assert_eq!(reopened.state().parked_bindings.len(), 1);
+            assert!(reopened.state().execution_book.ledger.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_review_approve_atomically_requests_original_execution_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let initial_command = command(
+            "review-approve-source",
+            "agent.ask",
+            serde_json::json!({"message":"approve me"}),
+            "app:review-approve",
+            "transport:makepad-host:authority-test",
+        );
+        store
+            .commit_gated_command_with_review(
+                &store.fence(),
+                initial_command.clone(),
+                runtime.plan(initial_command).unwrap(),
+                review_context(1_000),
+            )
+            .unwrap();
+        let pending = store.state().review_chain.records[0].clone();
+        let reviewer = Principal {
+            id: "transport:makepad-host-review:authority-test".into(),
+        };
+        let approve = review_response_item(1, "review.approve", &pending);
+
+        let committed = store
+            .commit_review_response(&store.fence(), reviewer.clone(), approve.clone(), 2_000)
+            .unwrap();
+        assert_eq!(
+            committed
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["review.approved", "execution.requested"]
+        );
+        assert_eq!(committed.execution_ids.len(), 1);
+        let execution_id = committed.execution_ids[0].clone();
+        assert_eq!(store.state().execution_book.ledger.len(), 1);
+        assert_eq!(store.state().execution_book.outbox.len(), 1);
+        assert_eq!(
+            store.state().execution_book.outbox[0]
+                .binding
+                .review_authorization_id
+                .as_deref(),
+            Some(pending.review_id.as_str())
+        );
+        assert!(store.state().parked_bindings.is_empty());
+        assert_eq!(
+            store.state().review_chain.records[0].status,
+            ReviewStatus::Approved
+        );
+
+        let wal_after_approve = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let duplicate = store
+            .commit_review_response(&store.fence(), reviewer.clone(), approve, 2_001)
+            .unwrap();
+        assert!(!duplicate.committed);
+        assert!(duplicate.appended_events.is_empty());
+        assert_eq!(
+            fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            wal_after_approve
+        );
+
+        let late = review_response_item(2, "review.reject", &pending);
+        let ignored = store
+            .commit_review_response(&store.fence(), reviewer, late, 2_002)
+            .unwrap();
+        assert_eq!(
+            ignored
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["review.decision_ignored"]
+        );
+        assert_eq!(store.state().execution_book.ledger.len(), 1);
+        assert_eq!(store.state().execution_book.outbox.len(), 1);
+        assert_eq!(
+            store.state().source_execution_index["review-approve-source"],
+            execution_id
+        );
+
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        let approval_frame = &commits[commits.len() - 2];
+        assert_eq!(
+            approval_frame
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["review.approved", "execution.requested"]
+        );
+        let expected = store.state().clone();
+        drop(store);
+        assert_eq!(
+            AuthorityStore::open(directory.path()).unwrap().state(),
+            &expected
+        );
+
+        for fault in [TestIoFault::PrepareSync, TestIoFault::MarkerSync] {
+            let fault_directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(fault_directory.path()).unwrap();
+            activate_test_policy(&mut faulted, &runtime);
+            let fault_command = command(
+                "review-approve-fault",
+                "agent.ask",
+                serde_json::json!({"message":"approve fault"}),
+                "app:review-approve",
+                "transport:makepad-host:authority-test",
+            );
+            faulted
+                .commit_gated_command_with_review(
+                    &faulted.fence(),
+                    fault_command.clone(),
+                    runtime.plan(fault_command).unwrap(),
+                    review_context(10_000),
+                )
+                .unwrap();
+            let pending = faulted.state().review_chain.records[0].clone();
+            let response = review_response_item(1, "review.approve", &pending);
+            let reviewer = Principal {
+                id: "transport:makepad-host-review:authority-test".into(),
+            };
+            faulted.test_inject_io_fault(fault);
+            let error = faulted
+                .commit_review_response(
+                    &faulted.fence(),
+                    reviewer.clone(),
+                    response.clone(),
+                    11_000,
+                )
+                .unwrap_err();
+            if fault == TestIoFault::PrepareSync {
+                assert_ne!(error.code(), AuthorityStoreErrorCode::Indeterminate);
+                assert_eq!(
+                    faulted.state().review_chain.records[0].status,
+                    ReviewStatus::Pending
+                );
+                faulted
+                    .commit_review_response(&faulted.fence(), reviewer, response, 11_000)
+                    .unwrap();
+                assert_eq!(faulted.state().execution_book.ledger.len(), 1);
+            } else {
+                assert_eq!(error.code(), AuthorityStoreErrorCode::Indeterminate);
+                drop(faulted);
+                let mut reopened = AuthorityStore::open(fault_directory.path()).unwrap();
+                assert_eq!(reopened.state().execution_book.ledger.len(), 1);
+                let retry = reopened
+                    .commit_review_response(&reopened.fence(), reviewer, response, 11_000)
+                    .unwrap();
+                assert!(!retry.committed);
+                assert_eq!(reopened.state().execution_book.ledger.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_review_non_approve_transitions_and_startup_expiry_never_execute() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let reviewer = Principal {
+            id: "transport:makepad-host-review:authority-test".into(),
+        };
+
+        let deferred_command = command(
+            "review-defer-source",
+            "agent.ask",
+            serde_json::json!({"message":"defer me"}),
+            "app:review-non-approve",
+            "transport:makepad-host:authority-test",
+        );
+        store
+            .commit_gated_command_with_review(
+                &store.fence(),
+                deferred_command.clone(),
+                runtime.plan(deferred_command).unwrap(),
+                review_context(1_000),
+            )
+            .unwrap();
+        let deferred_record = store.state().review_chain.records[0].clone();
+        let deferred = store
+            .commit_review_response(
+                &store.fence(),
+                reviewer.clone(),
+                review_response_item(1, "review.defer", &deferred_record),
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(deferred.appended_events[0].event_type, "review.deferred");
+        assert_eq!(store.state().parked_bindings.len(), 1);
+        assert!(store.state().execution_book.ledger.is_empty());
+        assert!(
+            !store
+                .commit_due_review_expiries(&store.fence(), 86_400_999)
+                .unwrap()
+        );
+        assert!(
+            store
+                .commit_due_review_expiries(&store.fence(), 86_401_000)
+                .unwrap()
+        );
+        assert_eq!(
+            store.state().review_chain.records[0].status,
+            ReviewStatus::Expired
+        );
+        assert!(store.state().parked_bindings.is_empty());
+        assert!(store.state().execution_book.ledger.is_empty());
+
+        let rejected_command = command(
+            "review-reject-source",
+            "agent.ask",
+            serde_json::json!({"message":"reject me"}),
+            "app:review-non-approve",
+            "transport:makepad-host:authority-test",
+        );
+        store
+            .commit_gated_command_with_review(
+                &store.fence(),
+                rejected_command.clone(),
+                runtime.plan(rejected_command).unwrap(),
+                review_context(100_000_000),
+            )
+            .unwrap();
+        let rejected_record = store.state().review_chain.records[1].clone();
+        let rejected = store
+            .commit_review_response(
+                &store.fence(),
+                reviewer,
+                review_response_item(2, "review.reject", &rejected_record),
+                100_000_001,
+            )
+            .unwrap();
+        assert_eq!(rejected.appended_events[0].event_type, "review.rejected");
+        assert_eq!(
+            store.state().review_chain.records[1].status,
+            ReviewStatus::Rejected
+        );
+        assert!(store.state().parked_bindings.is_empty());
+        assert!(store.state().execution_book.ledger.is_empty());
+
+        let expected = store.state().clone();
+        drop(store);
+        assert_eq!(
+            AuthorityStore::open(directory.path()).unwrap().state(),
+            &expected
+        );
+    }
+
+    #[test]
+    fn test_manifest_regate_withdraws_review_and_rebinds_or_dispatches() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let parked = command(
+            "review-regate-source",
+            "agent.ask",
+            serde_json::json!({"message":"regate me"}),
+            "app:review-regate",
+            "transport:makepad-host:authority-test",
+        );
+        let expected_execution_id =
+            stable_execution_id(&parked.source_event_id, parked.intent.intent_hash()).unwrap();
+        store
+            .commit_gated_command_with_review(
+                &store.fence(),
+                parked.clone(),
+                runtime.plan(parked).unwrap(),
+                review_context(1_000),
+            )
+            .unwrap();
+        let original_review_id = store.state().review_chain.active_review_id.clone().unwrap();
+
+        let manifest_b = "d".repeat(64);
+        store
+            .activate_policy_with_review(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: manifest_b.clone(),
+                },
+                review_context(2_000),
+                |previous| Ok(regated_plan(previous, &manifest_b, GateDisposition::Park)),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .state()
+                .runtime_events
+                .iter()
+                .rev()
+                .take(3)
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>(),
+            [
+                "review.withdrawn",
+                "capability.evaluated",
+                "review.proposed"
+            ]
+        );
+        assert_eq!(
+            store.state().review_chain.records[0].status,
+            ReviewStatus::Withdrawn
+        );
+        assert_ne!(
+            store.state().review_chain.active_review_id.as_deref(),
+            Some(original_review_id.as_str())
+        );
+        assert_eq!(store.state().parked_bindings[0].manifest_hash, manifest_b);
+        assert!(store.state().execution_book.ledger.is_empty());
+
+        let manifest_c = "e".repeat(64);
+        store
+            .activate_policy_with_review(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: manifest_c.clone(),
+                },
+                review_context(3_000),
+                |previous| {
+                    Ok(regated_plan(
+                        previous,
+                        &manifest_c,
+                        GateDisposition::Dispatch,
+                    ))
+                },
+            )
+            .unwrap();
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        assert_eq!(
+            commits
+                .last()
+                .unwrap()
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "review.withdrawn",
+                "capability.evaluated",
+                "execution.requested"
+            ]
+        );
+        assert!(store.state().review_chain.active_review_id.is_none());
+        assert!(store.state().parked_bindings.is_empty());
+        assert_eq!(store.state().execution_book.ledger.len(), 1);
+        assert_eq!(
+            store.state().source_execution_index["review-regate-source"],
+            expected_execution_id
+        );
+
+        let refuse_directory = tempfile::tempdir().unwrap();
+        let mut refuse_store = AuthorityStore::open(refuse_directory.path()).unwrap();
+        activate_test_policy(&mut refuse_store, &runtime);
+        let refused = command(
+            "review-regate-refuse",
+            "agent.ask",
+            serde_json::json!({"message":"refuse me"}),
+            "app:review-regate",
+            "transport:makepad-host:authority-test",
+        );
+        refuse_store
+            .commit_gated_command_with_review(
+                &refuse_store.fence(),
+                refused.clone(),
+                runtime.plan(refused).unwrap(),
+                review_context(1_000),
+            )
+            .unwrap();
+        refuse_store
+            .activate_policy_with_review(
+                &refuse_store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: manifest_c.clone(),
+                },
+                review_context(2_000),
+                |previous| Ok(regated_plan(previous, &manifest_c, GateDisposition::Refuse)),
+            )
+            .unwrap();
+        assert!(refuse_store.state().review_chain.active_review_id.is_none());
+        assert!(refuse_store.state().parked_bindings.is_empty());
+        assert!(refuse_store.state().execution_book.ledger.is_empty());
+    }
+
+    #[test]
+    fn test_review_authority_recovery_rejects_corrupt_or_legacy_state() {
+        let legacy_directory = tempfile::tempdir().unwrap();
+        drop(AuthorityStore::open(legacy_directory.path()).unwrap());
+        rewrite_wal_commit(legacy_directory.path(), 0, |commit| {
+            commit.schema_version = 2;
+        });
+        let legacy_error = match AuthorityStore::open(legacy_directory.path()) {
+            Ok(_) => panic!("S4d authority schema must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            legacy_error.code(),
+            AuthorityStoreErrorCode::UnsupportedVersion
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let parked = command(
+            "review-recovery-source",
+            "agent.ask",
+            serde_json::json!({"message":"recover me"}),
+            "app:review-recovery",
+            "transport:makepad-host:authority-test",
+        );
+        store
+            .commit_gated_command_with_review(
+                &store.fence(),
+                parked.clone(),
+                runtime.plan(parked).unwrap(),
+                review_context(1_000),
+            )
+            .unwrap();
+        let valid_state = store.state().clone();
+        let wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let last_commit = decoded_commits(&wal).len() - 1;
+        drop(store);
+
+        let orphaned = clone_store_directory(directory.path());
+        let mut orphaned_state = valid_state.clone();
+        orphaned_state.parked_bindings.clear();
+        orphaned_state.parked_source_index.clear();
+        let orphaned_hash = hash_serialized(&orphaned_state).unwrap();
+        rewrite_wal_commit(orphaned.path(), last_commit, |commit| {
+            commit.parked_bindings_after.clear();
+            commit.parked_source_index_after.clear();
+            commit.state_hash_after = orphaned_hash;
+        });
+        let orphan_error = match AuthorityStore::open(orphaned.path()) {
+            Ok(_) => panic!("active review without its parked binding must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(orphan_error.code(), AuthorityStoreErrorCode::CorruptWal);
+
+        let corrupt_chain = clone_store_directory(directory.path());
+        let forged_review_id = format!("review:{}", "0".repeat(64));
+        let mut corrupt_state = valid_state;
+        corrupt_state.review_chain.active_review_id = Some(forged_review_id.clone());
+        let corrupt_hash = hash_serialized(&corrupt_state).unwrap();
+        rewrite_wal_commit(corrupt_chain.path(), last_commit, |commit| {
+            commit.review_chain_after.active_review_id = Some(forged_review_id);
+            commit.state_hash_after = corrupt_hash;
+        });
+        let chain_error = match AuthorityStore::open(corrupt_chain.path()) {
+            Ok(_) => panic!("forged review active slot must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(chain_error.code(), AuthorityStoreErrorCode::CorruptWal);
     }
 
     #[test]
@@ -3866,7 +5549,7 @@ mod tests {
             )
             .unwrap();
 
-        for source in ["park-same", "park-auto", "park-forbidden"] {
+        for source in ["park-same"] {
             let command = command(
                 source,
                 "agent.ask",
@@ -3876,7 +5559,12 @@ mod tests {
             );
             let plan = enforce.plan(command.clone()).unwrap();
             store
-                .commit_gated_command(&store.fence(), command, plan)
+                .commit_gated_command_with_review(
+                    &store.fence(),
+                    command,
+                    plan,
+                    review_context(1_000),
+                )
                 .unwrap();
         }
         assert_eq!(
@@ -3886,7 +5574,7 @@ mod tests {
                 .iter()
                 .map(|binding| binding.source_event_id.as_str())
                 .collect::<Vec<_>>(),
-            ["park-same", "park-auto", "park-forbidden"]
+            ["park-same"]
         );
         assert!(store.state().execution_book.ledger.is_empty());
 
@@ -3922,20 +5610,20 @@ mod tests {
         let new_manifest_hash = "d".repeat(64);
         let generation_before_regate = store.state().generation;
         store
-            .activate_policy(
+            .activate_policy_with_review(
                 &store.fence(),
                 PolicyActivation {
                     profile: GateProfile::Enforce,
                     manifest_hash: new_manifest_hash.clone(),
                 },
+                review_context(2_000),
                 |previous| {
-                    let disposition = match previous.source_event_id() {
-                        "park-same" => GateDisposition::Park,
-                        "park-auto" => GateDisposition::Dispatch,
-                        "park-forbidden" => GateDisposition::Refuse,
-                        _ => unreachable!("terminal executions are not regated"),
-                    };
-                    Ok(regated_plan(previous, &new_manifest_hash, disposition))
+                    assert_eq!(previous.source_event_id(), "park-same");
+                    Ok(regated_plan(
+                        previous,
+                        &new_manifest_hash,
+                        GateDisposition::Park,
+                    ))
                 },
             )
             .unwrap();
@@ -3951,28 +5639,6 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             [("park-same", new_manifest_hash.as_str())]
-        );
-        let park_auto_binding = command(
-            "park-auto",
-            "agent.ask",
-            serde_json::json!({"message": "park-auto"}),
-            "app:regate",
-            "transport:makepad-host:regate",
-        );
-        let expected_regated_execution = stable_execution_id(
-            &park_auto_binding.source_event_id,
-            park_auto_binding.intent.intent_hash(),
-        )
-        .unwrap();
-        assert_eq!(
-            store.state().source_execution_index["park-auto"],
-            expected_regated_execution
-        );
-        assert!(
-            !store
-                .state()
-                .source_execution_index
-                .contains_key("park-forbidden")
         );
         assert_eq!(
             store.state().execution_book.ledger
@@ -3992,12 +5658,11 @@ mod tests {
                 .map(|event| event.event_type.as_str())
                 .collect::<Vec<_>>(),
             [
+                "review.withdrawn",
                 "capability.evaluated",
-                "capability.evaluated",
-                "execution.requested",
-                "capability.evaluated",
+                "review.proposed",
             ],
-            "re-gate operations remain in original parked source order"
+            "review withdrawal and replacement share the activation frame"
         );
 
         let bytes_at_enforce = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
@@ -4051,22 +5716,24 @@ mod tests {
             "transport:makepad-host:rollback",
         );
         store
-            .commit_gated_command(
+            .commit_gated_command_with_review(
                 &store.fence(),
                 parked.clone(),
                 runtime.plan(parked).unwrap(),
+                review_context(1_000),
             )
             .unwrap();
 
         let manifest_b = "d".repeat(64);
-        for manifest_hash in [&manifest_b, &manifest_a] {
+        for (index, manifest_hash) in [&manifest_b, &manifest_a].into_iter().enumerate() {
             store
-                .activate_policy(
+                .activate_policy_with_review(
                     &store.fence(),
                     PolicyActivation {
                         profile: GateProfile::Enforce,
                         manifest_hash: manifest_hash.clone(),
                     },
+                    review_context(2_000 + index as u64),
                     |previous| Ok(regated_plan(previous, manifest_hash, GateDisposition::Park)),
                 )
                 .unwrap();
@@ -4088,11 +5755,17 @@ mod tests {
             3,
             "A→B→A re-gates are distinct authoritative facts"
         );
-        for adjacent in capability_events.windows(2) {
+        for event in capability_events.iter().skip(1) {
+            let position = store
+                .state()
+                .runtime_events
+                .iter()
+                .position(|candidate| candidate.event_id == event.event_id)
+                .unwrap();
             assert_eq!(
-                adjacent[1].parent_event_id.as_deref(),
-                Some(adjacent[0].event_id.as_str()),
-                "each re-gate fact must extend the preceding authority fact"
+                event.parent_event_id.as_deref(),
+                Some(store.state().runtime_events[position - 1].event_id.as_str()),
+                "each re-gate fact must extend the intervening review withdrawal"
             );
         }
         assert_eq!(
@@ -4402,17 +6075,16 @@ mod tests {
         assert!(store.state().pi_outbox.is_empty());
     }
     #[test]
-    fn test_authority_store_v2_foundation_rejects_legacy_and_invalid_execution_snapshot() {
+    fn test_authority_store_v3_foundation_rejects_legacy_and_invalid_execution_snapshot() {
         let legacy_directory = tempfile::tempdir().unwrap();
         drop(AuthorityStore::open(legacy_directory.path()).unwrap());
         let mut legacy = decode_single_wal_value(legacy_directory.path());
-        assert_eq!(legacy["schema_version"], 2);
+        assert_eq!(legacy["schema_version"], 3);
         assert_eq!(legacy["reducer_version"], RUNTIME_REDUCER_VERSION);
         assert!(legacy.get("execution_book_after").is_some());
         assert!(legacy.get("execution_ledger_ops").is_none());
         assert!(legacy.get("execution_outbox_ops").is_none());
-        legacy["schema_version"] = serde_json::json!(1);
-        legacy["reducer_version"] = serde_json::json!(1);
+        legacy["schema_version"] = serde_json::json!(2);
         write_single_wal_value(legacy_directory.path(), &legacy);
         let legacy_before = fs::read(legacy_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
 
@@ -4430,7 +6102,7 @@ mod tests {
         let legacy_reducer_directory = tempfile::tempdir().unwrap();
         drop(AuthorityStore::open(legacy_reducer_directory.path()).unwrap());
         let mut legacy_reducer = decode_single_wal_value(legacy_reducer_directory.path());
-        assert_eq!(legacy_reducer["schema_version"], 2);
+        assert_eq!(legacy_reducer["schema_version"], 3);
         assert_eq!(legacy_reducer["reducer_version"], RUNTIME_REDUCER_VERSION);
         legacy_reducer["reducer_version"] = serde_json::json!(1);
         write_single_wal_value(legacy_reducer_directory.path(), &legacy_reducer);

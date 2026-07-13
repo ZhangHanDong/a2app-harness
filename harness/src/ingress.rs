@@ -415,12 +415,18 @@ impl IngressRuntime {
         store: &mut AuthorityStore,
         raw: shared::cfp_lite::RawIngressItem,
     ) -> Result<GatedIngressCommit, AuthorityStoreError> {
-        store.commit_gated_ingress(&store.fence(), self.principal.clone(), raw, |accepted| {
-            Ok(self
-                .capability_runtime
-                .plan(command_from_accepted_for_test(accepted))
-                .expect("built-in test command must have a valid gate plan"))
-        })
+        store.commit_gated_ingress_with_review(
+            &store.fence(),
+            self.principal.clone(),
+            raw,
+            crate::review_proposal_context(),
+            |accepted| {
+                Ok(self
+                    .capability_runtime
+                    .plan(command_from_accepted_for_test(accepted))
+                    .expect("built-in test command must have a valid gate plan"))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -507,10 +513,11 @@ impl IngressRuntime {
                 }
                 continue;
             }
-            match store.commit_gated_ingress(
+            match store.commit_gated_ingress_with_review(
                 &store.fence(),
                 self.principal.clone(),
                 raw,
+                crate::review_proposal_context(),
                 |accepted| {
                     self.capability_runtime
                         .plan(command_from_accepted(accepted))

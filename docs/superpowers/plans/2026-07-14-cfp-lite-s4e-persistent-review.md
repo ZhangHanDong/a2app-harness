@@ -33,11 +33,11 @@
 - Consumes: existing `ReviewChain`, `ReviewEvent`, `GateBindingV1`, and `GateBindingSnapshotV1`.
 - Produces: `BoundReviewProposalV1`, `PersistentReviewEvent`, `PersistentReviewOutcome`, `PersistentReviewChain`, `PersistentReviewChainSnapshotV1`, and `PERSISTENT_REVIEW_SCHEMA_VERSION`.
 
-- [ ] **Step 1: Write failing binding/snapshot test**
+- [x] **Step 1: Write failing binding/snapshot test**
 
 Add `test_persistent_review_chain_binding_snapshot_and_replay` that constructs an enforce Park `GateBindingV1`, proposes with `proposed_at_ms=1_000` and `expires_at_ms=86_401_000`, defers, approves at `86_400_999`, snapshot-restores, and asserts the Approved outcome returns the byte-equivalent original binding. Mutate each public snapshot field and require stable `ProtocolErrorCode`/field without constructing a chain.
 
-- [ ] **Step 2: Verify the binding test is RED**
+- [x] **Step 2: Verify the binding test is RED**
 
 Run:
 
@@ -47,7 +47,7 @@ cargo test -p cfp-lite-core test_persistent_review_chain_binding_snapshot_and_re
 
 Expected: compile failure because `PersistentReviewChain` and its snapshot API do not exist.
 
-- [ ] **Step 3: Add the persistent wrapper using the existing reducer**
+- [x] **Step 3: Add the persistent wrapper using the existing reducer**
 
 Implement the wrapper so all transitions delegate to `ReviewChain::apply`:
 
@@ -76,7 +76,7 @@ pub enum PersistentReviewEvent {
 
 Keep `PersistentReviewChain` opaque. Add public snapshot structs with `Serialize + Deserialize`, and a single `try_from_snapshot` that reconstructs/validates the embedded ReviewChain and every binding. Do not derive `Deserialize` on the opaque chain or binding.
 
-- [ ] **Step 4: Write and verify transition-matrix RED/GREEN**
+- [x] **Step 4: Write and verify transition-matrix RED/GREEN**
 
 Add `test_persistent_review_transition_matrix_and_expiry` before implementing the remaining checks. It must cover Pending/Deferred legal transitions, all terminal repeats, wrong review/app/reviewer/hash/manifest, expiry boundary, sequence exhaustion, and replacement withdrawal. First run must fail at an unimplemented assertion; then implement only the validation required and rerun both selectors.
 
@@ -88,11 +88,11 @@ cargo test -p cfp-lite-core persistent_review -- --nocapture
 
 Expected GREEN: two persistent review tests pass; existing ten review tests remain green.
 
-- [ ] **Step 5: Enforce pure-core/source boundary**
+- [x] **Step 5: Enforce pure-core/source boundary**
 
 Extend `test_gate_review_sources_exclude_side_effect_apis` to scan the new wrapper for `std::fs`, `std::net`, `std::time`, tokio, samod, WebSocket, Makepad, random/UUID, and direct system clock calls. Run the selector and `cargo test -p cfp-lite-core --test review_contract`.
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add cfp-lite-core/src/review.rs cfp-lite-core/src/lib.rs cfp-lite-core/tests/review_contract.rs cfp-lite-core/tests/source_discipline.rs
@@ -111,19 +111,19 @@ git commit -m "feat(core): bind persistent review subjects"
 - Consumes: enforce Park binding, its retained capability executor/retry route, and a validated Approved review ID.
 - Produces: `EffectiveDecision::ReviewedDispatch`, `GateBindingV1::authorize_review`, a durable review authorization ID, and an executable binding with the unchanged stable execution ID.
 
-- [ ] **Step 1: Write the failing Park authorization test**
+- [x] **Step 1: Write the failing Park authorization test**
 
 Add `test_review_approved_binding_is_the_only_executable_park_derivation`. Require the original Park binding to retain executor/retry but remain rejected by `ExecutionBook::Request`; derive `ReviewedDispatch` with a valid review ID; require every original identity/policy field and stable execution ID to remain unchanged; require request/snapshot restore to pass; reject invalid review IDs, authorization of non-Park bindings, and forged snapshot authorization combinations.
 
-- [ ] **Step 2: Verify RED then implement the explicit authorization state**
+- [x] **Step 2: Verify RED then implement the explicit authorization state**
 
 Advance the execution snapshot schema once. Add `EffectiveDecision::ReviewedDispatch` and `review_authorization_id: Option<String>` to the binding snapshot. Direct gate construction always has no authorization. `authorize_review` is valid only on enforced Park with a well-formed review ID and retained non-query executor/retry. Treat ReviewedDispatch as executable in ExecutionBook while preserving `PolicyDecision::Park`, `PermissionLevel::RequiresConfirmation`, `GateProfile::Enforce`, and `compatibility_override=false`.
 
-- [ ] **Step 3: Retain the post-review route at the capability gate**
+- [x] **Step 3: Retain the post-review route at the capability gate**
 
 For enforce Park, use the registered action spec's executor/retry; for an unknown compatibility action use the existing PiAgent/AmbiguousExternalEffect fallback. Refuse remains route-free. Update capability matrix tests and require no pre-approval execution request.
 
-- [ ] **Step 4: Verify and commit Task 1b**
+- [x] **Step 4: Verify and commit Task 1b**
 
 Run focused execution/review/capability selectors plus the complete core suite, then commit:
 
@@ -144,11 +144,11 @@ git commit -m "feat(core): authorize reviewed execution bindings"
 - Consumes: Task 1 persistent review events/outcomes and existing `RuntimeProjection`.
 - Produces: review event fact structs, `ReviewProjectionRecordV1`, review indexes in `RuntimeProjectionSnapshotV3`, and schema/reducer constants incremented to 3.
 
-- [ ] **Step 1: Write the failing review event/projection test**
+- [x] **Step 1: Write the failing review event/projection test**
 
 Add `test_review_runtime_events_rebuild_projection_and_redact_payloads`. Construct valid chains for proposed→deferred→approved→requested, rejected, withdrawn, expired, and terminal-conflict ignored. Assert replay/hash equality, exact review statuses, and absence of a sentinel payload/prompt/debug/secret in all serialized events.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run:
 
@@ -158,7 +158,7 @@ cargo test -p cfp-lite-core test_review_runtime_events_rebuild_projection_and_re
 
 Expected: compile failure because review RuntimeEvent constructors/body variants do not exist.
 
-- [ ] **Step 3: Add schema-v3 review facts and constructors**
+- [x] **Step 3: Add schema-v3 review facts and constructors**
 
 Add exact event types and bodies:
 
@@ -174,13 +174,13 @@ const REVIEW_DECISION_IGNORED: &str = "review.decision_ignored";
 
 Review facts include only review/source/response IDs, action, intent hash, principal/scope, manifest hash, proposed/expiry/observed time, status, and stable ignored code. An approved fact additionally carries the stable execution ID derived from its original binding; every other review fact has no execution link. Constructors validate IDs, hashes, status/event-type agreement, and parent sequence before returning `RuntimeEvent`.
 
-- [ ] **Step 4: Extend the projection reducer with causal checks**
+- [x] **Step 4: Extend the projection reducer with causal checks**
 
 Advance `RUNTIME_EVENT_SCHEMA_VERSION`, `RUNTIME_PROJECTION_SCHEMA_VERSION`, and `RUNTIME_REDUCER_VERSION` to 3. Add ordered review records and indexes. Reject duplicate proposal, decision before proposal, hash/manifest/source mismatch, illegal state edge, any non-approved review carrying an execution link, and an approved review whose immediately following event is not the unique `ExecutionRequested` with the same execution/source/intent IDs. This reducer validates ordered event causality only; Task 4 AuthorityStore candidate/replay validation proves that the adjacent approved/requested pair belongs to one WAL generation.
 
 Keep execution and gate behavior byte-stable except for the intentional snapshot schema/version change.
 
-- [ ] **Step 5: Verify malformed history and redaction GREEN**
+- [x] **Step 5: Verify malformed history and redaction GREEN**
 
 Run:
 
@@ -191,7 +191,7 @@ cargo test -p cfp-lite-core --test source_discipline -- --nocapture
 
 Expected: all legacy and review event tests pass; source scanner finds no new side-effect dependency.
 
-- [ ] **Step 6: Commit Task 2**
+- [x] **Step 6: Commit Task 2**
 
 ```bash
 git add cfp-lite-core/src/event.rs cfp-lite-core/src/lib.rs cfp-lite-core/tests/runtime_event_contract.rs cfp-lite-core/tests/source_discipline.rs
@@ -209,11 +209,11 @@ git commit -m "feat(core): reduce persistent review events"
 - Consumes: core `RawIngressItem` and review projection record fields.
 - Produces: `ReviewDoc`, `ReviewResponseInboxItem`, `ReviewAck`, `ReviewView`, and `AgentDoc.review_views`.
 
-- [ ] **Step 1: Write failing Automerge round-trip/boundary test**
+- [x] **Step 1: Write failing Automerge round-trip/boundary test**
 
 Create `test_review_doc_round_trip_and_projection_boundary` with a ReviewDoc response/ack and 65 ReviewViews. Require stable hydrate/reconcile, distinct schemas, latest-64 truncation through the Harness-facing helper contract, and no authority/binding/outbox fields in public structs.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run:
 
@@ -223,7 +223,7 @@ cargo test -p shared test_review_doc_round_trip_and_projection_boundary -- --noc
 
 Expected: compile failure because ReviewDoc and ReviewView do not exist.
 
-- [ ] **Step 3: Add exact CRDT wire types**
+- [x] **Step 3: Add exact CRDT wire types**
 
 Implement:
 
@@ -251,7 +251,7 @@ Map it to `RawIngressItem` with both `ingress_id=response_id` and the sequencing
 
 Add a redacted `ReviewView` with review/source ID, app/action, intent/manifest hash, status, expiry, reviewer principal optional only after a decision, and stable code. Add missing-default autosurgeon handling to `AgentDoc.review_views`.
 
-- [ ] **Step 4: Verify shared GREEN**
+- [x] **Step 4: Verify shared GREEN**
 
 Run:
 
@@ -261,7 +261,7 @@ cargo test -p shared -- --nocapture
 
 Expected: new and all existing shared tests pass.
 
-- [ ] **Step 5: Commit Task 3**
+- [x] **Step 5: Commit Task 3**
 
 ```bash
 git add shared/src/lib.rs shared/tests/review_doc_contract.rs shared/tests/execution_projection_contract.rs
@@ -278,11 +278,11 @@ git commit -m "feat(shared): add review ingress and projection"
 - Consumes: Tasks 1–3 persistent chain, RuntimeEvents, ReviewDoc raw items, and existing execution book.
 - Produces: Authority schema v3, review ingress snapshot/cursors, atomic Park/propose, decision/request, expiry, and regate APIs.
 
-- [ ] **Step 1: Write failing Park/proposal atomicity test**
+- [x] **Step 1: Write failing Park/proposal atomicity test**
 
 Add `test_park_atomically_proposes_review_and_replaces_active_slot` in the AuthorityStore test module. Capture WAL bytes around encode/prepare-sync/marker-sync faults, retry, and assert each successful generation contains capability plus proposal (and withdrawal on replacement), one active chain record/binding, zero execution requests, and correct ingress ack.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run:
 
@@ -292,7 +292,7 @@ cargo test -p harness test_park_atomically_proposes_review_and_replaces_active_s
 
 Expected: compile failure because AuthorityState/commit candidates have no persistent review state.
 
-- [ ] **Step 3: Advance persistence schema and integrate Park**
+- [x] **Step 3: Advance persistence schema and integrate Park**
 
 Advance Authority schema/reducer constants once. Add to state and every commit/snapshot/recovery validator:
 
@@ -306,13 +306,13 @@ Change gate commit APIs to receive an authoritative proposal-time context for Pa
 
 Validate a bijection between the one active Pending/Deferred persistent subject and `parked_bindings`; terminal review records have no parked binding.
 
-- [ ] **Step 4: Write failing approve/idempotency test**
+- [x] **Step 4: Write failing approve/idempotency test**
 
 Add `test_review_approve_atomically_requests_original_execution_once`. Verify the first matching response appends approved+requested, the same response is a no-op, a different late response appends one ignored fact, and WAL fault/retry never creates a second ledger/outbox row.
 
 Run once and confirm RED because `commit_review_response` does not exist.
 
-- [ ] **Step 5: Implement review response transaction**
+- [x] **Step 5: Implement review response transaction**
 
 Add a `commit_review_response` API that first applies the existing core ingress planner against the separate review state. Parse exact payload keys and bind the supplied reviewer Principal/app scope. Then apply the persistent review event:
 
@@ -323,14 +323,14 @@ match outcome {
     }
     PersistentReviewOutcome::Rejected { .. } => { /* remove park */ }
     PersistentReviewOutcome::Deferred { .. } => { /* keep park */ }
-    PersistentReviewOutcome::Ignored { .. } => { /* append redacted ignored */ }
+    Err(_) => { /* keep the chain unchanged and append redacted ignored */ }
     _ => return Err(invalid_candidate(...)),
 }
 ```
 
 Malformed wire candidates advance only the separate contiguous review ack with a redacted rejection/ignored event; they never poison the stream.
 
-- [ ] **Step 6: Add non-approve/expiry and manifest-regate RED/GREEN**
+- [x] **Step 6: Add non-approve/expiry and manifest-regate RED/GREEN**
 
 Write these tests before their production branches:
 
@@ -349,7 +349,7 @@ cargo test -p harness test_manifest_regate_withdraws_review_and_rebinds_or_dispa
 
 Expected GREEN: every new AuthorityStore review selector passes and all previous store tests remain green.
 
-- [ ] **Step 7: Commit Task 4**
+- [x] **Step 7: Commit Task 4**
 
 ```bash
 git add harness/src/authority_store.rs harness/src/main.rs
