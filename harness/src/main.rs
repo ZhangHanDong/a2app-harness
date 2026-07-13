@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use shared::{AgentDoc, IngressDoc};
 use tokio::runtime::Runtime;
 
+mod authority_store;
 mod ingress;
 
 // ── Ports ────────────────────────────────────────────────────────────────
