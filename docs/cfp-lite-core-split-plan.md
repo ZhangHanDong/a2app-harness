@@ -120,11 +120,78 @@ ingress）的**硬前提**——上游没有 notify 通道。
 launch/clear/debug/streaming 流程）行为不变；Splash 侧可调
 `agent.notify`。
 
-### S4 = 演进计划 P1–P4 照旧
+### S4 = 演进计划 P1–P4，拆成五个可独立验收的门禁
 
-typed ingress、RuntimeEventLog、Harness 权威 gate（调用 core 的纯函数，
-Harness 只负责绑定 transport principal 与持久化）、持久 ReviewChain。
-全部按演进计划原文执行，纯 harness 侧，与 makepad-dev 无耦合。
+S4 不作为一个大提交执行。P1 的输入边界会被 P2–P4 的持久语义复用，
+因此固定按以下依赖顺序推进；每一步都保留 legacy 路径，未到对应阶段时
+不得提前宣称持久、权威或 CFP v0.3 conformant。
+
+#### S4a：transport-agnostic typed-ingress 内核
+
+- 在 `cfp-lite-core` 定义 wire candidate `RawIngressItem`、校验后的
+  `IngressItem`、transport 绑定后的 `AcceptedIngress`、纯 reducer、去重结果
+  与 ack progression；JSON parse/校验发生在 planner 内，使非法 payload 也能
+  成为可 ack 的脱敏 Rejected terminal；
+- 在 `shared` 定义可由 autosurgeon hydrate/reconcile 的 IngressDoc wire
+  投影，但不与现有 `AgentDoc` 混为同一类型；
+- 固定 action、ID、payload 字节数与 JSON 递归深度上限；
+- `claimed_actor` 与 `producer_id` 都是不可信字段；`Principal` 必须由调用方
+  传入，内部 stream/ack key 固定为 `(Principal, producer_id)`；
+- 乱序项可以等待，但 ack cursor 只能跨过已连续接纳/拒绝的序号；同一
+  `ingress_id` 或 stream-key/sequence 重放不得第二次进入 EventSink。
+
+**门禁**：纯 transition planner 对重复、乱序、超限 payload、伪造
+actor/producer 和确定性重放有精确测试；core 仍保持零 I/O/零 samod，
+shared schema 可稳定 round-trip。
+
+#### S4b：Host → 独立 IngressDoc → Harness → Pi 竖切
+
+- Harness 创建独立 RuntimeDoc 与 IngressDoc，并把两个 doc ID 显式交给 Host；
+- Host 捕获真实 `SplashAction::Notify`，生成稳定 producer/session + sequence，
+  只向 IngressDoc 追加 inbox item；
+- Harness 把 Host samod 连接绑定为本地 transport principal，调用 S4a
+  reducer，写 ack/GC 投影，再通过 typed JSON WS 消息交给 Pi adapter；
+- Pi 的 `agent.ask` / `agent.session.init` 使用 typed payload，旧
+  `ai:ask:` / `ai:init:` 仍由兼容 adapter 支持。
+
+**门禁**：真实 VM notify 经 samod 到达 Harness/Pi；同一 CRDT item 重放只
+投递一次；伪造 claimed actor 不改变 principal；旧 Label 路径行为不变。
+
+#### S4c：Harness-only AuthorityStore 与 RuntimeEventLog
+
+- 进程外持久日志、去重索引、单写者锁/fencing、`log_seq`、snapshot 与
+  reducer version 一起进入原子提交边界；
+- RuntimeDoc 只保存可覆盖投影和 authority head，不保存无限增长日志；
+- 建立 execution ledger/outbox 类型，但暂不扩大可执行 action。
+
+**门禁**：真正 kill/restart 后能重放关键投影；重复 ingress 只 append 一次；
+孤儿父事件、损坏 snapshot、越界 cursor、reducer 版本不匹配均 fail closed；
+Host 没有 AuthorityStore 写路径。
+
+#### S4d：Harness 权威 capability gate 与 execution ledger
+
+- 所有 Host、Pi、legacy 与 debug 执行入口统一生成 `ExecutionIntent`，调用
+  core gate；manifest 内容哈希与 transport principal 进入权威事件；
+- ReadOnly、AutoExecutable、RequiresConfirmation、Forbidden 分别进入
+  查询、ledger dispatcher、Park、脱敏 Refuse 路径；未知 action fail closed；
+- 外部副作用使用稳定 execution ID，区分 effectively-once 与
+  at-least-once + reconcile。
+
+**门禁**：直接构造 WS/CRDT 输入不能绕过 gate；kill 故障注入能区分安全
+重试与人工 reconcile；manifest 变化迫使 pending intent 重新 gate。
+
+#### S4e：持久 ReviewChain 与 ReviewProjection
+
+- propose/approve/reject/defer/withdraw/expire 都成为 RuntimeEventLog 事实；
+- Host 只渲染可重建 ReviewProjection，并通过独立 review ingress 回传决定；
+- reviewer principal、canonical intent hash、manifest hash 与 expiry 全绑定；
+- 只有有效 approve 能追加唯一 ExecutionRequested。
+
+**门禁**：Host/Harness 分别重启仍恢复 pending review；参数或 manifest 变化
+拒绝旧批准；重复/并发决定不产生第二次执行；Pi 发送“已批准”字符串无效。
+
+完成 S4e 才等价于演进计划 P1–P4 完成。上述实现仍是 CFP-inspired 本地
+profile，与 makepad-dev 无运行时耦合，也不宣称 CFP v0.3 合规。
 
 ### S5 · 移动 profile 合流（makepad-dev R2 开工时）
 
