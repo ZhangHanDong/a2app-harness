@@ -76,7 +76,6 @@ impl Envelope {
 
         for (field, value) in [
             ("type", self.event_type.as_str()),
-            ("action", self.action.as_str()),
             ("created_at", self.created_at.as_str()),
         ] {
             if value.is_empty() {
@@ -84,8 +83,27 @@ impl Envelope {
             }
         }
 
+        if !valid_action_grammar(&self.action) {
+            return Err(ProtocolError {
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("action".into()),
+                detail: Some("action has invalid grammar".into()),
+            });
+        }
+
         Ok(())
     }
+}
+
+pub(crate) fn valid_action_grammar(action: &str) -> bool {
+    !action.is_empty()
+        && action.is_ascii()
+        && action.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
 }
 
 fn invalid_field(field: &str) -> ProtocolError {
