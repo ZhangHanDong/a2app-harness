@@ -1475,14 +1475,16 @@ mod tests {
         let ingress_doc = repo.create(prepopulated).await.unwrap();
         let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
         let authority_directory = tempfile::tempdir().unwrap();
-        let authority_store =
+        let mut authority_store =
             authority_store::AuthorityStore::open(authority_directory.path()).unwrap();
+        let mut ingress_runtime = ingress::IngressRuntime::new(principal_id, false);
+        ingress_runtime.test_enable_shadow_gating(&mut authority_store);
         let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
             doc: runtime_doc,
             ingress_doc: ingress_doc.clone(),
             pi_tx: tokio::sync::broadcast::channel(16).0,
             pending_interaction: Arc::new(AtomicBool::new(false)),
-            ingress_runtime: ingress::IngressRuntime::new(principal_id, false),
+            ingress_runtime,
             authority_delivery: {
                 let mut delivery = AuthorityDeliveryRuntime::new(authority_store);
                 delivery.register_sender(typed_tx);
@@ -1535,17 +1537,15 @@ mod tests {
         };
         let producer = "makepad-host:delivery-test";
         let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new(principal.id.clone(), false);
+        ingress.test_enable_shadow_gating(&mut store);
         for sequence in 2..=18 {
-            store
-                .commit_ingress(
-                    &store.fence(),
-                    principal.clone(),
-                    typed_raw_item(producer, sequence),
-                )
+            ingress
+                .test_commit_gated_raw(&mut store, typed_raw_item(producer, sequence))
                 .unwrap();
         }
-        store
-            .commit_ingress(&store.fence(), principal, typed_raw_item(producer, 1))
+        ingress
+            .test_commit_gated_raw(&mut store, typed_raw_item(producer, 1))
             .unwrap();
         assert_eq!(store.state().pi_outbox.len(), 18, "evidence exceeds 16");
 
@@ -1764,13 +1764,12 @@ mod tests {
         let retry_directory = tempfile::tempdir().unwrap();
         let mut retry_store =
             authority_store::AuthorityStore::open(retry_directory.path()).unwrap();
-        let principal = shared::cfp_lite::Principal {
-            id: "transport:makepad-host:restart-test".into(),
-        };
-        retry_store
-            .commit_ingress(
-                &retry_store.fence(),
-                principal,
+        let mut retry_ingress =
+            ingress::IngressRuntime::new("transport:makepad-host:restart-test", false);
+        retry_ingress.test_enable_shadow_gating(&mut retry_store);
+        retry_ingress
+            .test_commit_gated_raw(
+                &mut retry_store,
                 typed_raw_item("makepad-host:restart-test", 1),
             )
             .unwrap();
@@ -1807,12 +1806,11 @@ mod tests {
         let projection_producer_id = "makepad-host:removal-projection";
         let mut projection_store =
             authority_store::AuthorityStore::open(projection_directory.path()).unwrap();
-        projection_store
-            .commit_ingress(
-                &projection_store.fence(),
-                shared::cfp_lite::Principal {
-                    id: projection_principal_id.into(),
-                },
+        let mut projection_ingress = ingress::IngressRuntime::new(projection_principal_id, false);
+        projection_ingress.test_enable_shadow_gating(&mut projection_store);
+        projection_ingress
+            .test_commit_gated_raw(
+                &mut projection_store,
                 typed_raw_item(projection_producer_id, 1),
             )
             .unwrap();
@@ -1885,7 +1883,7 @@ mod tests {
         }
         let (state_after_removal, wal_after_removal) = {
             let bridge = projection_bridge.lock().await;
-            assert_eq!(bridge.authority_delivery.store().state().generation, 2);
+            assert_eq!(bridge.authority_delivery.store().state().generation, 3);
             assert!(bridge.projection_retry_active);
             (
                 bridge.authority_delivery.store().state().clone(),
@@ -1915,8 +1913,8 @@ mod tests {
                     producer_id: projection_producer_id.into(),
                     through_sequence: 1,
                 }]
-                && head.store_generation == 2
-                && head.head_log_seq == 1
+                && head.store_generation == 3
+                && head.head_log_seq == 4
                 && !projection_bridge.lock().await.projection_retry_active
             {
                 break;
@@ -2085,8 +2083,9 @@ mod tests {
         let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
         let ingress_doc = repo.create(ingress_document).await.unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
         let mut ingress_runtime = ingress::IngressRuntime::new(principal_id, false);
+        ingress_runtime.test_enable_shadow_gating(&mut store);
         ingress_runtime.test_fail_on_item(2);
         let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut authority_delivery = AuthorityDeliveryRuntime::new(store);
@@ -2140,8 +2139,8 @@ mod tests {
                 .authority_head
                 .unwrap()
         });
-        assert_eq!(projected_head.head_log_seq, 1);
-        assert_eq!(projected_head.store_generation, 1);
+        assert_eq!(projected_head.head_log_seq, 4);
+        assert_eq!(projected_head.store_generation, 2);
         let bridge = bridge.lock().await;
         assert_eq!(bridge.authority_delivery.store().state().pi_outbox.len(), 1);
         assert_eq!(
@@ -2151,7 +2150,7 @@ mod tests {
                 .state()
                 .runtime_events
                 .len(),
-            1
+            4
         );
         drop(bridge);
         loop_task.abort();

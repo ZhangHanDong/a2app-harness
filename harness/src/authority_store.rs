@@ -11,12 +11,16 @@ use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    ExecutionBook, ExecutionBookSnapshotV1, IngressOutcome, IngressState, IngressStateSnapshotV1,
-    IngressTerminalFact, Principal, ProtocolError, RUNTIME_REDUCER_VERSION, RawIngressItem,
-    RuntimeEvent, RuntimeEventBodyV2, RuntimeProjection, RuntimeProjectionSnapshotV2,
-    canonical_json, plan_ingress,
+    AcceptedIngress, EffectiveDecision, ExecutionBook, ExecutionBookSnapshotV1, ExecutionOutcome,
+    ExecutionTransition, ExecutorKind, GateBindingSnapshotV1, GateBindingV1, GateProfile,
+    IngressOutcome, IngressState, IngressStateSnapshotV1, IngressTerminalFact, Principal,
+    ProtocolError, RUNTIME_REDUCER_VERSION, RawIngressItem, RuntimeEvent, RuntimeEventBodyV2,
+    RuntimeProjection, RuntimeProjectionSnapshotV2, canonical_json, plan_ingress,
+    stable_execution_id,
 };
 use uuid::Uuid;
+
+use crate::capability::{CommandIntent, GateDisposition, GatePlan};
 
 const AUTHORITY_SCHEMA_VERSION: u32 = 2;
 const AUTHORITY_LOCK_FILE: &str = "authority.lock";
@@ -43,6 +47,7 @@ pub(crate) enum AuthorityStoreErrorCode {
     NoOp,
     InvalidCandidate,
     Indeterminate,
+    ProfileDowngrade,
 }
 
 #[derive(Debug)]
@@ -134,6 +139,8 @@ pub(crate) struct WriterFence {
 pub(crate) struct PiOutboxEntry {
     pub(crate) delivery_id: String,
     pub(crate) event_id: String,
+    pub(crate) execution_id: Option<String>,
+    pub(crate) source_event_id: Option<String>,
     pub(crate) body: String,
 }
 
@@ -141,6 +148,19 @@ pub(crate) struct PiOutboxEntry {
 enum PiOutboxOp {
     Enqueue(PiOutboxEntry),
     Remove { delivery_id: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PolicyActivation {
+    pub profile: GateProfile,
+    pub manifest_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GatedIngressCommit {
+    pub outcomes: Vec<IngressOutcome>,
+    pub appended_events: Vec<RuntimeEvent>,
+    pub execution_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,7 +172,13 @@ pub(crate) struct AuthorityState {
     pub(crate) event_index: BTreeMap<String, u64>,
     pub(crate) ack_cursors: BTreeMap<String, BTreeMap<String, u64>>,
     pub(crate) pi_outbox: Vec<PiOutboxEntry>,
+    pub(crate) policy_activation: Option<PolicyActivation>,
+    pub(crate) profile_watermark: Option<GateProfile>,
+    pub(crate) parked_bindings: Vec<GateBindingSnapshotV1>,
+    pub(crate) parked_source_index: BTreeMap<String, usize>,
     pub(crate) execution_book: ExecutionBookSnapshotV1,
+    pub(crate) execution_index: BTreeMap<String, usize>,
+    pub(crate) source_execution_index: BTreeMap<String, String>,
     pub(crate) projection: RuntimeProjectionSnapshotV2,
 }
 
@@ -166,7 +192,13 @@ impl AuthorityState {
             event_index: BTreeMap::new(),
             ack_cursors: BTreeMap::new(),
             pi_outbox: Vec::new(),
+            policy_activation: None,
+            profile_watermark: None,
+            parked_bindings: Vec::new(),
+            parked_source_index: BTreeMap::new(),
             execution_book: ExecutionBook::new().to_snapshot(),
+            execution_index: BTreeMap::new(),
+            source_execution_index: BTreeMap::new(),
             projection: RuntimeProjection::default().to_snapshot(),
         }
     }
@@ -190,7 +222,13 @@ struct AuthorityCommitV2 {
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
     pi_outbox_ops: Vec<PiOutboxOp>,
+    policy_activation_after: Option<PolicyActivation>,
+    profile_watermark_after: Option<GateProfile>,
+    parked_bindings_after: Vec<GateBindingSnapshotV1>,
+    parked_source_index_after: BTreeMap<String, usize>,
     execution_book_after: ExecutionBookSnapshotV1,
+    execution_index_after: BTreeMap<String, usize>,
+    source_execution_index_after: BTreeMap<String, String>,
     head_log_seq: u64,
     projection_after: RuntimeProjectionSnapshotV2,
 }
@@ -201,7 +239,25 @@ struct AuthorityCommitCandidate {
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
     pi_outbox_ops: Vec<PiOutboxOp>,
+    policy_activation_after: Option<PolicyActivation>,
+    profile_watermark_after: Option<GateProfile>,
+    parked_bindings_after: Vec<GateBindingSnapshotV1>,
     execution_book_after: ExecutionBookSnapshotV1,
+}
+
+impl AuthorityCommitCandidate {
+    fn unchanged(state: &AuthorityState) -> Self {
+        Self {
+            ingress_state_after: state.ingress_state.clone(),
+            appended_events: Vec::new(),
+            durable_ack_cursors_after: state.ack_cursors.clone(),
+            pi_outbox_ops: Vec::new(),
+            policy_activation_after: state.policy_activation.clone(),
+            profile_watermark_after: state.profile_watermark,
+            parked_bindings_after: state.parked_bindings.clone(),
+            execution_book_after: state.execution_book.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -379,7 +435,13 @@ impl AuthorityStore {
                 appended_events: Vec::new(),
                 durable_ack_cursors_after: BTreeMap::new(),
                 pi_outbox_ops: Vec::new(),
+                policy_activation_after: None,
+                profile_watermark_after: None,
+                parked_bindings_after: Vec::new(),
+                parked_source_index_after: BTreeMap::new(),
                 execution_book_after: state.execution_book.clone(),
+                execution_index_after: BTreeMap::new(),
+                source_execution_index_after: BTreeMap::new(),
                 head_log_seq: 0,
                 projection_after: state.projection.clone(),
             };
@@ -433,6 +495,341 @@ impl AuthorityStore {
             writer_epoch: self.writer_epoch.clone(),
             expected_generation: self.state.generation,
         }
+    }
+
+    pub(crate) fn activate_policy(
+        &mut self,
+        fence: &WriterFence,
+        activation: PolicyActivation,
+        regate: impl Fn(&GateBindingV1) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        validate_policy_activation(&activation)?;
+        if self.state.profile_watermark == Some(GateProfile::Enforce)
+            && activation.profile != GateProfile::Enforce
+        {
+            return Err(AuthorityStoreError::new(
+                AuthorityStoreErrorCode::ProfileDowngrade,
+                Some("activation.profile"),
+                "an enforce watermark cannot be downgraded",
+            ));
+        }
+        if self.state.policy_activation.as_ref() == Some(&activation) {
+            return Ok(&self.state);
+        }
+
+        let previous_activation = self.state.policy_activation.as_ref();
+        let manifest_changed = previous_activation
+            .is_some_and(|previous| previous.manifest_hash != activation.manifest_hash);
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        candidate.policy_activation_after = Some(activation.clone());
+        candidate.profile_watermark_after = Some(highest_profile(
+            self.state.profile_watermark,
+            activation.profile,
+        ));
+
+        if manifest_changed {
+            let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+                .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+            let mut parked_after = Vec::new();
+            let mut appended_events = Vec::new();
+            let mut last_log_seq = self.state.head_log_seq();
+            let mut parent_event_id = self
+                .state
+                .runtime_events
+                .last()
+                .map(|event| event.event_id.clone());
+
+            for snapshot in &self.state.parked_bindings {
+                let old_binding =
+                    GateBindingV1::try_from_snapshot(snapshot.clone()).map_err(|_| {
+                        invalid_candidate("state.parked_bindings", "invalid parked binding")
+                    })?;
+                let plan = regate(&old_binding)?;
+                let (binding, disposition) = persisted_gate_plan(plan)?;
+                validate_regated_binding(&old_binding, &binding, &activation)?;
+                append_capability_event(
+                    &mut appended_events,
+                    &mut last_log_seq,
+                    &mut parent_event_id,
+                    &binding,
+                )?;
+                match disposition {
+                    GateDisposition::Park => parked_after.push(binding.to_snapshot()),
+                    GateDisposition::Query
+                    | GateDisposition::Dispatch
+                    | GateDisposition::DispatchCompatibility => {
+                        validate_disposition(&binding, disposition)?;
+                        let (next_book, outcome) = book
+                            .apply(ExecutionTransition::Request {
+                                binding: binding.clone(),
+                            })
+                            .map_err(|_| {
+                                invalid_candidate(
+                                    "regate.execution",
+                                    "regated execution request is invalid",
+                                )
+                            })?;
+                        book = next_book;
+                        append_execution_event(
+                            &mut appended_events,
+                            &mut last_log_seq,
+                            &mut parent_event_id,
+                            &book,
+                            &outcome,
+                        )?;
+                    }
+                    GateDisposition::Refuse => validate_disposition(&binding, disposition)?,
+                }
+            }
+            candidate.appended_events = appended_events;
+            candidate.parked_bindings_after = parked_after;
+            candidate.execution_book_after = book.to_snapshot();
+        }
+
+        self.commit_candidate(fence, candidate)
+    }
+
+    pub(crate) fn commit_gated_ingress(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+        plan: impl Fn(&AcceptedIngress) -> Result<GatePlan, AuthorityStoreError>,
+    ) -> Result<GatedIngressCommit, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let ingress = IngressState::try_from_snapshot(self.state.ingress_state.clone())
+            .map_err(|_| invalid_candidate("state.ingress_state", "invalid ingress state"))?;
+        let transition = plan_ingress(&ingress, principal, raw)
+            .map_err(|_| invalid_candidate("ingress", "ingress planning failed"))?;
+
+        if transition.outcomes.iter().all(|outcome| {
+            matches!(
+                outcome,
+                IngressOutcome::Duplicate { .. } | IngressOutcome::Conflict { .. }
+            )
+        }) {
+            if !transition.terminal_facts.is_empty()
+                || transition.next_state.to_snapshot() != self.state.ingress_state
+            {
+                return Err(invalid_candidate(
+                    "ingress.no_op",
+                    "duplicate/conflict transition attempted mutation",
+                ));
+            }
+            return Ok(GatedIngressCommit {
+                outcomes: transition.outcomes,
+                appended_events: Vec::new(),
+                execution_ids: Vec::new(),
+            });
+        }
+
+        let mut planned = Vec::new();
+        for fact in &transition.terminal_facts {
+            if let IngressTerminalFact::Accepted(accepted) = fact {
+                let gate_plan = plan(accepted)?;
+                if matches!(gate_plan, GatePlan::RejectBeforeAuthority { .. }) {
+                    return Err(invalid_candidate(
+                        "gate.plan",
+                        "gate rejected command before authority",
+                    ));
+                }
+                planned.push(gate_plan);
+            }
+        }
+
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        candidate.ingress_state_after = transition.next_state.to_snapshot();
+        candidate.durable_ack_cursors_after =
+            ack_cursors_from_ingress(&candidate.ingress_state_after);
+        let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+            .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+        let mut parked = self.state.parked_bindings.clone();
+        let mut appended_events = Vec::new();
+        let mut pi_outbox_ops = Vec::new();
+        let mut execution_ids = Vec::new();
+        let mut accepted_plans = planned.into_iter();
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+
+        for fact in &transition.terminal_facts {
+            match fact {
+                IngressTerminalFact::Rejected(rejected) => {
+                    let event = RuntimeEvent::interaction_rejected(
+                        next_log_seq(last_log_seq)?,
+                        rejected,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        invalid_candidate(
+                            "runtime.interaction_rejected",
+                            "invalid rejected interaction event",
+                        )
+                    })?;
+                    last_log_seq = event.log_seq;
+                    parent_event_id = Some(event.event_id.clone());
+                    appended_events.push(event);
+                }
+                IngressTerminalFact::Accepted(accepted) => {
+                    let interaction = RuntimeEvent::interaction_proposed(
+                        next_log_seq(last_log_seq)?,
+                        accepted,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        invalid_candidate(
+                            "runtime.interaction_proposed",
+                            "invalid accepted interaction event",
+                        )
+                    })?;
+                    last_log_seq = interaction.log_seq;
+                    parent_event_id = Some(interaction.event_id.clone());
+                    appended_events.push(interaction.clone());
+
+                    let gate_plan = accepted_plans.next().expect("accepted plan count matches");
+                    let (binding, disposition) = persisted_gate_plan(gate_plan)?;
+                    validate_ingress_binding(accepted, &binding)?;
+                    let execution_id = append_initial_gate(
+                        &mut appended_events,
+                        &mut last_log_seq,
+                        &mut parent_event_id,
+                        &mut parked,
+                        &mut book,
+                        binding.clone(),
+                        disposition,
+                        self.state.policy_activation.as_ref(),
+                    )?;
+                    if let Some(execution_id) = execution_id {
+                        if compatibility_pi_delivery(&binding) {
+                            let body = crate::ingress::encode_interaction_proposed(accepted)
+                                .map_err(|_| {
+                                    invalid_candidate(
+                                        "pi_outbox.body",
+                                        "compatibility body encoding failed",
+                                    )
+                                })?;
+                            pi_outbox_ops.push(PiOutboxOp::Enqueue(PiOutboxEntry {
+                                delivery_id: interaction.event_id.clone(),
+                                event_id: interaction.event_id.clone(),
+                                execution_id: Some(execution_id.clone()),
+                                source_event_id: Some(binding.source_event_id().to_owned()),
+                                body,
+                            }));
+                        }
+                        execution_ids.push(execution_id);
+                    }
+                }
+            }
+        }
+        debug_assert!(accepted_plans.next().is_none());
+        candidate.appended_events = appended_events.clone();
+        candidate.pi_outbox_ops = pi_outbox_ops;
+        candidate.parked_bindings_after = parked;
+        candidate.execution_book_after = book.to_snapshot();
+        self.commit_candidate(fence, candidate)?;
+        Ok(GatedIngressCommit {
+            outcomes: transition.outcomes,
+            appended_events,
+            execution_ids,
+        })
+    }
+
+    pub(crate) fn commit_gated_command(
+        &mut self,
+        fence: &WriterFence,
+        command: CommandIntent,
+        plan: GatePlan,
+    ) -> Result<String, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let expected_execution_id =
+            stable_execution_id(&command.source_event_id, command.intent.intent_hash())
+                .map_err(|_| invalid_candidate("command", "invalid command identity"))?;
+        if let Some(existing) = self.state.projection.commands.get(&command.source_event_id) {
+            if existing.action == command.intent.action()
+                && existing.intent_hash == command.intent.intent_hash()
+                && existing.principal_id == command.principal.id
+                && existing.scope_app_id == command.app_id
+            {
+                return Ok(expected_execution_id);
+            }
+            return Err(invalid_candidate(
+                "command.source_event_id",
+                "source event is already bound to another command",
+            ));
+        }
+        if matches!(plan, GatePlan::RejectBeforeAuthority { .. }) {
+            return Err(invalid_candidate(
+                "gate.plan",
+                "gate rejected command before authority",
+            ));
+        }
+        let (binding, disposition) = persisted_gate_plan(plan)?;
+        validate_command_binding(&command, &binding)?;
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        let mut events = Vec::new();
+        let mut parked = self.state.parked_bindings.clone();
+        let mut book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+            .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+        let outcome_execution_id = append_initial_gate(
+            &mut events,
+            &mut last_log_seq,
+            &mut parent_event_id,
+            &mut parked,
+            &mut book,
+            binding,
+            disposition,
+            self.state.policy_activation.as_ref(),
+        )?;
+        candidate.appended_events = events;
+        candidate.parked_bindings_after = parked;
+        candidate.execution_book_after = book.to_snapshot();
+        self.commit_candidate(fence, candidate)?;
+        Ok(outcome_execution_id.unwrap_or(expected_execution_id))
+    }
+
+    pub(crate) fn commit_execution_transition(
+        &mut self,
+        fence: &WriterFence,
+        transition: ExecutionTransition,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        if matches!(transition, ExecutionTransition::Request { .. }) {
+            return Err(invalid_candidate(
+                "execution.transition",
+                "execution requests must be committed with their gate",
+            ));
+        }
+        let book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+            .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+        let (next_book, outcome) = book
+            .apply(transition)
+            .map_err(|_| invalid_candidate("execution.transition", "invalid transition"))?;
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+        append_execution_event(
+            &mut candidate.appended_events,
+            &mut last_log_seq,
+            &mut parent_event_id,
+            &next_book,
+            &outcome,
+        )?;
+        candidate.execution_book_after = next_book.to_snapshot();
+        self.commit_candidate(fence, candidate)
     }
 
     /// Plans and durably commits one typed ingress item. No caller-visible
@@ -512,7 +909,7 @@ impl AuthorityStore {
             .last()
             .map(|event| event.event_id.clone());
         let mut appended_events = Vec::with_capacity(transition.terminal_facts.len());
-        let mut pi_outbox_ops = Vec::new();
+        let pi_outbox_ops = Vec::new();
 
         for fact in &transition.terminal_facts {
             let next_log_seq = last_log_seq.checked_add(1).ok_or_else(|| {
@@ -524,7 +921,7 @@ impl AuthorityStore {
             })?;
             let event = match fact {
                 IngressTerminalFact::Accepted(accepted) => {
-                    let body = encoder(accepted).map_err(AuthorityIngressError::Encode)?;
+                    let _body = encoder(accepted).map_err(AuthorityIngressError::Encode)?;
                     let event = RuntimeEvent::interaction_proposed(
                         next_log_seq,
                         accepted,
@@ -537,11 +934,6 @@ impl AuthorityStore {
                             "accepted ingress cannot form a valid runtime event",
                         ))
                     })?;
-                    pi_outbox_ops.push(PiOutboxOp::Enqueue(PiOutboxEntry {
-                        delivery_id: event.event_id.clone(),
-                        event_id: event.event_id.clone(),
-                        body,
-                    }));
                     event
                 }
                 IngressTerminalFact::Rejected(rejected) => RuntimeEvent::interaction_rejected(
@@ -568,6 +960,9 @@ impl AuthorityStore {
             ingress_state_after,
             appended_events,
             pi_outbox_ops,
+            policy_activation_after: self.state.policy_activation.clone(),
+            profile_watermark_after: self.state.profile_watermark,
+            parked_bindings_after: self.state.parked_bindings.clone(),
             execution_book_after: self.state.execution_book.clone(),
         };
         let appended_event_ids = candidate
@@ -613,18 +1008,11 @@ impl AuthorityStore {
                 error.message,
             )
         })?;
-        self.commit_candidate(
-            fence,
-            AuthorityCommitCandidate {
-                ingress_state_after: self.state.ingress_state.clone(),
-                appended_events: Vec::new(),
-                durable_ack_cursors_after: self.state.ack_cursors.clone(),
-                pi_outbox_ops: vec![PiOutboxOp::Remove {
-                    delivery_id: delivery_id.to_owned(),
-                }],
-                execution_book_after: self.state.execution_book.clone(),
-            },
-        )
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        candidate.pi_outbox_ops = vec![PiOutboxOp::Remove {
+            delivery_id: delivery_id.to_owned(),
+        }];
+        self.commit_candidate(fence, candidate)
     }
 
     fn commit_candidate(
@@ -649,18 +1037,32 @@ impl AuthorityStore {
                 "candidate ack cursors do not match ingress state",
             ));
         }
-        ExecutionBook::try_from_snapshot(candidate.execution_book_after.clone()).map_err(|_| {
+        let execution_book = ExecutionBook::try_from_snapshot(
+            candidate.execution_book_after.clone(),
+        )
+        .map_err(|_| {
             AuthorityStoreError::new(
                 AuthorityStoreErrorCode::InvalidCandidate,
                 Some("candidate.execution_book_after"),
                 "candidate execution-book snapshot is invalid",
             )
         })?;
-        if candidate.execution_book_after != self.state.execution_book {
-            return Err(AuthorityStoreError::new(
-                AuthorityStoreErrorCode::InvalidCandidate,
-                Some("candidate.execution_book_after"),
-                "execution mutations remain inert in the V2 foundation",
+        validate_policy_fields(
+            candidate.policy_activation_after.as_ref(),
+            candidate.profile_watermark_after,
+            &candidate.parked_bindings_after,
+            &candidate.execution_book_after,
+        )?;
+        let parked_source_index = derive_parked_source_index(&candidate.parked_bindings_after)?;
+        let (execution_index, source_execution_index) =
+            derive_execution_indexes(&candidate.execution_book_after)?;
+        if parked_source_index
+            .keys()
+            .any(|source| source_execution_index.contains_key(source))
+        {
+            return Err(invalid_candidate(
+                "candidate.source_index",
+                "a source cannot be both parked and executed",
             ));
         }
 
@@ -687,6 +1089,13 @@ impl AuthorityStore {
             )
         })?;
         next.projection = projection.to_snapshot();
+        next.policy_activation = candidate.policy_activation_after.clone();
+        next.profile_watermark = candidate.profile_watermark_after;
+        next.parked_bindings = candidate.parked_bindings_after.clone();
+        next.parked_source_index = parked_source_index.clone();
+        next.execution_book = execution_book.to_snapshot();
+        next.execution_index = execution_index.clone();
+        next.source_execution_index = source_execution_index.clone();
         apply_pi_outbox_ops(&mut next, &candidate.pi_outbox_ops).map_err(|error| {
             AuthorityStoreError::new(
                 AuthorityStoreErrorCode::InvalidCandidate,
@@ -694,8 +1103,6 @@ impl AuthorityStore {
                 error.message,
             )
         })?;
-        next.execution_book = candidate.execution_book_after.clone();
-
         if next == self.state {
             return Err(AuthorityStoreError::new(
                 AuthorityStoreErrorCode::NoOp,
@@ -733,7 +1140,13 @@ impl AuthorityStore {
             appended_events: candidate.appended_events,
             durable_ack_cursors_after: candidate.durable_ack_cursors_after,
             pi_outbox_ops: candidate.pi_outbox_ops,
+            policy_activation_after: candidate.policy_activation_after,
+            profile_watermark_after: candidate.profile_watermark_after,
+            parked_bindings_after: candidate.parked_bindings_after,
+            parked_source_index_after: parked_source_index,
             execution_book_after: candidate.execution_book_after,
+            execution_index_after: execution_index,
+            source_execution_index_after: source_execution_index,
             head_log_seq: next.head_log_seq(),
             projection_after: next.projection.clone(),
         };
@@ -1040,6 +1453,439 @@ impl Drop for AuthorityStore {
     }
 }
 
+fn invalid_candidate(field: &'static str, message: &'static str) -> AuthorityStoreError {
+    AuthorityStoreError::new(
+        AuthorityStoreErrorCode::InvalidCandidate,
+        Some(field),
+        message,
+    )
+}
+
+fn profile_rank(profile: GateProfile) -> u8 {
+    match profile {
+        GateProfile::Observe => 0,
+        GateProfile::Shadow => 1,
+        GateProfile::Enforce => 2,
+    }
+}
+
+fn highest_profile(current: Option<GateProfile>, requested: GateProfile) -> GateProfile {
+    current
+        .filter(|current| profile_rank(*current) >= profile_rank(requested))
+        .unwrap_or(requested)
+}
+
+fn validate_hash(field: &'static str, value: &str) -> Result<(), AuthorityStoreError> {
+    if valid_persisted_hash(value) {
+        Ok(())
+    } else {
+        Err(invalid_candidate(
+            field,
+            "hash must be 64 lowercase hex bytes",
+        ))
+    }
+}
+
+fn validate_policy_activation(activation: &PolicyActivation) -> Result<(), AuthorityStoreError> {
+    validate_hash("activation.manifest_hash", &activation.manifest_hash)
+}
+
+fn persisted_gate_plan(
+    plan: GatePlan,
+) -> Result<(GateBindingV1, GateDisposition), AuthorityStoreError> {
+    match plan {
+        GatePlan::ObserveCompatibility { binding } => {
+            let disposition = match binding.effective_decision() {
+                EffectiveDecision::Query => GateDisposition::Query,
+                EffectiveDecision::Dispatch => GateDisposition::Dispatch,
+                EffectiveDecision::CompatibilityDispatch => GateDisposition::DispatchCompatibility,
+                EffectiveDecision::Park => GateDisposition::Park,
+                EffectiveDecision::Refuse => GateDisposition::Refuse,
+            };
+            Ok((binding, disposition))
+        }
+        GatePlan::Persist {
+            binding,
+            disposition,
+        } => Ok((binding, disposition)),
+        GatePlan::RejectBeforeAuthority { .. } => Err(invalid_candidate(
+            "gate.plan",
+            "gate rejected command before authority",
+        )),
+    }
+}
+
+fn validate_disposition(
+    binding: &GateBindingV1,
+    disposition: GateDisposition,
+) -> Result<(), AuthorityStoreError> {
+    let matches = matches!(
+        (disposition, binding.effective_decision()),
+        (GateDisposition::Query, EffectiveDecision::Query)
+            | (GateDisposition::Dispatch, EffectiveDecision::Dispatch)
+            | (
+                GateDisposition::DispatchCompatibility,
+                EffectiveDecision::CompatibilityDispatch
+            )
+            | (GateDisposition::Park, EffectiveDecision::Park)
+            | (GateDisposition::Refuse, EffectiveDecision::Refuse)
+    );
+    if matches {
+        Ok(())
+    } else {
+        Err(invalid_candidate(
+            "gate.disposition",
+            "gate disposition does not match validated binding",
+        ))
+    }
+}
+
+fn validate_binding_activation(
+    binding: &GateBindingV1,
+    activation: Option<&PolicyActivation>,
+) -> Result<(), AuthorityStoreError> {
+    let Some(activation) = activation else {
+        return Err(invalid_candidate(
+            "policy_activation",
+            "policy must be activated before gating commands",
+        ));
+    };
+    if binding.profile() != activation.profile
+        || binding.manifest_hash() != activation.manifest_hash
+    {
+        return Err(invalid_candidate(
+            "gate.binding",
+            "gate binding does not match active policy",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_command_binding(
+    command: &CommandIntent,
+    binding: &GateBindingV1,
+) -> Result<(), AuthorityStoreError> {
+    if binding.source_event_id() != command.source_event_id
+        || binding.intent() != &command.intent
+        || binding.principal() != &command.principal
+        || binding.scope().app_id != command.app_id
+    {
+        return Err(invalid_candidate(
+            "gate.binding",
+            "gate binding does not match command",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn ingress_command_source_id(accepted: &AcceptedIngress) -> String {
+    derived_event_id("ingress-command", &[accepted.item().ingress_id()])
+}
+
+fn validate_ingress_binding(
+    accepted: &AcceptedIngress,
+    binding: &GateBindingV1,
+) -> Result<(), AuthorityStoreError> {
+    if binding.source_event_id() != ingress_command_source_id(accepted)
+        || binding.intent() != accepted.intent()
+        || binding.principal() != accepted.principal()
+        || binding.scope().app_id != accepted.item().app_id()
+    {
+        return Err(invalid_candidate(
+            "gate.binding",
+            "gate binding does not match accepted ingress",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_regated_binding(
+    previous: &GateBindingV1,
+    replacement: &GateBindingV1,
+    activation: &PolicyActivation,
+) -> Result<(), AuthorityStoreError> {
+    if previous.effective_decision() != EffectiveDecision::Park
+        || replacement.source_event_id() != previous.source_event_id()
+        || replacement.intent() != previous.intent()
+        || replacement.principal() != previous.principal()
+        || replacement.scope() != previous.scope()
+        || replacement.profile() != activation.profile
+        || replacement.manifest_hash() != activation.manifest_hash
+    {
+        return Err(invalid_candidate(
+            "activation.regate",
+            "regated binding does not preserve source identity and active policy",
+        ));
+    }
+    Ok(())
+}
+
+fn next_log_seq(current: u64) -> Result<u64, AuthorityStoreError> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| invalid_candidate("runtime.log_seq", "runtime log sequence overflow"))
+}
+
+fn derived_event_id(kind: &str, parts: &[&str]) -> String {
+    let value = serde_json::json!({
+        "domain": format!("a2app-harness/{kind}/v1"),
+        "parts": parts,
+    });
+    let hash = blake3::hash(canonical_json(&value).as_bytes())
+        .to_hex()
+        .to_string();
+    format!("{kind}:{hash}")
+}
+
+fn append_capability_event(
+    events: &mut Vec<RuntimeEvent>,
+    last_log_seq: &mut u64,
+    parent_event_id: &mut Option<String>,
+    binding: &GateBindingV1,
+) -> Result<(), AuthorityStoreError> {
+    let event_id = derived_event_id(
+        "capability",
+        &[binding.source_event_id(), binding.manifest_hash()],
+    );
+    let event = RuntimeEvent::capability_evaluated(
+        next_log_seq(*last_log_seq)?,
+        event_id,
+        binding,
+        parent_event_id.clone(),
+    )
+    .map_err(|_| invalid_candidate("runtime.capability_evaluated", "invalid capability event"))?;
+    *last_log_seq = event.log_seq;
+    *parent_event_id = Some(event.event_id.clone());
+    events.push(event);
+    Ok(())
+}
+
+fn execution_outcome_id(outcome: &ExecutionOutcome) -> &str {
+    match outcome {
+        ExecutionOutcome::Requested { execution_id }
+        | ExecutionOutcome::DispatchStarted { execution_id }
+        | ExecutionOutcome::ResultObserved { execution_id, .. }
+        | ExecutionOutcome::Failed { execution_id, .. }
+        | ExecutionOutcome::ReconcileRequired { execution_id, .. } => execution_id,
+    }
+}
+
+fn append_execution_event(
+    events: &mut Vec<RuntimeEvent>,
+    last_log_seq: &mut u64,
+    parent_event_id: &mut Option<String>,
+    book: &ExecutionBook,
+    outcome: &ExecutionOutcome,
+) -> Result<(), AuthorityStoreError> {
+    let execution_id = execution_outcome_id(outcome);
+    let (kind, event) = match outcome {
+        ExecutionOutcome::Requested { .. } => {
+            let kind = "execution-requested";
+            let event = RuntimeEvent::execution_requested(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id(kind, &[execution_id]),
+                book,
+                outcome,
+                parent_event_id.clone(),
+            );
+            (kind, event)
+        }
+        ExecutionOutcome::DispatchStarted { .. } => {
+            let kind = "execution-dispatch-started";
+            let event = RuntimeEvent::execution_dispatch_started(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id(kind, &[execution_id]),
+                book,
+                outcome,
+                parent_event_id.clone(),
+            );
+            (kind, event)
+        }
+        ExecutionOutcome::ResultObserved { .. } => {
+            let kind = "execution-result-observed";
+            let event = RuntimeEvent::execution_result_observed(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id(kind, &[execution_id]),
+                book,
+                outcome,
+                parent_event_id.clone(),
+            );
+            (kind, event)
+        }
+        ExecutionOutcome::Failed { .. } => {
+            let kind = "execution-failed";
+            let event = RuntimeEvent::execution_failed(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id(kind, &[execution_id]),
+                book,
+                outcome,
+                parent_event_id.clone(),
+            );
+            (kind, event)
+        }
+        ExecutionOutcome::ReconcileRequired { .. } => {
+            let kind = "execution-reconcile-required";
+            let event = RuntimeEvent::execution_reconcile_required(
+                next_log_seq(*last_log_seq)?,
+                derived_event_id(kind, &[execution_id]),
+                book,
+                outcome,
+                parent_event_id.clone(),
+            );
+            (kind, event)
+        }
+    };
+    let event = event.map_err(|_| {
+        AuthorityStoreError::new(
+            AuthorityStoreErrorCode::InvalidCandidate,
+            Some("runtime.execution"),
+            format!("invalid {kind} event"),
+        )
+    })?;
+    *last_log_seq = event.log_seq;
+    *parent_event_id = Some(event.event_id.clone());
+    events.push(event);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_initial_gate(
+    events: &mut Vec<RuntimeEvent>,
+    last_log_seq: &mut u64,
+    parent_event_id: &mut Option<String>,
+    parked: &mut Vec<GateBindingSnapshotV1>,
+    book: &mut ExecutionBook,
+    binding: GateBindingV1,
+    disposition: GateDisposition,
+    activation: Option<&PolicyActivation>,
+) -> Result<Option<String>, AuthorityStoreError> {
+    validate_binding_activation(&binding, activation)?;
+    validate_disposition(&binding, disposition)?;
+    let command = RuntimeEvent::command_received(
+        next_log_seq(*last_log_seq)?,
+        &binding,
+        parent_event_id.clone(),
+    )
+    .map_err(|_| invalid_candidate("runtime.command_received", "invalid command event"))?;
+    *last_log_seq = command.log_seq;
+    *parent_event_id = Some(command.event_id.clone());
+    events.push(command);
+    append_capability_event(events, last_log_seq, parent_event_id, &binding)?;
+
+    match disposition {
+        GateDisposition::Park => {
+            parked.push(binding.to_snapshot());
+            Ok(None)
+        }
+        GateDisposition::Refuse => Ok(None),
+        GateDisposition::Query
+        | GateDisposition::Dispatch
+        | GateDisposition::DispatchCompatibility => {
+            let (next_book, outcome) = book
+                .apply(ExecutionTransition::Request { binding })
+                .map_err(|_| invalid_candidate("execution.request", "invalid execution request"))?;
+            *book = next_book;
+            let execution_id = execution_outcome_id(&outcome).to_owned();
+            append_execution_event(events, last_log_seq, parent_event_id, book, &outcome)?;
+            Ok(Some(execution_id))
+        }
+    }
+}
+
+fn compatibility_pi_delivery(binding: &GateBindingV1) -> bool {
+    binding.effective_decision() == EffectiveDecision::CompatibilityDispatch
+        && binding.executor_kind() == Some(ExecutorKind::PiAgent)
+}
+
+fn derive_parked_source_index(
+    parked: &[GateBindingSnapshotV1],
+) -> Result<BTreeMap<String, usize>, AuthorityStoreError> {
+    let mut index = BTreeMap::new();
+    for (position, snapshot) in parked.iter().enumerate() {
+        let binding = GateBindingV1::try_from_snapshot(snapshot.clone()).map_err(|_| {
+            invalid_candidate("parked_bindings", "parked binding snapshot is invalid")
+        })?;
+        if binding.effective_decision() != EffectiveDecision::Park
+            || index
+                .insert(binding.source_event_id().to_owned(), position)
+                .is_some()
+        {
+            return Err(invalid_candidate(
+                "parked_bindings",
+                "parked bindings must be unique Park decisions",
+            ));
+        }
+    }
+    Ok(index)
+}
+
+fn derive_execution_indexes(
+    snapshot: &ExecutionBookSnapshotV1,
+) -> Result<(BTreeMap<String, usize>, BTreeMap<String, String>), AuthorityStoreError> {
+    ExecutionBook::try_from_snapshot(snapshot.clone())
+        .map_err(|_| invalid_candidate("execution_book", "execution book snapshot is invalid"))?;
+    let mut execution_index = BTreeMap::new();
+    let mut source_execution_index = BTreeMap::new();
+    for (position, entry) in snapshot.ledger.iter().enumerate() {
+        if execution_index
+            .insert(entry.execution_id.clone(), position)
+            .is_some()
+            || source_execution_index
+                .insert(entry.source_event_id.clone(), entry.execution_id.clone())
+                .is_some()
+        {
+            return Err(invalid_candidate(
+                "execution_book.ledger",
+                "execution and source identities must be unique",
+            ));
+        }
+    }
+    Ok((execution_index, source_execution_index))
+}
+
+fn validate_policy_fields(
+    activation: Option<&PolicyActivation>,
+    watermark: Option<GateProfile>,
+    parked: &[GateBindingSnapshotV1],
+    execution_book: &ExecutionBookSnapshotV1,
+) -> Result<(), AuthorityStoreError> {
+    if activation.is_none() != watermark.is_none() {
+        return Err(invalid_candidate(
+            "policy_activation",
+            "policy activation and watermark must be present together",
+        ));
+    }
+    if let Some(activation) = activation {
+        validate_policy_activation(activation)?;
+        let watermark = watermark.expect("presence checked");
+        if profile_rank(watermark) < profile_rank(activation.profile) {
+            return Err(invalid_candidate(
+                "profile_watermark",
+                "watermark cannot be below the active profile",
+            ));
+        }
+        for snapshot in parked {
+            let binding = GateBindingV1::try_from_snapshot(snapshot.clone()).map_err(|_| {
+                invalid_candidate("parked_bindings", "parked binding snapshot is invalid")
+            })?;
+            if binding.profile() != activation.profile
+                || binding.manifest_hash() != activation.manifest_hash
+            {
+                return Err(invalid_candidate(
+                    "parked_bindings",
+                    "parked binding does not match active policy",
+                ));
+            }
+        }
+    } else if !parked.is_empty() || !execution_book.ledger.is_empty() {
+        return Err(invalid_candidate(
+            "policy_activation",
+            "gate state requires an active policy",
+        ));
+    }
+    Ok(())
+}
+
 fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, AuthorityStoreError> {
     let value = serde_json::to_value(value).map_err(|error| {
         AuthorityStoreError::new(
@@ -1296,6 +2142,9 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
     let mut previous_state_hash = genesis.commit.state_hash_after.clone();
     let mut previous_ingress = genesis.commit.ingress_state_after.clone();
     let mut previous_acks = genesis.commit.durable_ack_cursors_after.clone();
+    let mut previous_policy_activation = genesis.commit.policy_activation_after.clone();
+    let mut previous_profile_watermark = genesis.commit.profile_watermark_after;
+    let mut previous_parked_bindings = genesis.commit.parked_bindings_after.clone();
     let mut previous_execution_book = genesis.commit.execution_book_after.clone();
     let mut previous_projection = genesis.commit.projection_after.clone();
 
@@ -1333,10 +2182,42 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         }
         ExecutionBook::try_from_snapshot(frame.commit.execution_book_after.clone())
             .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
-        if index > 0 && frame.commit.execution_book_after != previous_execution_book {
+        validate_policy_fields(
+            frame.commit.policy_activation_after.as_ref(),
+            frame.commit.profile_watermark_after,
+            &frame.commit.parked_bindings_after,
+            &frame.commit.execution_book_after,
+        )
+        .map_err(|_| corrupt_wal("commit.policy", "invalid policy state"))?;
+        let parked_index = derive_parked_source_index(&frame.commit.parked_bindings_after)
+            .map_err(|_| corrupt_wal("commit.parked_bindings", "invalid parked bindings"))?;
+        let (execution_index, source_execution_index) =
+            derive_execution_indexes(&frame.commit.execution_book_after)
+                .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid indexes"))?;
+        if parked_index != frame.commit.parked_source_index_after
+            || execution_index != frame.commit.execution_index_after
+            || source_execution_index != frame.commit.source_execution_index_after
+            || parked_index
+                .keys()
+                .any(|source| source_execution_index.contains_key(source))
+        {
             return Err(corrupt_wal(
-                "commit.execution_book_after",
-                "execution mutations remain inert in the V2 foundation",
+                "commit.indexes",
+                "derived authority indexes mismatch",
+            ));
+        }
+        if index > 0
+            && previous_profile_watermark == Some(GateProfile::Enforce)
+            && (frame.commit.profile_watermark_after != Some(GateProfile::Enforce)
+                || frame
+                    .commit
+                    .policy_activation_after
+                    .as_ref()
+                    .is_some_and(|activation| activation.profile != GateProfile::Enforce))
+        {
+            return Err(corrupt_wal(
+                "commit.profile_watermark_after",
+                "enforce watermark was downgraded",
             ));
         }
 
@@ -1357,6 +2238,13 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
                 .event_index
                 .insert(event.event_id.clone(), event.log_seq);
         }
+        pi_validation_state.policy_activation = frame.commit.policy_activation_after.clone();
+        pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
+        pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
+        pi_validation_state.parked_source_index = parked_index;
+        pi_validation_state.execution_book = frame.commit.execution_book_after.clone();
+        pi_validation_state.execution_index = execution_index;
+        pi_validation_state.source_execution_index = source_execution_index;
         apply_pi_outbox_ops(&mut pi_validation_state, &frame.commit.pi_outbox_ops)?;
 
         if index > 0
@@ -1364,6 +2252,10 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
             && frame.commit.appended_events.is_empty()
             && frame.commit.durable_ack_cursors_after == previous_acks
             && frame.commit.pi_outbox_ops.is_empty()
+            && frame.commit.policy_activation_after == previous_policy_activation
+            && frame.commit.profile_watermark_after == previous_profile_watermark
+            && frame.commit.parked_bindings_after == previous_parked_bindings
+            && frame.commit.execution_book_after == previous_execution_book
             && frame.commit.projection_after == previous_projection
         {
             return Err(corrupt_wal("commit", "semantic no-op commit"));
@@ -1372,6 +2264,9 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         previous_state_hash = frame.commit.state_hash_after.clone();
         previous_ingress = frame.commit.ingress_state_after.clone();
         previous_acks = frame.commit.durable_ack_cursors_after.clone();
+        previous_policy_activation = frame.commit.policy_activation_after.clone();
+        previous_profile_watermark = frame.commit.profile_watermark_after;
+        previous_parked_bindings = frame.commit.parked_bindings_after.clone();
         previous_execution_book = frame.commit.execution_book_after.clone();
         previous_projection = frame.commit.projection_after.clone();
     }
@@ -1436,7 +2331,13 @@ fn validate_exact_genesis(commit: &AuthorityCommitV2) -> Result<(), AuthoritySto
         || !commit.appended_events.is_empty()
         || !commit.durable_ack_cursors_after.is_empty()
         || !commit.pi_outbox_ops.is_empty()
+        || commit.policy_activation_after.is_some()
+        || commit.profile_watermark_after.is_some()
+        || !commit.parked_bindings_after.is_empty()
+        || !commit.parked_source_index_after.is_empty()
         || commit.execution_book_after != expected.execution_book
+        || !commit.execution_index_after.is_empty()
+        || !commit.source_execution_index_after.is_empty()
         || commit.head_log_seq != 0
         || commit.projection_after != expected.projection
     {
@@ -1515,22 +2416,65 @@ fn apply_commit(
     }
     next.projection = projection.to_snapshot();
 
-    apply_pi_outbox_ops(&mut next, &commit.pi_outbox_ops)?;
     ExecutionBook::try_from_snapshot(commit.execution_book_after.clone())
         .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
-    if previous.is_some() && commit.execution_book_after != base.execution_book {
+    validate_policy_fields(
+        commit.policy_activation_after.as_ref(),
+        commit.profile_watermark_after,
+        &commit.parked_bindings_after,
+        &commit.execution_book_after,
+    )
+    .map_err(|_| corrupt_wal("commit.policy", "invalid policy state"))?;
+    let parked_source_index = derive_parked_source_index(&commit.parked_bindings_after)
+        .map_err(|_| corrupt_wal("commit.parked_bindings", "invalid parked bindings"))?;
+    let (execution_index, source_execution_index) =
+        derive_execution_indexes(&commit.execution_book_after)
+            .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid indexes"))?;
+    if parked_source_index != commit.parked_source_index_after
+        || execution_index != commit.execution_index_after
+        || source_execution_index != commit.source_execution_index_after
+        || parked_source_index
+            .keys()
+            .any(|source| source_execution_index.contains_key(source))
+    {
         return Err(corrupt_wal(
-            "commit.execution_book_after",
-            "execution mutations remain inert in the V2 foundation",
+            "commit.indexes",
+            "derived authority indexes mismatch",
         ));
     }
+    if previous.is_some()
+        && base.profile_watermark == Some(GateProfile::Enforce)
+        && (commit.profile_watermark_after != Some(GateProfile::Enforce)
+            || commit
+                .policy_activation_after
+                .as_ref()
+                .is_some_and(|activation| activation.profile != GateProfile::Enforce))
+    {
+        return Err(corrupt_wal(
+            "commit.profile_watermark_after",
+            "enforce watermark was downgraded",
+        ));
+    }
+    next.policy_activation = commit.policy_activation_after.clone();
+    next.profile_watermark = commit.profile_watermark_after;
+    next.parked_bindings = commit.parked_bindings_after.clone();
+    next.parked_source_index = parked_source_index;
     next.execution_book = commit.execution_book_after.clone();
+    next.execution_index = execution_index;
+    next.source_execution_index = source_execution_index;
+    apply_pi_outbox_ops(&mut next, &commit.pi_outbox_ops)?;
     if hash_serialized(&next)? != commit.state_hash_after {
         return Err(corrupt_wal(
             "commit.state_hash_after",
             "authority state hash mismatch",
         ));
     }
+    validate_authority_state(&next).map_err(|_| {
+        corrupt_wal(
+            "commit.state",
+            "reconstructed authority state is inconsistent",
+        )
+    })?;
     if let Some(previous) = previous {
         let mut semantic_next = next.clone();
         semantic_next.generation = previous.generation;
@@ -1605,6 +2549,50 @@ fn validate_pi_outbox_entry(
             "Pi outbox may reference only interaction.proposed",
         ));
     };
+    match (&entry.execution_id, &entry.source_event_id) {
+        (None, None) => {}
+        (Some(execution_id), Some(source_event_id)) => {
+            if state.source_execution_index.get(source_event_id) != Some(execution_id) {
+                return Err(corrupt_wal(
+                    "commit.pi_outbox.execution_id",
+                    "Pi outbox execution/source binding is invalid",
+                ));
+            }
+            let Some(outbox) = state
+                .execution_book
+                .outbox
+                .iter()
+                .find(|item| item.execution_id == *execution_id)
+            else {
+                return Err(corrupt_wal(
+                    "commit.pi_outbox.execution_id",
+                    "Pi outbox execution is not pending",
+                ));
+            };
+            let binding =
+                GateBindingV1::try_from_snapshot(outbox.binding.clone()).map_err(|_| {
+                    corrupt_wal(
+                        "commit.pi_outbox.execution_id",
+                        "Pi outbox gate binding is invalid",
+                    )
+                })?;
+            if binding.source_event_id() != source_event_id
+                || binding.intent_hash() != proposed.intent_hash
+                || !compatibility_pi_delivery(&binding)
+            {
+                return Err(corrupt_wal(
+                    "commit.pi_outbox.execution_id",
+                    "Pi delivery is not a compatibility execution",
+                ));
+            }
+        }
+        _ => {
+            return Err(corrupt_wal(
+                "commit.pi_outbox.execution_id",
+                "Pi outbox execution and source bindings must be paired",
+            ));
+        }
+    }
     let body: crate::ingress::InteractionProposed = serde_json::from_str(&entry.body)
         .map_err(|_| corrupt_wal("commit.pi_outbox.body", "invalid Pi outbox body"))?;
     let canonical_body = canonical_json(&serde_json::to_value(&body).map_err(|_| {
@@ -1747,7 +2735,13 @@ fn validate_snapshot(
         || snapshot.head_commit_hash != frame.commit_hash
         || snapshot.state.ingress_state != frame.commit.ingress_state_after
         || snapshot.state.ack_cursors != frame.commit.durable_ack_cursors_after
+        || snapshot.state.policy_activation != frame.commit.policy_activation_after
+        || snapshot.state.profile_watermark != frame.commit.profile_watermark_after
+        || snapshot.state.parked_bindings != frame.commit.parked_bindings_after
+        || snapshot.state.parked_source_index != frame.commit.parked_source_index_after
         || snapshot.state.execution_book != frame.commit.execution_book_after
+        || snapshot.state.execution_index != frame.commit.execution_index_after
+        || snapshot.state.source_execution_index != frame.commit.source_execution_index_after
         || snapshot.state.projection != frame.commit.projection_after
         || hash_serialized(&snapshot.state)? != frame.commit.state_hash_after
     {
@@ -1778,6 +2772,14 @@ fn validate_snapshot(
                 .event_index
                 .insert(event.event_id.clone(), event.log_seq);
         }
+        pi_validation_state.policy_activation = frame.commit.policy_activation_after.clone();
+        pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
+        pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
+        pi_validation_state.parked_source_index = frame.commit.parked_source_index_after.clone();
+        pi_validation_state.execution_book = frame.commit.execution_book_after.clone();
+        pi_validation_state.execution_index = frame.commit.execution_index_after.clone();
+        pi_validation_state.source_execution_index =
+            frame.commit.source_execution_index_after.clone();
         apply_pi_outbox_ops(&mut pi_validation_state, &frame.commit.pi_outbox_ops).map_err(
             |_| corrupt_snapshot("snapshot.pi_outbox", "snapshot Pi outbox prefix is invalid"),
         )?;
@@ -1834,6 +2836,50 @@ fn validate_authority_state(
             "snapshot execution book is invalid",
         )
     })?;
+    validate_policy_fields(
+        state.policy_activation.as_ref(),
+        state.profile_watermark,
+        &state.parked_bindings,
+        &state.execution_book,
+    )
+    .map_err(|_| corrupt_snapshot("snapshot.policy", "snapshot policy state is invalid"))?;
+    let parked_source_index = derive_parked_source_index(&state.parked_bindings)
+        .map_err(|_| corrupt_snapshot("snapshot.parked_bindings", "invalid parked bindings"))?;
+    let (execution_index, source_execution_index) = derive_execution_indexes(&state.execution_book)
+        .map_err(|_| corrupt_snapshot("snapshot.execution_book", "invalid indexes"))?;
+    if state.parked_source_index != parked_source_index
+        || state.execution_index != execution_index
+        || state.source_execution_index != source_execution_index
+        || parked_source_index
+            .keys()
+            .any(|source| source_execution_index.contains_key(source))
+    {
+        return Err(corrupt_snapshot(
+            "snapshot.indexes",
+            "snapshot derived indexes mismatch",
+        ));
+    }
+    if state.execution_book.ledger.len() != state.projection.executions.len()
+        || state.execution_book.ledger.iter().any(|entry| {
+            state
+                .projection
+                .executions
+                .get(&entry.execution_id)
+                .is_none_or(|projected| {
+                    projected.source_event_id != entry.source_event_id
+                        || projected.intent_hash != entry.intent_hash
+                        || projected.state != entry.state
+                        || projected.retry_class != entry.retry_class
+                        || projected.result_ref != entry.result_ref
+                        || projected.code != entry.code
+                })
+        })
+    {
+        return Err(corrupt_snapshot(
+            "snapshot.execution_projection",
+            "execution book does not match runtime projection",
+        ));
+    }
     let mut delivery_ids = std::collections::BTreeSet::new();
     for entry in &state.pi_outbox {
         if !delivery_ids.insert(entry.delivery_id.as_str()) {
@@ -1872,14 +2918,19 @@ fn corrupt_snapshot(field: &'static str, message: &'static str) -> AuthorityStor
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::sync::Arc;
 
     use super::*;
     use shared::cfp_lite::{
-        ClaimedActor, IngressState, IngressTerminalFact, Principal, RawIngressItem, plan_ingress,
+        ClaimedActor, ExecutionIntent, ExecutionState, GateProfile, IngressState,
+        IngressTerminalFact, PermissionLevel, PolicyDecision, Principal, RawIngressItem,
+        RetryClass, Scope, plan_ingress,
     };
+
+    use crate::capability::{BUILTIN_MANIFEST_JSON, CapabilityRuntime};
 
     fn raw_item(sequence: u64) -> RawIngressItem {
         RawIngressItem {
@@ -1947,18 +2998,16 @@ mod tests {
                 .map(|event| event.event_id.clone()),
         )
         .unwrap();
-        let body = crate::ingress::encode_interaction_proposed(accepted).unwrap();
         AuthorityCommitCandidate {
             ingress_state_after: transition.next_state.to_snapshot(),
             appended_events: vec![event.clone()],
             durable_ack_cursors_after: ack_cursors_from_ingress(
                 &transition.next_state.to_snapshot(),
             ),
-            pi_outbox_ops: vec![PiOutboxOp::Enqueue(PiOutboxEntry {
-                delivery_id: event.event_id.clone(),
-                event_id: event.event_id.clone(),
-                body,
-            })],
+            pi_outbox_ops: Vec::new(),
+            policy_activation_after: state.policy_activation.clone(),
+            profile_watermark_after: state.profile_watermark,
+            parked_bindings_after: state.parked_bindings.clone(),
             execution_book_after: state.execution_book.clone(),
         }
     }
@@ -2052,6 +3101,746 @@ mod tests {
         bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
         bytes.extend_from_slice(WAL_COMMIT_MARKER);
         fs::write(directory.join(AUTHORITY_WAL_FILE), bytes).unwrap();
+    }
+
+    fn activate_test_policy(store: &mut AuthorityStore, runtime: &CapabilityRuntime) {
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: runtime.profile(),
+                    manifest_hash: runtime.manifest_hash().to_owned(),
+                },
+                |_| unreachable!("the initial activation has no parked bindings"),
+            )
+            .unwrap();
+    }
+
+    fn command(
+        source_event_id: &str,
+        action: &str,
+        payload: serde_json::Value,
+        app_id: &str,
+        principal_id: &str,
+    ) -> CommandIntent {
+        CommandIntent {
+            source_event_id: source_event_id.into(),
+            app_id: app_id.into(),
+            principal: Principal {
+                id: principal_id.into(),
+            },
+            intent: ExecutionIntent::try_new(action, payload).unwrap(),
+        }
+    }
+
+    fn regated_plan(
+        previous: &GateBindingV1,
+        manifest_hash: &str,
+        disposition: GateDisposition,
+    ) -> GatePlan {
+        let (permission, policy, effective, executor, retry) = match disposition {
+            GateDisposition::Park => (
+                Some(PermissionLevel::RequiresConfirmation),
+                PolicyDecision::Park,
+                EffectiveDecision::Park,
+                None,
+                None,
+            ),
+            GateDisposition::Dispatch => (
+                Some(PermissionLevel::AutoExecutable),
+                PolicyDecision::AutoExecutable,
+                EffectiveDecision::Dispatch,
+                Some(ExecutorKind::RuntimeMutation),
+                Some(RetryClass::ReplaySafe),
+            ),
+            GateDisposition::Refuse => (
+                Some(PermissionLevel::Forbidden),
+                PolicyDecision::RefuseForbidden,
+                EffectiveDecision::Refuse,
+                None,
+                None,
+            ),
+            _ => panic!("fixture disposition is unsupported"),
+        };
+        GatePlan::Persist {
+            binding: GateBindingV1::try_new(
+                previous.source_event_id(),
+                previous.intent().clone(),
+                previous.principal().clone(),
+                Scope {
+                    app_id: previous.scope().app_id.clone(),
+                },
+                manifest_hash,
+                GateProfile::Enforce,
+                permission,
+                policy,
+                effective,
+                true,
+                false,
+                executor,
+                retry,
+            )
+            .unwrap(),
+            disposition,
+        }
+    }
+
+    #[test]
+    fn test_gated_ingress_commit_is_atomic_and_shadow_compatible() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &runtime);
+        let principal = Principal {
+            id: "transport:makepad-host:authority-test".into(),
+        };
+
+        let gate_calls = Cell::new(0);
+        let mut unknown_three = raw_item(3);
+        unknown_three.action = "vendor.unknown".into();
+        unknown_three.payload_json = r#"{"bounded":"compatibility"}"#.into();
+        let buffered = store
+            .commit_gated_ingress(
+                &store.fence(),
+                principal.clone(),
+                unknown_three.clone(),
+                |_| {
+                    gate_calls.set(gate_calls.get() + 1);
+                    unreachable!("buffered ingress is not gated")
+                },
+            )
+            .unwrap();
+        assert!(buffered.appended_events.is_empty());
+        assert!(buffered.execution_ids.is_empty());
+        assert_eq!(gate_calls.get(), 0);
+
+        let committed = store
+            .commit_gated_ingress(&store.fence(), principal.clone(), raw_item(1), |accepted| {
+                gate_calls.set(gate_calls.get() + 1);
+                runtime
+                    .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                    .map_err(|error| {
+                        AuthorityStoreError::new(
+                            AuthorityStoreErrorCode::InvalidCandidate,
+                            Some("gate.plan"),
+                            error.to_string(),
+                        )
+                    })
+            })
+            .unwrap();
+
+        assert_eq!(committed.execution_ids.len(), 1);
+        assert_eq!(gate_calls.get(), 1);
+        assert_eq!(
+            committed
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interaction.proposed",
+                "command.received",
+                "capability.evaluated",
+                "execution.requested",
+            ]
+        );
+
+        let rejected_secret = "GATED-REJECTED-RAW-MUST-STAY-REDACTED";
+        let mut rejected_two = raw_item(2);
+        rejected_two.payload_json = format!("{{{rejected_secret}");
+        let closed_gap = store
+            .commit_gated_ingress(
+                &store.fence(),
+                principal.clone(),
+                rejected_two,
+                |accepted| {
+                    gate_calls.set(gate_calls.get() + 1);
+                    runtime
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .map_err(|error| {
+                            AuthorityStoreError::new(
+                                AuthorityStoreErrorCode::InvalidCandidate,
+                                Some("gate.plan"),
+                                error.to_string(),
+                            )
+                        })
+                },
+            )
+            .unwrap();
+        assert_eq!(gate_calls.get(), 2, "Rejected sequence 2 is never gated");
+        assert_eq!(closed_gap.execution_ids.len(), 1);
+        assert_eq!(
+            closed_gap
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interaction.rejected",
+                "interaction.proposed",
+                "command.received",
+                "capability.evaluated",
+                "execution.requested",
+            ]
+        );
+
+        let mut auto = raw_item(1);
+        auto.producer_id = "pi:gated-auto".into();
+        auto.ingress_id = "event-auto-1".into();
+        auto.request_id = "request-auto-1".into();
+        auto.action = "app.clear".into();
+        auto.payload_json = "{}".into();
+        let auto_commit = store
+            .commit_gated_ingress(
+                &store.fence(),
+                Principal {
+                    id: crate::capability::PI_LOOPBACK_PRINCIPAL.into(),
+                },
+                auto,
+                |accepted| {
+                    runtime
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .map_err(|error| {
+                            AuthorityStoreError::new(
+                                AuthorityStoreErrorCode::InvalidCandidate,
+                                Some("gate.plan"),
+                                error.to_string(),
+                            )
+                        })
+                },
+            )
+            .unwrap();
+        assert_eq!(auto_commit.execution_ids.len(), 1);
+        assert_eq!(
+            auto_commit
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "interaction.proposed",
+                "command.received",
+                "capability.evaluated",
+                "execution.requested",
+            ]
+        );
+
+        assert_eq!(store.state().execution_book.ledger.len(), 3);
+        assert_eq!(store.state().execution_book.outbox.len(), 3);
+        assert_eq!(store.state().pi_outbox.len(), 2);
+        for (entry, expected_raw) in store
+            .state()
+            .pi_outbox
+            .iter()
+            .zip([raw_item(1), unknown_three])
+        {
+            assert!(entry.execution_id.is_some());
+            assert!(entry.source_event_id.is_some());
+            let actual: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+            let expected: serde_json::Value =
+                serde_json::from_str(&independently_encoded_body(&expected_raw, &principal))
+                    .unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            !fs::read(directory.path().join(AUTHORITY_WAL_FILE))
+                .unwrap()
+                .windows(rejected_secret.len())
+                .any(|window| window == rejected_secret.as_bytes())
+        );
+
+        let before_noops = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let executions_before_noops = store.state().execution_book.clone();
+        let duplicate = store
+            .commit_gated_ingress(&store.fence(), principal.clone(), raw_item(1), |_| {
+                unreachable!("duplicate ingress cannot be gated")
+            })
+            .unwrap();
+        assert!(duplicate.appended_events.is_empty());
+        let mut conflict = raw_item(1);
+        conflict.payload_json = r#"{"message":"conflict"}"#.into();
+        let conflict = store
+            .commit_gated_ingress(&store.fence(), principal.clone(), conflict, |_| {
+                unreachable!("conflict ingress cannot be gated")
+            })
+            .unwrap();
+        assert!(conflict.appended_events.is_empty());
+        assert_eq!(store.state().execution_book, executions_before_noops);
+        assert_eq!(
+            fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            before_noops
+        );
+
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| {
+                    commit
+                        .appended_events
+                        .iter()
+                        .map(|event| event.event_type.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            [
+                vec![],
+                vec![],
+                vec![],
+                vec![
+                    "interaction.proposed",
+                    "command.received",
+                    "capability.evaluated",
+                    "execution.requested",
+                ],
+                vec![
+                    "interaction.rejected",
+                    "interaction.proposed",
+                    "command.received",
+                    "capability.evaluated",
+                    "execution.requested",
+                ],
+                vec![
+                    "interaction.proposed",
+                    "command.received",
+                    "capability.evaluated",
+                    "execution.requested",
+                ],
+            ]
+        );
+
+        let expected_state = store.state().clone();
+        drop(store);
+        let reopened = AuthorityStore::open(directory.path()).unwrap();
+        assert_eq!(reopened.state(), &expected_state);
+
+        for fault in [TestIoFault::Encode, TestIoFault::PrepareSync] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(directory.path()).unwrap();
+            activate_test_policy(&mut faulted, &runtime);
+            let before_state = faulted.state().clone();
+            let before_wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+            faulted.test_inject_io_fault(fault);
+            assert!(
+                faulted
+                    .commit_gated_ingress(
+                        &faulted.fence(),
+                        principal.clone(),
+                        raw_item(1),
+                        |accepted| {
+                            runtime
+                                .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                                .map_err(|error| {
+                                    AuthorityStoreError::new(
+                                        AuthorityStoreErrorCode::InvalidCandidate,
+                                        Some("gate.plan"),
+                                        error.to_string(),
+                                    )
+                                })
+                        },
+                    )
+                    .is_err()
+            );
+            assert_eq!(faulted.state(), &before_state);
+            assert_eq!(
+                fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+                before_wal
+            );
+            faulted
+                .commit_gated_ingress(
+                    &faulted.fence(),
+                    principal.clone(),
+                    raw_item(1),
+                    |accepted| {
+                        runtime
+                            .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                            .map_err(|error| {
+                                AuthorityStoreError::new(
+                                    AuthorityStoreErrorCode::InvalidCandidate,
+                                    Some("gate.plan"),
+                                    error.to_string(),
+                                )
+                            })
+                    },
+                )
+                .expect("proven pre-marker rollback permits exact retry");
+            let expected = faulted.state().clone();
+            drop(faulted);
+            assert_eq!(
+                AuthorityStore::open(directory.path()).unwrap().state(),
+                &expected
+            );
+        }
+
+        for (fault, committed_after_reopen) in [
+            (TestIoFault::MarkerPartialWrite, false),
+            (TestIoFault::MarkerSync, true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(directory.path()).unwrap();
+            activate_test_policy(&mut faulted, &runtime);
+            faulted.test_inject_io_fault(fault);
+            assert_eq!(
+                faulted
+                    .commit_gated_ingress(
+                        &faulted.fence(),
+                        principal.clone(),
+                        raw_item(1),
+                        |accepted| {
+                            runtime
+                                .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                                .map_err(|error| {
+                                    AuthorityStoreError::new(
+                                        AuthorityStoreErrorCode::InvalidCandidate,
+                                        Some("gate.plan"),
+                                        error.to_string(),
+                                    )
+                                })
+                        },
+                    )
+                    .unwrap_err()
+                    .code(),
+                AuthorityStoreErrorCode::Indeterminate
+            );
+            assert_eq!(faulted.state().generation, 1);
+            drop(faulted);
+
+            let mut reopened = AuthorityStore::open(directory.path()).unwrap();
+            assert_eq!(
+                reopened.state().execution_book.ledger.len(),
+                usize::from(committed_after_reopen)
+            );
+            let wal_before_retry = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+            let retry = reopened
+                .commit_gated_ingress(
+                    &reopened.fence(),
+                    principal.clone(),
+                    raw_item(1),
+                    |accepted| {
+                        runtime
+                            .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                            .map_err(|error| {
+                                AuthorityStoreError::new(
+                                    AuthorityStoreErrorCode::InvalidCandidate,
+                                    Some("gate.plan"),
+                                    error.to_string(),
+                                )
+                            })
+                    },
+                )
+                .unwrap();
+            if committed_after_reopen {
+                assert!(retry.appended_events.is_empty());
+                assert_eq!(
+                    fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+                    wal_before_retry,
+                    "a durable marker-sync frame replays as a duplicate no-op"
+                );
+            } else {
+                assert_eq!(retry.execution_ids.len(), 1);
+            }
+            assert_eq!(reopened.state().execution_book.ledger.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_policy_activation_watermark_and_manifest_regate() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let shadow = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &shadow);
+        let enforce = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: enforce.manifest_hash().into(),
+                },
+                |_| unreachable!("the fixture has no parked bindings"),
+            )
+            .unwrap();
+
+        for source in ["park-same", "park-auto", "park-forbidden"] {
+            let command = command(
+                source,
+                "agent.ask",
+                serde_json::json!({"message": source}),
+                "app:regate",
+                "transport:makepad-host:regate",
+            );
+            let plan = enforce.plan(command.clone()).unwrap();
+            store
+                .commit_gated_command(&store.fence(), command, plan)
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .state()
+                .parked_bindings
+                .iter()
+                .map(|binding| binding.source_event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["park-same", "park-auto", "park-forbidden"]
+        );
+        assert!(store.state().execution_book.ledger.is_empty());
+
+        let terminal_command = command(
+            "terminal-auto",
+            "app.clear",
+            serde_json::json!({}),
+            "app:regate",
+            crate::capability::PI_LOOPBACK_PRINCIPAL,
+        );
+        let terminal_plan = enforce.plan(terminal_command.clone()).unwrap();
+        let terminal_execution_id = store
+            .commit_gated_command(&store.fence(), terminal_command, terminal_plan)
+            .unwrap();
+        store
+            .commit_execution_transition(
+                &store.fence(),
+                ExecutionTransition::DispatchStarted {
+                    execution_id: terminal_execution_id.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .commit_execution_transition(
+                &store.fence(),
+                ExecutionTransition::ResultObserved {
+                    execution_id: terminal_execution_id.clone(),
+                    result_ref: Some("completed-before-regate".into()),
+                },
+            )
+            .unwrap();
+
+        let new_manifest_hash = "d".repeat(64);
+        let generation_before_regate = store.state().generation;
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: new_manifest_hash.clone(),
+                },
+                |previous| {
+                    let disposition = match previous.source_event_id() {
+                        "park-same" => GateDisposition::Park,
+                        "park-auto" => GateDisposition::Dispatch,
+                        "park-forbidden" => GateDisposition::Refuse,
+                        _ => unreachable!("terminal executions are not regated"),
+                    };
+                    Ok(regated_plan(previous, &new_manifest_hash, disposition))
+                },
+            )
+            .unwrap();
+        assert_eq!(store.state().generation, generation_before_regate + 1);
+        assert_eq!(
+            store
+                .state()
+                .parked_bindings
+                .iter()
+                .map(|binding| (
+                    binding.source_event_id.as_str(),
+                    binding.manifest_hash.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [("park-same", new_manifest_hash.as_str())]
+        );
+        let park_auto_binding = command(
+            "park-auto",
+            "agent.ask",
+            serde_json::json!({"message": "park-auto"}),
+            "app:regate",
+            "transport:makepad-host:regate",
+        );
+        let expected_regated_execution = stable_execution_id(
+            &park_auto_binding.source_event_id,
+            park_auto_binding.intent.intent_hash(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.state().source_execution_index["park-auto"],
+            expected_regated_execution
+        );
+        assert!(
+            !store
+                .state()
+                .source_execution_index
+                .contains_key("park-forbidden")
+        );
+        assert_eq!(
+            store.state().execution_book.ledger
+                [store.state().execution_index[&terminal_execution_id]]
+                .state,
+            ExecutionState::ResultObserved,
+            "terminal execution is unchanged by a manifest re-gate"
+        );
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        assert_eq!(
+            commits
+                .last()
+                .unwrap()
+                .appended_events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "capability.evaluated",
+                "capability.evaluated",
+                "execution.requested",
+                "capability.evaluated",
+            ],
+            "re-gate operations remain in original parked source order"
+        );
+
+        let bytes_at_enforce = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let state_at_enforce = store.state().clone();
+        for profile in [GateProfile::Shadow, GateProfile::Observe] {
+            let error = store
+                .activate_policy(
+                    &store.fence(),
+                    PolicyActivation {
+                        profile,
+                        manifest_hash: "f".repeat(64),
+                    },
+                    |_| unreachable!("a downgrade must fail before regating"),
+                )
+                .unwrap_err();
+            assert_eq!(error.code(), AuthorityStoreErrorCode::ProfileDowngrade);
+            assert_eq!(store.state(), &state_at_enforce);
+            assert_eq!(
+                fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+                bytes_at_enforce
+            );
+        }
+        drop(store);
+        assert_eq!(
+            AuthorityStore::open(directory.path()).unwrap().state(),
+            &state_at_enforce
+        );
+    }
+
+    #[test]
+    fn test_authority_wal_rejects_execution_book_projection_cross_link_forgery() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let shadow = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &shadow);
+        let auto = command(
+            "forged-auto",
+            "app.clear",
+            serde_json::json!({}),
+            "app:forged",
+            crate::capability::PI_LOOPBACK_PRINCIPAL,
+        );
+        let plan = shadow.plan(auto.clone()).unwrap();
+        store
+            .commit_gated_command(&store.fence(), auto, plan)
+            .unwrap();
+        assert_eq!(store.state().execution_book.ledger.len(), 1);
+        assert!(store.state().pi_outbox.is_empty());
+        assert_eq!(store.state().projection.executions.len(), 1);
+
+        let mut forged_state = store.state().clone();
+        forged_state.execution_book = ExecutionBook::new().to_snapshot();
+        forged_state.execution_index.clear();
+        forged_state.source_execution_index.clear();
+        let forged_hash = hash_serialized(&forged_state).unwrap();
+        let wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let last_commit = decoded_commits(&wal).len() - 1;
+        drop(store);
+        rewrite_wal_commit(directory.path(), last_commit, |commit| {
+            commit.execution_book_after = ExecutionBook::new().to_snapshot();
+            commit.execution_index_after.clear();
+            commit.source_execution_index_after.clear();
+            commit.state_hash_after = forged_hash;
+        });
+
+        let error = match AuthorityStore::open(directory.path()) {
+            Ok(_) => panic!("forged execution/projection cross-link must not reopen"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), AuthorityStoreErrorCode::CorruptWal);
+        assert!(!error.to_string().contains("forged-auto"));
+    }
+
+    #[test]
+    fn test_ingress_command_source_id_is_domain_separated_and_unique() {
+        let principal = Principal {
+            id: "transport:makepad-host:source-id".into(),
+        };
+        let accepted = |mut raw: RawIngressItem, ingress_id: &str| {
+            raw.ingress_id = ingress_id.into();
+            let transition =
+                plan_ingress(&IngressState::default(), principal.clone(), raw).unwrap();
+            match transition.terminal_facts.into_iter().next().unwrap() {
+                IngressTerminalFact::Accepted(accepted) => accepted,
+                other => panic!("source-ID fixture must be accepted, got {other:?}"),
+            }
+        };
+        let first = accepted(raw_item(1), "event-1");
+        let second = accepted(raw_item(1), "event-2");
+
+        assert_eq!(
+            ingress_command_source_id(&first),
+            "ingress-command:d4776d9c3c0219184dc44fcddf70cee45c0fbe93d1f0c0a1a007215707ff35ac"
+        );
+        assert_ne!(
+            ingress_command_source_id(&first),
+            ingress_command_source_id(&second)
+        );
+    }
+
+    #[test]
+    fn test_observe_compatibility_preserves_effective_disposition() {
+        let observe = CapabilityRuntime::from_parts("observe", BUILTIN_MANIFEST_JSON).unwrap();
+        let cases = [
+            (
+                command(
+                    "observe-read",
+                    "host.debug.widget_dump",
+                    serde_json::json!({"params": "{}"}),
+                    "app:observe",
+                    crate::capability::PI_LOOPBACK_PRINCIPAL,
+                ),
+                EffectiveDecision::Query,
+                GateDisposition::Query,
+            ),
+            (
+                command(
+                    "observe-auto",
+                    "app.clear",
+                    serde_json::json!({}),
+                    "app:observe",
+                    crate::capability::PI_LOOPBACK_PRINCIPAL,
+                ),
+                EffectiveDecision::Dispatch,
+                GateDisposition::Dispatch,
+            ),
+            (
+                command(
+                    "observe-park",
+                    "agent.ask",
+                    serde_json::json!({"message": "observe"}),
+                    "app:observe",
+                    "transport:makepad-host:observe",
+                ),
+                EffectiveDecision::CompatibilityDispatch,
+                GateDisposition::DispatchCompatibility,
+            ),
+        ];
+
+        for (command, expected_effective, expected_disposition) in cases {
+            let plan = observe.plan(command).unwrap();
+            let (binding, disposition) = persisted_gate_plan(plan).unwrap();
+            assert_eq!(binding.effective_decision(), expected_effective);
+            assert_eq!(disposition, expected_disposition);
+            validate_disposition(&binding, disposition).unwrap();
+        }
     }
 
     #[test]
@@ -2580,13 +4369,7 @@ mod tests {
         );
         assert_eq!(fs::read(&wal_path).unwrap(), committed_bytes);
 
-        let no_op = AuthorityCommitCandidate {
-            ingress_state_after: writer_a.state().ingress_state.clone(),
-            appended_events: Vec::new(),
-            durable_ack_cursors_after: writer_a.state().ack_cursors.clone(),
-            pi_outbox_ops: Vec::new(),
-            execution_book_after: writer_a.state().execution_book.clone(),
-        };
+        let no_op = AuthorityCommitCandidate::unchanged(writer_a.state());
         assert_eq!(
             writer_a
                 .commit_candidate(&writer_a.fence(), no_op)
@@ -2706,14 +4489,9 @@ mod tests {
             store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
             1
         );
-        assert_eq!(
-            store
-                .state()
-                .pi_outbox
-                .iter()
-                .map(|entry| entry.delivery_id.as_str())
-                .collect::<Vec<_>>(),
-            ["event-1"]
+        assert!(
+            store.state().pi_outbox.is_empty(),
+            "legacy accepted ingress no longer enqueues Pi before a capability decision"
         );
 
         let rejected_secret = "REJECTED-RAW-MUST-NOT-BE-PERSISTED";
@@ -2746,34 +4524,7 @@ mod tests {
                 (3, "event-3", "interaction.proposed"),
             ]
         );
-        assert_eq!(
-            store
-                .state()
-                .pi_outbox
-                .iter()
-                .map(|entry| (entry.delivery_id.as_str(), entry.event_id.as_str()))
-                .collect::<Vec<_>>(),
-            [("event-1", "event-1"), ("event-3", "event-3")]
-        );
-        for entry in &store.state().pi_outbox {
-            let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
-            let expected: serde_json::Value = serde_json::from_str(&independently_encoded_body(
-                &raw_item(body["producer_sequence"].as_u64().unwrap()),
-                &principal,
-            ))
-            .unwrap();
-            assert_eq!(
-                body, expected,
-                "typed body must match an independent schema fixture"
-            );
-            assert_eq!(body["type"], "interaction.proposed");
-            assert_eq!(body["protocol"], "cfp-lite/0.1");
-            assert_eq!(body["event_id"], entry.event_id);
-            assert_eq!(body["parent_event_id"], serde_json::Value::Null);
-            assert_eq!(body["transport_principal_id"], principal.id);
-            assert!(body.get("payload").is_some());
-            assert!(body.get("intent_hash").is_some());
-        }
+        assert!(store.state().pi_outbox.is_empty());
         assert!(
             !fs::read(directory.path().join(AUTHORITY_WAL_FILE))
                 .unwrap()
@@ -2831,13 +4582,12 @@ mod tests {
             "duplicate, conflict, and unbindable input must not append a frame"
         );
 
-        let expected_before_removal = store.state().clone();
+        let expected_before_reopen = store.state().clone();
         let expected_event_ids = ["event-1", "event-2", "event-3"];
-        let expected_delivery_ids = ["event-1", "event-3"];
         drop(store);
 
-        let mut store = AuthorityStore::open(directory.path()).unwrap();
-        assert_eq!(store.state(), &expected_before_removal);
+        let store = AuthorityStore::open(directory.path()).unwrap();
+        assert_eq!(store.state(), &expected_before_reopen);
         assert_eq!(
             store
                 .state()
@@ -2846,33 +4596,9 @@ mod tests {
                 .map(|event| event.event_id.as_str())
                 .collect::<Vec<_>>(),
             expected_event_ids,
-            "reopen before delivery removal must preserve exact ordered event IDs"
+            "reopen must preserve exact ordered event IDs"
         );
-        assert_eq!(
-            store
-                .state()
-                .pi_outbox
-                .iter()
-                .map(|entry| entry.delivery_id.as_str())
-                .collect::<Vec<_>>(),
-            expected_delivery_ids,
-            "reopen before delivery removal must preserve exact ordered delivery IDs"
-        );
-
-        assert_eq!(
-            store
-                .remove_pi_delivery(&store.fence(), "event-3")
-                .unwrap_err()
-                .code(),
-            AuthorityStoreErrorCode::InvalidCandidate,
-            "durable removal is FIFO-only"
-        );
-        store
-            .remove_pi_delivery(&store.fence(), "event-1")
-            .expect("FIFO head removal must commit");
-        assert_eq!(store.state().generation, 4);
-        assert_eq!(store.state().head_log_seq(), 3);
-        assert_eq!(store.state().pi_outbox[0].delivery_id, "event-3");
+        assert!(store.state().pi_outbox.is_empty());
 
         let commits =
             decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
@@ -2881,15 +4607,14 @@ mod tests {
                 .iter()
                 .map(|commit| commit.appended_events.len())
                 .collect::<Vec<_>>(),
-            [0, 0, 1, 2, 0],
+            [0, 0, 1, 2],
             "each frame stores only its newly appended event delta"
         );
         drop(store);
 
         let reopened = AuthorityStore::open(directory.path()).unwrap();
-        assert_eq!(reopened.state().generation, 4);
+        assert_eq!(reopened.state().generation, 3);
         assert_eq!(reopened.state().head_log_seq(), 3);
-        assert_eq!(reopened.state().pi_outbox[0].delivery_id, "event-3");
         assert_eq!(
             reopened
                 .state()
@@ -2899,15 +4624,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected_event_ids
         );
-        assert_eq!(
-            reopened
-                .state()
-                .pi_outbox
-                .iter()
-                .map(|entry| entry.delivery_id.as_str())
-                .collect::<Vec<_>>(),
-            ["event-3"]
-        );
+        assert!(reopened.state().pi_outbox.is_empty());
         drop(reopened);
 
         let encode_directory = tempfile::tempdir().unwrap();
@@ -2932,186 +4649,6 @@ mod tests {
             fs::read(encode_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
             encode_bytes,
             "body encoding fails before any WAL append"
-        );
-
-        let valid_body = independently_encoded_body(&raw_item(1), &principal);
-        let independent_directory = tempfile::tempdir().unwrap();
-        let mut independent_store = AuthorityStore::open(independent_directory.path()).unwrap();
-        let independent_encoder: crate::ingress::EncodeFn = {
-            let valid_body = valid_body.clone();
-            Arc::new(move |_| Ok(valid_body.clone()))
-        };
-        independent_store
-            .commit_ingress_with_encoder(
-                &independent_store.fence(),
-                principal.clone(),
-                raw_item(1),
-                &independent_encoder,
-            )
-            .expect("independently constructed canonical typed body must be accepted");
-        assert_eq!(independent_store.state().pi_outbox[0].body, valid_body);
-
-        let duplicate_body = format!(r#"{{"event_id":"event-1",{}"#, &valid_body[1..]);
-        let nested_actor_extra = valid_body.replacen(
-            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent"}"#,
-            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent","secret":"NESTED-SECRET"}"#,
-            1,
-        );
-        let nested_actor_duplicate = valid_body.replacen(
-            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent"}"#,
-            r#""claimed_actor":{"id":"untrusted-claim","id":"untrusted-claim","kind":"agent"}"#,
-            1,
-        );
-        let nested_payload_duplicate = valid_body.replacen(
-            r#""payload":{"message":"question-1"}"#,
-            r#""payload":{"message":"question-1","message":"question-1"}"#,
-            1,
-        );
-        assert_ne!(nested_actor_extra, valid_body);
-        assert_ne!(nested_actor_duplicate, valid_body);
-        assert_ne!(nested_payload_duplicate, valid_body);
-        let mut invalid_bodies = vec![
-            ("nested claimed-actor extra field", nested_actor_extra),
-            (
-                "nested claimed-actor duplicate field",
-                nested_actor_duplicate,
-            ),
-            ("nested payload duplicate field", nested_payload_duplicate),
-            ("duplicate field", duplicate_body),
-        ];
-        let mutations: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
-            (
-                "protocol",
-                Box::new(|body| body["protocol"] = "cfp-lite/9.9".into()),
-            ),
-            (
-                "event ID",
-                Box::new(|body| body["event_id"] = "other-event".into()),
-            ),
-            (
-                "request ID",
-                Box::new(|body| body["request_id"] = "other-request".into()),
-            ),
-            (
-                "app ID",
-                Box::new(|body| body["app_id"] = "app:other".into()),
-            ),
-            (
-                "parent",
-                Box::new(|body| body["parent_event_id"] = "event-0".into()),
-            ),
-            (
-                "action",
-                Box::new(|body| body["action"] = "agent.other".into()),
-            ),
-            (
-                "created at",
-                Box::new(|body| body["created_at"] = "2027-01-01T00:00:00Z".into()),
-            ),
-            (
-                "producer ID",
-                Box::new(|body| body["producer_id"] = "other-producer".into()),
-            ),
-            (
-                "producer sequence",
-                Box::new(|body| body["producer_sequence"] = 99.into()),
-            ),
-            (
-                "principal",
-                Box::new(|body| body["transport_principal_id"] = "transport:other".into()),
-            ),
-            (
-                "payload hash",
-                Box::new(|body| body["payload"] = serde_json::json!({"message":"changed"})),
-            ),
-            (
-                "claimed actor hash",
-                Box::new(|body| body["claimed_actor"]["id"] = "other-claim".into()),
-            ),
-            (
-                "intent hash",
-                Box::new(|body| body["intent_hash"] = "a".repeat(64).into()),
-            ),
-            (
-                "extra field",
-                Box::new(|body| body["unexpected"] = true.into()),
-            ),
-        ];
-        for (name, mutate) in mutations {
-            let mut body: serde_json::Value = serde_json::from_str(&valid_body).unwrap();
-            mutate(&mut body);
-            invalid_bodies.push((name, canonical_json(&body)));
-        }
-        for (name, invalid_body) in invalid_bodies {
-            let invalid_directory = tempfile::tempdir().unwrap();
-            let mut invalid_store = AuthorityStore::open(invalid_directory.path()).unwrap();
-            let before_state = invalid_store.state().clone();
-            let before_wal = fs::read(invalid_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
-            let encoder: crate::ingress::EncodeFn = Arc::new(move |_| Ok(invalid_body.clone()));
-            let error = invalid_store
-                .commit_ingress_with_encoder(
-                    &invalid_store.fence(),
-                    principal.clone(),
-                    raw_item(1),
-                    &encoder,
-                )
-                .expect_err(name);
-            assert!(matches!(
-                error,
-                AuthorityIngressError::Store(ref error)
-                    if error.code() == AuthorityStoreErrorCode::InvalidCandidate
-            ));
-            assert_eq!(invalid_store.state(), &before_state, "{name}");
-            assert_eq!(
-                fs::read(invalid_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
-                before_wal,
-                "{name} must be rejected before WAL append"
-            );
-        }
-
-        let removal_directory = tempfile::tempdir().unwrap();
-        let mut removal_store = AuthorityStore::open(removal_directory.path()).unwrap();
-        removal_store
-            .commit_ingress(&removal_store.fence(), principal.clone(), raw_item(1))
-            .unwrap();
-        let mut invalid_two = raw_item(2);
-        invalid_two.payload_json = "not-json".into();
-        removal_store
-            .commit_ingress(&removal_store.fence(), principal.clone(), invalid_two)
-            .unwrap();
-        let durable_wal = fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
-
-        removal_store.state.pi_outbox[0].body =
-            independently_encoded_body(&raw_item(3), &principal);
-        let corrupted_body_state = removal_store.state().clone();
-        assert_eq!(
-            removal_store
-                .remove_pi_delivery(&removal_store.fence(), "event-1")
-                .unwrap_err()
-                .code(),
-            AuthorityStoreErrorCode::InvalidCandidate
-        );
-        assert_eq!(removal_store.state(), &corrupted_body_state);
-        assert_eq!(
-            fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
-            durable_wal
-        );
-
-        removal_store.state.pi_outbox[0].delivery_id = "event-2".into();
-        removal_store.state.pi_outbox[0].event_id = "event-2".into();
-        let rejected_head_state = removal_store.state().clone();
-        assert_eq!(
-            removal_store
-                .remove_pi_delivery(&removal_store.fence(), "event-2")
-                .unwrap_err()
-                .code(),
-            AuthorityStoreErrorCode::InvalidCandidate
-        );
-        assert_eq!(removal_store.state(), &rejected_head_state);
-        assert_eq!(
-            fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
-            durable_wal,
-            "removal may not persist a head bound to a rejected event"
         );
 
         for fault in [
@@ -3162,10 +4699,7 @@ mod tests {
                 reopened.state().runtime_events.len(),
                 expected_generation as usize
             );
-            assert_eq!(
-                reopened.state().pi_outbox.len(),
-                expected_generation as usize
-            );
+            assert!(reopened.state().pi_outbox.is_empty());
         }
     }
 }
