@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,6 +36,11 @@ const TYPED_PRODUCER_ID: &str = "makepad-host:smoke";
 const TYPED_INGRESS_ID: &str = "makepad-host:smoke:1";
 const TYPED_CREATED_AT: &str = "1783872000123";
 const AUTHORITY_FAILPOINT: &str = "after_ingress_commit";
+const REPLAY_LAUNCH_COMMAND_ID: &str = "pi:smoke:replay-launch";
+const REPLAY_CLEAR_COMMAND_ID: &str = "pi:smoke:replay-clear";
+const AMBIGUOUS_LAUNCH_COMMAND_ID: &str = "pi:smoke:ambiguous-launch";
+const AMBIGUOUS_PRODUCER_ID: &str = "makepad-host:smoke-ambiguous";
+const AMBIGUOUS_INGRESS_ID: &str = "makepad-host:smoke-ambiguous:1";
 const WAL_MAGIC: &[u8; 8] = b"A2AWAL01";
 const WAL_COMMIT_MARKER: &[u8; 8] = b"A2COMMIT";
 const MAX_WAIT: Duration = Duration::from_secs(20);
@@ -65,7 +71,10 @@ async fn run_crash_recovery_projection_flow(
         harness_bin,
         temp_home,
         &authority_directory,
-        Some(AUTHORITY_FAILPOINT),
+        HarnessSpawnConfig {
+            authority_failpoint: Some(AUTHORITY_FAILPOINT),
+            ..HarnessSpawnConfig::default()
+        },
     )?;
     let first_doc_id = parse_http_document_id("/doc_id").await?;
     let first_ingress_doc_id = parse_http_document_id("/ingress_doc_id").await?;
@@ -94,8 +103,47 @@ async fn run_crash_recovery_projection_flow(
         ));
     }
 
+    let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
+    let mut first_json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(&mut first_json_ws, "first welcome", |message| {
+        message == &json!({"type": "welcome"})
+    })
+    .await?;
+    send_ws_json(
+        &mut first_json_ws,
+        json!({
+            "type": "launch",
+            "app_id": SMOKE_APP_ID,
+            "splash_body": TODO_SPLASH_BODY,
+            "command_id": "pi:smoke:s4c-launch",
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&first_runtime, "pre-ingress launched app", |agent| {
+        matches!(
+            agent.pending_app.as_ref(),
+            Some(app)
+                if app.id == SMOKE_APP_ID
+                    && app.splash_body == TODO_SPLASH_BODY
+                    && app.status == AppStatus::Launched
+        )
+    })
+    .await?;
+    wait_for_ws_json(&mut first_json_ws, "pre-ingress launch status", |message| {
+        message
+            == &json!({
+                "type": "status",
+                "app_id": SMOKE_APP_ID,
+                "status": "Launched",
+            })
+    })
+    .await?;
+    let runtime_before_ingress = first_runtime
+        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+        .map_err(|error| format!("hydrate runtime before ingress crash: {error}"))?;
+
     append_ingress_item(&first_ingress, &typed_item)?;
-    let first_exit = first.wait_for_nonzero_exit_and_reap(MAX_WAIT).await?;
+    let first_exit = first.wait_for_sigabrt_and_reap(MAX_WAIT).await?;
     eprintln!("[test] Harness A exited at durable ingress failpoint: {first_exit}");
 
     let old_ingress = first_ingress
@@ -109,19 +157,40 @@ async fn run_crash_recovery_projection_flow(
     let old_runtime = first_runtime
         .with_document(|doc| hydrate::<_, AgentDoc>(doc))
         .map_err(|error| format!("hydrate old runtime replica after abort: {error}"))?;
-    assert_genesis_runtime_doc(&old_runtime)?;
-    eprintln!("[test] old replica remained no-ack with genesis authority head");
+    if old_runtime != runtime_before_ingress {
+        return Err(format!(
+            "old runtime replica crossed the durable ingress failpoint seam: before={runtime_before_ingress:?} after={old_runtime:?}"
+        ));
+    }
+    eprintln!("[test] old replica remained no-ack at its pre-ingress authority head");
 
     drop(first_ingress);
     drop(first_runtime);
     drop(first_samod_connection);
     drop(first_repo);
+    drop(first_json_ws);
 
-    let mut second = spawn_harness(harness_bin, temp_home, &authority_directory, None)?;
+    let mut second = spawn_harness(
+        harness_bin,
+        temp_home,
+        &authority_directory,
+        HarnessSpawnConfig::default(),
+    )?;
     run_json_ws_projection_flow(&typed_item).await?;
     second.terminate_and_reap()?;
 
-    assert_authority_wal_recovery_facts(&authority_directory, TYPED_INGRESS_ID)?;
+    let replay_execution_id =
+        run_replay_safe_clear_crash_cycle(harness_bin, temp_home, &authority_directory).await?;
+    let (ambiguous_execution_id, ambiguous_source_event_id) =
+        run_ambiguous_agent_crash_cycle(harness_bin, temp_home, &authority_directory).await?;
+
+    assert_authority_wal_recovery_facts(
+        &authority_directory,
+        TYPED_INGRESS_ID,
+        &replay_execution_id,
+        &ambiguous_execution_id,
+        &ambiguous_source_event_id,
+    )?;
     Ok(())
 }
 
@@ -155,7 +224,7 @@ fn assert_genesis_runtime_doc(runtime_doc: &AgentDoc) -> Result<(), String> {
         .authority_head
         .as_ref()
         .ok_or_else(|| "runtime document is missing genesis authority head".to_owned())?;
-    if authority_head.store_generation != 0
+    if authority_head.store_generation != 1
         || authority_head.head_log_seq != 0
         || authority_head.reducer_version != RUNTIME_REDUCER_VERSION
         || authority_head.projection_hash != RuntimeProjection::default().projection_hash()
@@ -173,11 +242,18 @@ async fn parse_http_document_id(path: &str) -> Result<DocumentId, String> {
     DocumentId::from_str(id.trim()).map_err(|error| format!("parse {path} ID '{id}': {error}"))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct HarnessSpawnConfig<'a> {
+    authority_failpoint: Option<&'a str>,
+    execution_failpoint: Option<&'a str>,
+    execution_target: Option<&'a str>,
+}
+
 fn spawn_harness(
     harness_bin: &str,
     temp_home: &Path,
     authority_directory: &Path,
-    failpoint: Option<&str>,
+    config: HarnessSpawnConfig<'_>,
 ) -> Result<HarnessChildGuard, String> {
     let mut command = Command::new(harness_bin);
     command
@@ -185,16 +261,420 @@ fn spawn_harness(
         .env("HARNESS_HEADLESS", "1")
         .env("A2APP_AUTHORITY_DIR", authority_directory)
         .env_remove("A2APP_AUTHORITY_FAILPOINT")
+        .env_remove("A2APP_EXECUTION_FAILPOINT")
+        .env_remove("A2APP_EXECUTION_TEST_EFFECT")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(failpoint) = failpoint {
+    if let Some(failpoint) = config.authority_failpoint {
         command.env("A2APP_AUTHORITY_FAILPOINT", failpoint);
+    }
+    if let Some(failpoint) = config.execution_failpoint {
+        command.env("A2APP_EXECUTION_FAILPOINT", failpoint);
+    }
+    if let Some(target) = config.execution_target {
+        command.env("A2APP_EXECUTION_TEST_EFFECT", target);
     }
     let child = command
         .spawn()
         .map_err(|error| format!("spawn Harness process: {error}"))?;
     Ok(HarnessChildGuard::new(child))
+}
+
+async fn run_replay_safe_clear_crash_cycle(
+    harness_bin: &str,
+    temp_home: &Path,
+    authority_directory: &Path,
+) -> Result<String, String> {
+    let mut crashing = spawn_harness(
+        harness_bin,
+        temp_home,
+        authority_directory,
+        HarnessSpawnConfig {
+            execution_failpoint: Some("after_effect_before_result"),
+            execution_target: Some("app.clear"),
+            ..HarnessSpawnConfig::default()
+        },
+    )?;
+    let runtime_id = parse_http_document_id("/doc_id").await?;
+    let repo = Repo::build_tokio().load().await;
+    let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
+    let samod_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let samod_connection = repo
+        .connect_tungstenite(samod_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach replay-safe websocket to samod repo: {error:?}"))?;
+    let runtime = wait_for_doc_handle(&repo, runtime_id).await?;
+    let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
+    let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(&mut json_ws, "replay-safe welcome", |message| {
+        message == &json!({"type":"welcome"})
+    })
+    .await?;
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type":"launch",
+            "app_id":SMOKE_APP_ID,
+            "splash_body":TODO_SPLASH_BODY,
+            "command_id":REPLAY_LAUNCH_COMMAND_ID,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&runtime, "replay-safe launch effect", |agent| {
+        agent.pending_app.as_ref().is_some_and(|app| {
+            app.id == SMOKE_APP_ID
+                && app.splash_body == TODO_SPLASH_BODY
+                && app.status == AppStatus::Launched
+        })
+    })
+    .await?;
+    wait_for_ws_json(&mut json_ws, "replay-safe launch status", |message| {
+        message
+            == &json!({
+                "type":"status",
+                "app_id":SMOKE_APP_ID,
+                "status":"Launched",
+            })
+    })
+    .await?;
+    wait_for_doc_state(&runtime, "replay-safe launch terminal", |agent| {
+        agent.gate_execution_views.iter().any(|view| {
+            view.source_event_id == REPLAY_LAUNCH_COMMAND_ID
+                && view.action == "app.launch"
+                && view.state == "result_observed"
+        })
+    })
+    .await?;
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type":"clear",
+            "app_id":SMOKE_APP_ID,
+            "command_id":REPLAY_CLEAR_COMMAND_ID,
+        }),
+    )
+    .await?;
+    let before_crash = wait_for_doc_state(
+        &runtime,
+        "ReplaySafe DispatchStarted before crash",
+        |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.source_event_id == REPLAY_CLEAR_COMMAND_ID
+                    && view.action == "app.clear"
+                    && view.state == "dispatch_started"
+                    && view.execution_id.is_some()
+            })
+        },
+    )
+    .await?;
+    let pre_crash_execution_id = before_crash
+        .gate_execution_views
+        .iter()
+        .find(|view| view.source_event_id == REPLAY_CLEAR_COMMAND_ID)
+        .and_then(|view| view.execution_id.clone())
+        .ok_or_else(|| "ReplaySafe pre-crash projection is missing execution ID".to_owned())?;
+    wait_for_doc_state(&runtime, "ReplaySafe clear effect before crash", |agent| {
+        agent.pending_app.is_none()
+    })
+    .await?;
+    let crash_status = crashing.wait_for_sigabrt_and_reap(MAX_WAIT).await?;
+    eprintln!(
+        "[test] ReplaySafe clear observed before terminal commit; Harness exited {crash_status}"
+    );
+    drop(json_ws);
+    drop(runtime);
+    drop(samod_connection);
+    drop(repo);
+
+    let mut restarted = spawn_harness(
+        harness_bin,
+        temp_home,
+        authority_directory,
+        HarnessSpawnConfig::default(),
+    )?;
+    let restarted_runtime_id = parse_http_document_id("/doc_id").await?;
+    let restarted_repo = Repo::build_tokio().load().await;
+    let restarted_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let restarted_connection = restarted_repo
+        .connect_tungstenite(restarted_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach ReplaySafe restart to samod repo: {error:?}"))?;
+    let restarted_runtime = wait_for_doc_handle(&restarted_repo, restarted_runtime_id).await?;
+    let recovered = wait_for_doc_state(
+        &restarted_runtime,
+        "ReplaySafe ResultObserved after restart",
+        |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.source_event_id == REPLAY_CLEAR_COMMAND_ID
+                    && view.action == "app.clear"
+                    && view.state == "result_observed"
+            })
+        },
+    )
+    .await?;
+    let matching = recovered
+        .gate_execution_views
+        .iter()
+        .filter(|view| view.source_event_id == REPLAY_CLEAR_COMMAND_ID)
+        .collect::<Vec<_>>();
+    if matching.len() != 1 {
+        return Err(format!(
+            "ReplaySafe source must project exactly one execution: {matching:?}"
+        ));
+    }
+    let execution_id = matching[0]
+        .execution_id
+        .clone()
+        .ok_or_else(|| "ReplaySafe projection is missing execution ID".to_owned())?;
+    if execution_id != pre_crash_execution_id {
+        return Err(format!(
+            "ReplaySafe restart changed execution ID: before={pre_crash_execution_id} after={execution_id}"
+        ));
+    }
+    eprintln!(
+        "[test] ReplaySafe restart reached ResultObserved with stable execution {execution_id}"
+    );
+    restarted.terminate_and_reap()?;
+    drop(restarted_runtime);
+    drop(restarted_connection);
+    drop(restarted_repo);
+    Ok(execution_id)
+}
+
+fn fixed_ambiguous_ingress_item() -> NotifyInboxItem {
+    NotifyInboxItem {
+        protocol: "cfp-lite/0.1".to_owned(),
+        producer_id: AMBIGUOUS_PRODUCER_ID.to_owned(),
+        producer_sequence: 1,
+        ingress_id: AMBIGUOUS_INGRESS_ID.to_owned(),
+        request_id: AMBIGUOUS_INGRESS_ID.to_owned(),
+        app_id: SMOKE_APP_ID.to_owned(),
+        claimed_actor: Some(WireClaimedActor {
+            kind: "admin".to_owned(),
+            id: "forged-ambiguous-admin".to_owned(),
+        }),
+        action: "agent.ask".to_owned(),
+        payload_json: json!({"message":"ambiguous crash probe"}).to_string(),
+        created_at: "1783872000124".to_owned(),
+    }
+}
+
+async fn run_ambiguous_agent_crash_cycle(
+    harness_bin: &str,
+    temp_home: &Path,
+    authority_directory: &Path,
+) -> Result<(String, String), String> {
+    let mut crashing = spawn_harness(
+        harness_bin,
+        temp_home,
+        authority_directory,
+        HarnessSpawnConfig {
+            execution_failpoint: Some("after_effect_before_result"),
+            execution_target: Some("agent.ask"),
+            ..HarnessSpawnConfig::default()
+        },
+    )?;
+    let runtime_id = parse_http_document_id("/doc_id").await?;
+    let ingress_id = parse_http_document_id("/ingress_doc_id").await?;
+    let repo = Repo::build_tokio().load().await;
+    let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
+    let samod_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let samod_connection = repo
+        .connect_tungstenite(samod_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach ambiguous websocket to samod repo: {error:?}"))?;
+    let runtime = wait_for_doc_handle(&repo, runtime_id).await?;
+    let ingress = wait_for_doc_handle(&repo, ingress_id).await?;
+    let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
+    let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(&mut json_ws, "ambiguous welcome", |message| {
+        message == &json!({"type":"welcome"})
+    })
+    .await?;
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type":"launch",
+            "app_id":SMOKE_APP_ID,
+            "splash_body":TODO_SPLASH_BODY,
+            "command_id":AMBIGUOUS_LAUNCH_COMMAND_ID,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&runtime, "ambiguous-cycle launched app", |agent| {
+        agent.pending_app.as_ref().is_some_and(|app| {
+            app.id == SMOKE_APP_ID
+                && app.splash_body == TODO_SPLASH_BODY
+                && app.status == AppStatus::Launched
+        })
+    })
+    .await?;
+    wait_for_ws_json(&mut json_ws, "ambiguous launch status", |message| {
+        message
+            == &json!({
+                "type":"status",
+                "app_id":SMOKE_APP_ID,
+                "status":"Launched",
+            })
+    })
+    .await?;
+    wait_for_doc_state(&runtime, "ambiguous launch terminal", |agent| {
+        agent.gate_execution_views.iter().any(|view| {
+            view.source_event_id == AMBIGUOUS_LAUNCH_COMMAND_ID
+                && view.action == "app.launch"
+                && view.state == "result_observed"
+        })
+    })
+    .await?;
+
+    let typed_item = fixed_ambiguous_ingress_item();
+    append_ingress_item(&ingress, &typed_item)?;
+    let acked = wait_for_ingress_doc_state(&ingress, "ambiguous ingress durable ack", |doc| {
+        doc.acks
+            .iter()
+            .any(|ack| ack.producer_id == AMBIGUOUS_PRODUCER_ID && ack.through_sequence == 1)
+    })
+    .await?;
+    let transport_principal_id = acked
+        .acks
+        .iter()
+        .find(|ack| ack.producer_id == AMBIGUOUS_PRODUCER_ID && ack.through_sequence == 1)
+        .expect("predicate required exact ack")
+        .transport_principal_id
+        .clone();
+    let payload: Value = serde_json::from_str(&typed_item.payload_json)
+        .map_err(|error| format!("parse ambiguous typed payload: {error}"))?;
+    let intent_hash = ExecutionIntent::try_new("agent.ask", payload.clone())
+        .map_err(|error| format!("construct ambiguous intent: {error:?}"))?
+        .intent_hash()
+        .to_owned();
+    let expected_frame = json!({
+        "type":"interaction.proposed",
+        "protocol":"cfp-lite/0.1",
+        "event_id":AMBIGUOUS_INGRESS_ID,
+        "request_id":AMBIGUOUS_INGRESS_ID,
+        "parent_event_id":null,
+        "app_id":SMOKE_APP_ID,
+        "claimed_actor":{
+            "kind":"admin",
+            "id":"forged-ambiguous-admin",
+        },
+        "action":"agent.ask",
+        "payload":payload,
+        "created_at":"1783872000124",
+        "producer_id":AMBIGUOUS_PRODUCER_ID,
+        "producer_sequence":1,
+        "transport_principal_id":transport_principal_id,
+        "intent_hash":intent_hash,
+    });
+    let frame = wait_for_ws_json(&mut json_ws, "ambiguous typed frame", |message| {
+        message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
+            && message.get("event_id").and_then(Value::as_str) == Some(AMBIGUOUS_INGRESS_ID)
+    })
+    .await?;
+    if frame != expected_frame {
+        return Err(format!(
+            "ambiguous typed frame mismatch\nexpected: {expected_frame}\nactual:   {frame}"
+        ));
+    }
+    let dispatched = wait_for_doc_state(&runtime, "ambiguous DispatchStarted", |agent| {
+        agent.gate_execution_views.iter().any(|view| {
+            view.action == "agent.ask"
+                && view.state == "dispatch_started"
+                && view.execution_id.is_some()
+        })
+    })
+    .await?;
+    let ambiguous_views = dispatched
+        .gate_execution_views
+        .iter()
+        .filter(|view| view.action == "agent.ask" && view.state == "dispatch_started")
+        .collect::<Vec<_>>();
+    let ambiguous_view = ambiguous_views
+        .last()
+        .ok_or_else(|| "ambiguous execution projection is missing".to_owned())?;
+    let execution_id = ambiguous_view
+        .execution_id
+        .clone()
+        .ok_or_else(|| "ambiguous execution projection is missing its ID".to_owned())?;
+    let authority_source_event_id = ambiguous_view.source_event_id.clone();
+    assert_no_ws_json_matching(
+        &mut json_ws,
+        "second ambiguous typed frame before completion",
+        Duration::from_millis(250),
+        |message| {
+            message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
+                && message.get("event_id").and_then(Value::as_str) == Some(AMBIGUOUS_INGRESS_ID)
+        },
+    )
+    .await?;
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type":"send_streaming_end",
+            "app_id":SMOKE_APP_ID,
+            "final_text":"ambiguous answer accepted",
+            "source_event_id":AMBIGUOUS_INGRESS_ID,
+            "code":null,
+        }),
+    )
+    .await?;
+    let crash_status = crashing.wait_for_sigabrt_and_reap(MAX_WAIT).await?;
+    eprintln!(
+        "[test] Ambiguous Pi completion accepted before terminal commit; Harness exited {crash_status}; execution={execution_id}"
+    );
+    drop(json_ws);
+    drop(ingress);
+    drop(runtime);
+    drop(samod_connection);
+    drop(repo);
+
+    let mut restarted = spawn_harness(
+        harness_bin,
+        temp_home,
+        authority_directory,
+        HarnessSpawnConfig::default(),
+    )?;
+    let restarted_runtime_id = parse_http_document_id("/doc_id").await?;
+    let restarted_repo = Repo::build_tokio().load().await;
+    let restarted_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let restarted_connection = restarted_repo
+        .connect_tungstenite(restarted_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach ambiguous restart to samod repo: {error:?}"))?;
+    let restarted_runtime = wait_for_doc_handle(&restarted_repo, restarted_runtime_id).await?;
+    wait_for_doc_state(&restarted_runtime, "Ambiguous ReconcileRequired", |agent| {
+        agent.gate_execution_views.iter().any(|view| {
+            view.execution_id.as_deref() == Some(execution_id.as_str())
+                && view.action == "agent.ask"
+                && view.state == "reconcile_required"
+        })
+    })
+    .await?;
+    let mut restarted_json = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(
+        &mut restarted_json,
+        "ambiguous restart welcome",
+        |message| message == &json!({"type":"welcome"}),
+    )
+    .await?;
+    assert_no_ws_json_matching(
+        &mut restarted_json,
+        "ambiguous Pi resend after restart",
+        Duration::from_millis(750),
+        |message| {
+            message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
+                && message.get("event_id").and_then(Value::as_str) == Some(AMBIGUOUS_INGRESS_ID)
+        },
+    )
+    .await?;
+    eprintln!(
+        "[test] Ambiguous restart reconciled execution {execution_id} without a second Pi frame"
+    );
+    restarted.terminate_and_reap()?;
+    drop(restarted_json);
+    drop(restarted_runtime);
+    drop(restarted_connection);
+    drop(restarted_repo);
+    Ok((execution_id, authority_source_event_id))
 }
 
 async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(), String> {
@@ -216,14 +696,23 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
         .map_err(|err| format!("attach websocket to samod repo: {err:?}"))?;
     let doc_handle = wait_for_doc_handle(&repo, doc_id).await?;
     let ingress_doc_handle = wait_for_doc_handle(&repo, ingress_doc_id).await?;
-    let runtime_doc = doc_handle
-        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
-        .map_err(|err| format!("hydrate runtime document: {err}"))?;
+    let runtime_doc = wait_for_doc_state(
+        &doc_handle,
+        "recovered typed execution DispatchStarted projection",
+        |agent| {
+            agent
+                .gate_execution_views
+                .get(1)
+                .is_some_and(|view| view.action == "agent.ask" && view.state == "dispatch_started")
+        },
+    )
+    .await?;
     let ingress_doc = ingress_doc_handle
         .with_document(|doc| hydrate::<_, IngressDoc>(doc))
         .map_err(|err| format!("hydrate ingress document: {err}"))?;
     let mut expected_runtime = AgentDoc::default();
     expected_runtime.authority_head = runtime_doc.authority_head.clone();
+    expected_runtime.gate_execution_views = runtime_doc.gate_execution_views.clone();
     if runtime_doc != expected_runtime {
         return Err(format!(
             "runtime document legacy fields did not start at exact defaults: {runtime_doc:?}"
@@ -233,15 +722,28 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
         .authority_head
         .as_ref()
         .ok_or_else(|| "runtime document is missing recovered authority head".to_owned())?;
-    if authority_head.store_generation != 1
-        || authority_head.head_log_seq != 1
+    if authority_head.store_generation != 6
+        || authority_head.head_log_seq != 10
         || authority_head.reducer_version != RUNTIME_REDUCER_VERSION
         || !is_lower_hex_hash(&authority_head.head_commit_hash)
         || !is_lower_hex_hash(&authority_head.projection_hash)
         || authority_head.projection_hash == RuntimeProjection::default().projection_hash()
     {
         return Err(format!(
-            "runtime document did not project recovered generation/log 1: {authority_head:?}"
+            "runtime document did not project recovered generation/log 6/10: {authority_head:?}"
+        ));
+    }
+    if runtime_doc.gate_execution_views.len() != 2
+        || runtime_doc.gate_execution_views[0].action != "app.launch"
+        || runtime_doc.gate_execution_views[0].effective_decision != "dispatch"
+        || runtime_doc.gate_execution_views[0].state != "result_observed"
+        || runtime_doc.gate_execution_views[1].action != "agent.ask"
+        || runtime_doc.gate_execution_views[1].effective_decision != "compatibility_dispatch"
+        || runtime_doc.gate_execution_views[1].state != "dispatch_started"
+    {
+        return Err(format!(
+            "runtime document did not project the recovered gated execution: {:?}",
+            runtime_doc.gate_execution_views
         ));
     }
     if !ingress_doc.notify_items.is_empty() || ingress_doc.acks.len() != 1 {
@@ -268,8 +770,25 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
         ));
     }
     eprintln!(
-        "[test] Harness B projected recovered generation/log 1 and durable ack for {transport_principal_id}"
+        "[test] Harness B projected recovered generation/log 6/10 and durable ack for {transport_principal_id}"
     );
+
+    // A restarted headless Harness intentionally creates a fresh disposable
+    // RuntimeDoc. Seed only the app-presence precondition that a live Host
+    // would project; the AuthorityStore remains the sole execution authority.
+    doc_handle.with_document(|document| {
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        agent.pending_app = Some(shared::PendingApp {
+            id: SMOKE_APP_ID.to_owned(),
+            splash_body: TODO_SPLASH_BODY.to_owned(),
+            status: AppStatus::Launched,
+        });
+        let mut tx = document.transaction();
+        autosurgeon::reconcile(&mut tx, &agent)
+            .map_err(|error| format!("seed recovered headless app state: {error}"))?;
+        tx.commit();
+        Ok::<_, String>(())
+    })?;
 
     let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
     let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
@@ -344,8 +863,8 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
         "write-success outbox removal generation",
         |agent| {
             agent.authority_head.as_ref().is_some_and(|head| {
-                head.store_generation == 2
-                    && head.head_log_seq == 1
+                head.store_generation == 7
+                    && head.head_log_seq == 10
                     && head.reducer_version == RUNTIME_REDUCER_VERSION
                     && is_lower_hex_hash(&head.head_commit_hash)
                     && is_lower_hex_hash(&head.projection_hash)
@@ -363,6 +882,74 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
             .as_ref()
             .expect("predicate required authority head")
             .store_generation
+    );
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_delta",
+            "app_id": SMOKE_APP_ID,
+            "source_event_id": TYPED_INGRESS_ID,
+            "delta": "hel",
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&doc_handle, "first correlated streaming delta", |agent| {
+        agent.streaming_text.as_deref() == Some("hel")
+    })
+    .await?;
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_delta",
+            "app_id": SMOKE_APP_ID,
+            "source_event_id": TYPED_INGRESS_ID,
+            "delta": "lo",
+        }),
+    )
+    .await?;
+    let before_end = wait_for_doc_state(
+        &doc_handle,
+        "appended correlated streaming delta",
+        |agent| agent.streaming_text.as_deref() == Some("hello"),
+    )
+    .await?;
+    let version_before_end = before_end.user_response_version;
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_end",
+            "app_id": SMOKE_APP_ID,
+            "final_text": FINAL_STREAMING_TEXT,
+            "source_event_id": TYPED_INGRESS_ID,
+            "code": null,
+        }),
+    )
+    .await?;
+    let typed_terminal = wait_for_doc_state(
+        &doc_handle,
+        "typed terminal streaming projection",
+        |agent| {
+            agent.pi_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+                && agent.user_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+                && agent.user_response_version == version_before_end + 1
+                && agent.streaming_text.is_none()
+                && agent.gate_execution_views.get(1).is_some_and(|view| {
+                    view.source_event_id.starts_with("ingress-command:")
+                        && view.state == "result_observed"
+                })
+        },
+    )
+    .await?;
+    let typed_terminal_head = typed_terminal
+        .authority_head
+        .clone()
+        .ok_or_else(|| "typed terminal projection lost authority head".to_owned())?;
+    eprintln!(
+        "[test] typed streaming completed: generation={} log_seq={} final={:?}",
+        typed_terminal_head.store_generation,
+        typed_terminal_head.head_log_seq,
+        typed_terminal.pi_response
     );
 
     append_replay_and_clear_ack_barrier(&ingress_doc_handle, typed_item)?;
@@ -388,57 +975,15 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
         .authority_head
         .as_ref()
         .ok_or_else(|| "authority head disappeared after old wire replay".to_owned())?;
-    if after_replay_head.store_generation != 2 || after_replay_head.head_log_seq != 1 {
+    if after_replay_head.store_generation != typed_terminal_head.store_generation
+        || after_replay_head.head_log_seq != typed_terminal_head.head_log_seq
+        || after_replay_head.head_commit_hash != typed_terminal_head.head_commit_hash
+    {
         return Err(format!(
             "old wire replay created a second authoritative frame: {after_replay_head:?}"
         ));
     }
     eprintln!("[test] old wire replay produced no second RuntimeEvent or typed message");
-
-    send_ws_json(
-        &mut json_ws,
-        json!({
-            "type": "launch",
-            "app_id": SMOKE_APP_ID,
-            "splash_body": TODO_SPLASH_BODY,
-        }),
-    )
-    .await?;
-    let launched = wait_for_doc_state(&doc_handle, "exact launched app", |agent| {
-        matches!(
-            agent.pending_app.as_ref(),
-            Some(app)
-                if app.id == SMOKE_APP_ID
-                    && app.splash_body == TODO_SPLASH_BODY
-                    && app.status == AppStatus::Launched
-        )
-    })
-    .await?;
-    let launched_app = launched
-        .pending_app
-        .expect("predicate required pending app");
-    eprintln!(
-        "[test] CRDT launch: id={} status={:?} body_bytes={}",
-        launched_app.id,
-        launched_app.status,
-        launched_app.splash_body.len()
-    );
-    let status = wait_for_ws_json_rejecting(
-        &mut json_ws,
-        "matching Launched status",
-        |message| {
-            message
-                == &json!({
-                    "type": "status",
-                    "app_id": SMOKE_APP_ID,
-                    "status": "Launched",
-                })
-        },
-        "second interaction.proposed while awaiting legacy status",
-        |message| message.get("type").and_then(Value::as_str) == Some("interaction.proposed"),
-    )
-    .await?;
-    eprintln!("[test] JSON WS status: {status}");
 
     send_ws_json(
         &mut json_ws,
@@ -464,9 +1009,9 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
             && app_unchanged
             && agent.extension_requests
             && !agent.should_exit
-            && agent.pi_response.is_none()
-            && agent.user_response.is_none()
-            && agent.user_response_version == 0
+            && agent.pi_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+            && agent.user_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+            && agent.user_response_version == version_before_end + 1
             && agent.error_message.is_none()
             && agent.debug_response.is_none()
             && agent.streaming_text.is_none()
@@ -474,59 +1019,25 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
     })
     .await?;
     eprintln!("[test] CRDT debug projection: command={DEBUG_COMMAND} params={DEBUG_PARAMS}");
-
-    send_ws_json(
-        &mut json_ws,
-        json!({
-            "type": "send_streaming_delta",
-            "app_id": SMOKE_APP_ID,
-            "delta": "hel",
-        }),
-    )
-    .await?;
-    wait_for_doc_state(&doc_handle, "first streaming delta", |agent| {
-        agent.streaming_text.as_deref() == Some("hel")
+    doc_handle.with_document(|document| {
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        agent.debug_response = Some("[]".to_owned());
+        let mut tx = document.transaction();
+        autosurgeon::reconcile(&mut tx, &agent)
+            .map_err(|error| format!("seed headless debug response: {error}"))?;
+        tx.commit();
+        Ok::<_, String>(())
+    })?;
+    let debug_response = wait_for_ws_json(&mut json_ws, "debug response", |message| {
+        message
+            == &json!({
+                "type": "debug_response",
+                "app_id": SMOKE_APP_ID,
+                "result": "[]",
+            })
     })
     .await?;
-    eprintln!("[test] CRDT streaming_text=hel");
-
-    send_ws_json(
-        &mut json_ws,
-        json!({
-            "type": "send_streaming_delta",
-            "app_id": SMOKE_APP_ID,
-            "delta": "lo",
-        }),
-    )
-    .await?;
-    let before_end = wait_for_doc_state(&doc_handle, "appended streaming delta", |agent| {
-        agent.streaming_text.as_deref() == Some("hello")
-    })
-    .await?;
-    eprintln!("[test] CRDT streaming_text=hello");
-    let version_before_end = before_end.user_response_version;
-
-    send_ws_json(
-        &mut json_ws,
-        json!({
-            "type": "send_streaming_end",
-            "app_id": SMOKE_APP_ID,
-            "final_text": FINAL_STREAMING_TEXT,
-        }),
-    )
-    .await?;
-    let terminal = wait_for_doc_state(&doc_handle, "terminal streaming projection", |agent| {
-        agent.pi_response.as_deref() == Some(FINAL_STREAMING_TEXT)
-            && agent.user_response.as_deref() == Some(FINAL_STREAMING_TEXT)
-            && agent.user_response_version == version_before_end + 1
-            && agent.user_response_version > 0
-            && agent.streaming_text.is_none()
-    })
-    .await?;
-    eprintln!(
-        "[test] CRDT streaming end: final={:?} version={} streaming_text=None",
-        terminal.pi_response, terminal.user_response_version
-    );
+    eprintln!("[test] JSON WS debug completion: {debug_response}");
 
     send_ws_json(
         &mut json_ws,
@@ -538,6 +1049,15 @@ async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(),
     .await?;
     wait_for_doc_state(&doc_handle, "cleared pending app", |agent| {
         agent.pending_app.is_none()
+    })
+    .await?;
+    wait_for_doc_state(&doc_handle, "legacy clear terminal", |agent| {
+        agent
+            .gate_execution_views
+            .iter()
+            .rev()
+            .find(|view| view.action == "app.clear")
+            .is_some_and(|view| view.state == "result_observed")
     })
     .await?;
     assert_no_ws_json_matching(
@@ -585,7 +1105,7 @@ impl HarnessChildGuard {
         }
     }
 
-    async fn wait_for_nonzero_exit_and_reap(
+    async fn wait_for_sigabrt_and_reap(
         &mut self,
         max_wait: Duration,
     ) -> Result<std::process::ExitStatus, String> {
@@ -603,6 +1123,15 @@ impl HarnessChildGuard {
                     return Err(format!(
                         "failpoint Harness exited successfully instead of aborting: {status}"
                     ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if status.signal() != Some(6) {
+                        return Err(format!(
+                            "failpoint Harness exited without SIGABRT: {status}"
+                        ));
+                    }
                 }
                 return Ok(status);
             }
@@ -625,6 +1154,9 @@ impl Drop for HarnessChildGuard {
 fn assert_authority_wal_recovery_facts(
     authority_directory: &Path,
     expected_event_id: &str,
+    replay_execution_id: &str,
+    ambiguous_execution_id: &str,
+    ambiguous_source_event_id: &str,
 ) -> Result<(), String> {
     let wal_path = authority_directory.join("authority.wal");
     let bytes = fs::read(&wal_path)
@@ -694,9 +1226,228 @@ fn assert_authority_wal_recovery_facts(
                 .ok_or_else(|| "authority WAL commit is missing generation".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if generations != vec![0, 1, 2] {
+    if generations.len() != 28
+        || generations
+            .iter()
+            .enumerate()
+            .any(|(index, generation)| *generation != index as u64)
+    {
         return Err(format!(
-            "recovery WAL must contain genesis, ingress, and removal commits: {generations:?}"
+            "authority WAL must contain 28 continuous generations from zero: {generations:?}"
+        ));
+    }
+
+    if !commits[0]["policy_activation_after"].is_null()
+        || !commits[0]["profile_watermark_after"].is_null()
+    {
+        return Err("authority WAL genesis unexpectedly contains active policy state".to_owned());
+    }
+    let activation = commits[1]
+        .get("policy_activation_after")
+        .ok_or_else(|| "policy activation commit is missing policy state".to_owned())?;
+    let manifest_hash = activation
+        .get("manifest_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "policy activation is missing manifest hash".to_owned())?;
+    if activation.get("profile").and_then(Value::as_str) != Some("Shadow")
+        || !is_lower_hex_hash(manifest_hash)
+    {
+        return Err(format!("invalid durable Shadow activation: {activation}"));
+    }
+    for commit in commits.iter().skip(1) {
+        if commit.get("policy_activation_after") != Some(activation)
+            || commit
+                .get("profile_watermark_after")
+                .and_then(Value::as_str)
+                != Some("Shadow")
+        {
+            return Err(format!(
+                "authority WAL changed profile/manifest binding at generation {}",
+                commit["generation"]
+            ));
+        }
+    }
+
+    let mut all_events = Vec::new();
+    let mut expected_log_seq = 1_u64;
+    let mut previous_event_id: Option<String> = None;
+    let mut event_type_counts = BTreeMap::<String, usize>::new();
+    for commit in &commits {
+        let events = commit
+            .get("appended_events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "authority WAL commit is missing appended_events".to_owned())?;
+        for event in events {
+            let log_seq = event
+                .get("log_seq")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "RuntimeEvent is missing log_seq".to_owned())?;
+            if log_seq != expected_log_seq {
+                return Err(format!(
+                    "RuntimeEvent log sequence broke at {log_seq}, expected {expected_log_seq}"
+                ));
+            }
+            let parent = event.get("parent_event_id").and_then(Value::as_str);
+            if parent != previous_event_id.as_deref() {
+                return Err(format!(
+                    "RuntimeEvent parent chain broke at log_seq {log_seq}: parent={parent:?} expected={previous_event_id:?}"
+                ));
+            }
+            let event_id = event
+                .get("event_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "RuntimeEvent is missing event_id".to_owned())?;
+            let event_type = event
+                .get("event_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "RuntimeEvent is missing event_type".to_owned())?;
+            *event_type_counts.entry(event_type.to_owned()).or_default() += 1;
+            previous_event_id = Some(event_id.to_owned());
+            expected_log_seq += 1;
+            all_events.push(event);
+        }
+    }
+    if expected_log_seq != 43 {
+        return Err(format!(
+            "authority WAL must end at RuntimeEvent log_seq 42, next={expected_log_seq}"
+        ));
+    }
+    for (event_type, expected) in [
+        ("command.received", 8),
+        ("interaction.proposed", 2),
+        ("capability.evaluated", 8),
+        ("execution.requested", 8),
+        ("execution.dispatch_started", 8),
+        ("execution.result_observed", 7),
+        ("execution.reconcile_required", 1),
+    ] {
+        if event_type_counts.get(event_type).copied() != Some(expected) {
+            return Err(format!(
+                "unexpected {event_type} count: {:?}",
+                event_type_counts.get(event_type)
+            ));
+        }
+    }
+
+    for (execution_id, source_event_id, terminal_type, retry_class) in [
+        (
+            replay_execution_id,
+            REPLAY_CLEAR_COMMAND_ID,
+            "execution.result_observed",
+            "ReplaySafe",
+        ),
+        (
+            ambiguous_execution_id,
+            ambiguous_source_event_id,
+            "execution.reconcile_required",
+            "AmbiguousExternalEffect",
+        ),
+    ] {
+        let execution_events = all_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event
+                    .pointer("/body/fact/execution_id")
+                    .and_then(Value::as_str)
+                    == Some(execution_id)
+            })
+            .collect::<Vec<_>>();
+        let counts =
+            execution_events
+                .iter()
+                .fold(BTreeMap::<String, usize>::new(), |mut counts, event| {
+                    let event_type = event["event_type"]
+                        .as_str()
+                        .expect("filtered RuntimeEvent has event_type");
+                    *counts.entry(event_type.to_owned()).or_default() += 1;
+                    counts
+                });
+        if counts.get("execution.requested") != Some(&1)
+            || counts.get("execution.dispatch_started") != Some(&1)
+            || counts.get(terminal_type) != Some(&1)
+            || counts.values().sum::<usize>() != 3
+        {
+            return Err(format!(
+                "execution {execution_id} has duplicate/missing lifecycle facts: {counts:?}"
+            ));
+        }
+        let requested = execution_events
+            .iter()
+            .find(|event| event["event_type"] == "execution.requested")
+            .expect("count asserted one ExecutionRequested");
+        let durable_source = requested
+            .pointer("/body/fact/source_event_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "ExecutionRequested is missing source_event_id".to_owned())?;
+        if durable_source != source_event_id
+            || requested
+                .pointer("/body/fact/retry_class")
+                .and_then(Value::as_str)
+                != Some(retry_class)
+        {
+            return Err(format!(
+                "execution {execution_id} request binding mismatch: {requested}"
+            ));
+        }
+        let capability = all_events
+            .iter()
+            .copied()
+            .find(|event| {
+                event["event_type"] == "capability.evaluated"
+                    && event
+                        .pointer("/body/fact/source_event_id")
+                        .and_then(Value::as_str)
+                        == Some(durable_source)
+            })
+            .ok_or_else(|| format!("missing capability binding for {execution_id}"))?;
+        if capability
+            .pointer("/body/fact/manifest_hash")
+            .and_then(Value::as_str)
+            != Some(manifest_hash)
+            || capability
+                .pointer("/body/fact/profile")
+                .and_then(Value::as_str)
+                != Some("Shadow")
+        {
+            return Err(format!(
+                "execution {execution_id} lost profile/manifest binding: {capability}"
+            ));
+        }
+        if execution_id == ambiguous_execution_id {
+            let command = all_events
+                .iter()
+                .copied()
+                .find(|event| {
+                    event["event_type"] == "command.received"
+                        && event.get("event_id").and_then(Value::as_str) == Some(durable_source)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "missing command.received for ambiguous authority source {durable_source}"
+                    )
+                })?;
+            if command.get("parent_event_id").and_then(Value::as_str) != Some(AMBIGUOUS_INGRESS_ID)
+                || command.pointer("/body/fact/action").and_then(Value::as_str) != Some("agent.ask")
+            {
+                return Err(format!(
+                    "ambiguous authority source is not derived from the expected ingress: {command}"
+                ));
+            }
+        }
+    }
+
+    let final_book = commits
+        .last()
+        .and_then(|commit| commit.get("execution_book_after"))
+        .ok_or_else(|| "final WAL commit is missing execution book".to_owned())?;
+    if !final_book["outbox"]
+        .as_array()
+        .is_some_and(|outbox| outbox.is_empty())
+    {
+        return Err(format!(
+            "final durable execution outbox is not empty: {}",
+            final_book["outbox"]
         ));
     }
 
@@ -704,10 +1455,9 @@ fn assert_authority_wal_recovery_facts(
     let mut enqueued_event_ids = Vec::new();
     let mut removed_delivery_ids = Vec::new();
     for commit in &commits {
-        let events = commit
-            .get("appended_events")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "authority WAL commit is missing appended_events".to_owned())?;
+        let events = commit["appended_events"]
+            .as_array()
+            .expect("validated appended_events above");
         for event in events {
             if event.get("event_type").and_then(Value::as_str) == Some("interaction.proposed") {
                 proposed_event_ids.push(
@@ -766,16 +1516,17 @@ fn assert_authority_wal_recovery_facts(
         }
     }
 
-    if proposed_event_ids != vec![expected_event_id]
-        || enqueued_event_ids != vec![expected_event_id]
-        || removed_delivery_ids != vec![expected_event_id]
+    let expected_linked = vec![expected_event_id, AMBIGUOUS_INGRESS_ID];
+    if proposed_event_ids != expected_linked
+        || enqueued_event_ids != expected_linked
+        || removed_delivery_ids != expected_linked
     {
         return Err(format!(
-            "WAL must contain one event append, one enqueue, and one removal: events={proposed_event_ids:?} enqueues={enqueued_event_ids:?} removes={removed_delivery_ids:?}"
+            "WAL linked Host history mismatch: events={proposed_event_ids:?} enqueues={enqueued_event_ids:?} removes={removed_delivery_ids:?}"
         ));
     }
     eprintln!(
-        "[test] WAL retained one historical proposed/enqueue and one durable write-success removal; old frames may retain the exact typed body"
+        "[test] WAL generations=0..27 log_seq=1..42 requests=8 dispatches=8 results=7 reconcile=1 replay_id={replay_execution_id} ambiguous_id={ambiguous_execution_id} manifest={manifest_hash}"
     );
     Ok(())
 }

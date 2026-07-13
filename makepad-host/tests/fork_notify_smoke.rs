@@ -44,7 +44,18 @@ const FORBIDDEN_PRODUCT_AUTHORITY_MARKERS: &[&str] = &[
     "open_authority_store",
     "commit_candidate",
     "commit_ingress",
+    "activate_policy",
+    "commit_gated_ingress",
+    "commit_gated_command",
+    "commit_execution_transition",
+    "commit_linked_pi_execution_transition",
+    "prepare_typed_delivery_dispatch",
+    "finish_typed_delivery",
     "remove_pi_delivery",
+    "a2app_cfp_profile",
+    "builtin_manifest_json",
+    "capability_runtime",
+    "execution_runtime",
 ];
 
 const FORBIDDEN_SHARED_AUTHORITY_MARKERS: &[&str] = &[
@@ -93,6 +104,24 @@ fn ci_workflow_path() -> PathBuf {
 
 fn extension_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../.pi/extensions/makepad")
+}
+
+fn git_blob_id(path: &Path) -> String {
+    let output = Command::new("git")
+        .args(["hash-object"])
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("hash product source {}: {error}", path.display()));
+    assert!(
+        output.status.success(),
+        "git hash-object failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git blob id must be UTF-8")
+        .trim()
+        .to_owned()
 }
 
 fn run_extension_script(script: &str) {
@@ -699,6 +728,7 @@ fn test_s4d_authority_boundary_and_ci_gates() {
         .expect("read Harness execution runtime");
     let pi_source = [
         "tools.ts",
+        "index.ts",
         "types.ts",
         "typed-ingress.ts",
         "background-agent.ts",
@@ -760,6 +790,165 @@ fn test_s4d_authority_boundary_and_ci_gates() {
         assert!(
             harness_main.contains(&format!(".env_remove(\"{removed_env}\")")),
             "Host child must not inherit {removed_env}"
+        );
+    }
+
+    let core_manifest_path = workspace.join("cfp-lite-core/Cargo.toml");
+    let core_manifest_source =
+        fs::read_to_string(&core_manifest_path).expect("read CFP-lite core manifest");
+    let core_manifest: toml::Value =
+        toml::from_str(&core_manifest_source).expect("parse CFP-lite core manifest");
+    let core_dependencies = core_manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .expect("CFP-lite core dependencies table")
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        core_dependencies,
+        ["blake3", "serde", "serde_json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "CFP-lite core runtime dependencies must remain pure and exact"
+    );
+    let mut core_sources = Vec::new();
+    collect_product_sources(&workspace.join("cfp-lite-core/src"), &mut core_sources);
+    let core_product = core_sources
+        .iter()
+        .map(|path| {
+            fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("read core source {}: {error}", path.display()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "std::fs",
+        "std::net",
+        "tokio",
+        "samod",
+        "SystemTime",
+        "std::time::Instant",
+        "rand::",
+        "getrandom",
+    ] {
+        assert!(
+            !core_product.contains(forbidden),
+            "CFP-lite core must not gain I/O, transport, clock, or entropy capability `{forbidden}`"
+        );
+    }
+
+    for (relative, expected_blob) in [
+        (
+            "makepad-host/src/agent_splash.rs",
+            "1b5f33110fc5e5fcdf26ead31af0840fdee46fb2",
+        ),
+        (
+            "makepad-host/src/app.rs",
+            "f150ee88595ae04bb29ba2497d08ca4be3364784",
+        ),
+        (
+            "makepad-host/src/ingress.rs",
+            "61a11a08a7691706cea1c9997e6dc4cb6674d890",
+        ),
+        (
+            "makepad-host/src/main.rs",
+            "d4e734d5f72071616f5bbd50d567d1a1b94634b9",
+        ),
+        (
+            ".pi/extensions/makepad/tools.ts",
+            "89f0d29aef6e4579550bcad9c1989355551d1080",
+        ),
+        (
+            ".pi/extensions/makepad/index.ts",
+            "801f41b8314defe4aceaccbcc5fbf7c528660a0b",
+        ),
+    ] {
+        let path = workspace.join(relative);
+        assert_eq!(
+            git_blob_id(&path),
+            expected_blob,
+            "Task 6/Host production baseline changed at {relative}"
+        );
+    }
+    let tools_source =
+        fs::read_to_string(workspace.join(".pi/extensions/makepad/tools.ts")).unwrap();
+    let index_source =
+        fs::read_to_string(workspace.join(".pi/extensions/makepad/index.ts")).unwrap();
+    for marker in [
+        "export function registerTools(pi: ExtensionAPI)",
+        "name: \"launch_makepad_app\"",
+        "name: \"check_debug_app\"",
+    ] {
+        assert!(
+            tools_source.contains(marker),
+            "Task 6 tools.ts content marker disappeared: {marker}"
+        );
+    }
+    for marker in [
+        "registerTools(pi);",
+        "registerBackgroundAgentTools(pi);",
+        "startAutoBackgroundHandler();",
+    ] {
+        assert!(
+            index_source.contains(marker),
+            "Task 6 index.ts content marker disappeared: {marker}"
+        );
+    }
+
+    let s4d_product = [
+        harness_main.as_str(),
+        harness_capability.as_str(),
+        harness_execution.as_str(),
+        pi_product_lines.as_str(),
+    ]
+    .join("\n");
+    for forbidden in [
+        "ReviewChain",
+        "ReviewProjection",
+        "ReviewDecision",
+        "CfpUri",
+        "ExecutionProof",
+        "Commitment",
+        "AppBundle",
+        "approve_execution",
+        "cfp_conformance",
+    ] {
+        assert!(
+            !s4d_product.contains(forbidden),
+            "S4d must not implement review decisions or CFP conformance `{forbidden}`"
+        );
+    }
+
+    let ci = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
+    for command in [
+        "run: npm --prefix .pi/extensions/makepad run typecheck",
+        "run: npm --prefix .pi/extensions/makepad run build",
+        "run: npm --prefix .pi/extensions/makepad run test:typed",
+        "run: npm --prefix .pi/extensions/makepad run test:cfp",
+        "run: npm --prefix .pi/extensions/makepad run test:s4d",
+        "run: cargo test --workspace",
+        "run: cargo test -p makepad-host test_s4d_authority_boundary_and_ci_gates -- --exact",
+        "run: cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture --test-threads=1",
+        "run: agent-spec parse specs/cfp-lite-core-s1.spec",
+        "run: agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-core-s2-gate-review.spec",
+        "run: agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec",
+        "run: agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-s4a-typed-ingress-kernel.spec",
+        "run: agent-spec lint specs/cfp-lite-s4a-typed-ingress-kernel.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-s4b-host-ingress-vertical.spec",
+        "run: agent-spec lint specs/cfp-lite-s4b-host-ingress-vertical.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-s4c-authority-store-runtime-log.spec",
+        "run: agent-spec lint specs/cfp-lite-s4c-authority-store-runtime-log.spec --min-score 0.7",
+        "run: agent-spec parse specs/cfp-lite-s4d-capability-execution.spec",
+        "run: agent-spec lint specs/cfp-lite-s4d-capability-execution.spec --min-score 0.7",
+    ] {
+        assert!(
+            ci.contains(command),
+            "CI must retain an independent S1-S4d gate: {command}"
         );
     }
 

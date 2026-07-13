@@ -10,6 +10,73 @@ use tokio::sync::mpsc;
 
 use crate::authority_store::{AuthorityStore, AuthorityStoreError};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecutionFailpoint {
+    AfterExecutionRequested,
+    AfterDispatchStarted,
+    AfterEffectBeforeResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExecutionFailpointConfig {
+    failpoint: ExecutionFailpoint,
+    target_action: String,
+}
+
+impl ExecutionFailpointConfig {
+    fn matches(&self, failpoint: ExecutionFailpoint, action: &str) -> bool {
+        self.failpoint == failpoint && self.target_action == action
+    }
+}
+
+fn execution_failpoint_from_values(
+    headless: Option<&str>,
+    failpoint: Option<&str>,
+    target_action: Option<&str>,
+) -> Option<ExecutionFailpointConfig> {
+    if headless != Some("1") {
+        return None;
+    }
+    let failpoint = match failpoint? {
+        "after_execution_requested" => ExecutionFailpoint::AfterExecutionRequested,
+        "after_dispatch_started" => ExecutionFailpoint::AfterDispatchStarted,
+        "after_effect_before_result" => ExecutionFailpoint::AfterEffectBeforeResult,
+        _ => return None,
+    };
+    let target_action = target_action?;
+    if target_action.is_empty() {
+        return None;
+    }
+    Some(ExecutionFailpointConfig {
+        failpoint,
+        target_action: target_action.to_owned(),
+    })
+}
+
+fn abort_at_execution_failpoint(failpoint: ExecutionFailpoint, action: &str) {
+    let headless = std::env::var("HARNESS_HEADLESS").ok();
+    let configured = std::env::var("A2APP_EXECUTION_FAILPOINT").ok();
+    let target_action = std::env::var("A2APP_EXECUTION_TEST_EFFECT").ok();
+    if execution_failpoint_from_values(
+        headless.as_deref(),
+        configured.as_deref(),
+        target_action.as_deref(),
+    )
+    .is_some_and(|config| config.matches(failpoint, action))
+    {
+        if failpoint == ExecutionFailpoint::AfterEffectBeforeResult {
+            // The real-process smoke observes the disposable RuntimeDoc effect
+            // through a second samod replica before this exact headless-only
+            // crash. Give that independent Tokio transport thread a bounded
+            // propagation window without moving the terminal WAL seam.
+            tokio::task::block_in_place(|| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            });
+        }
+        std::process::abort();
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ExecutionWork {
     Query {
@@ -193,6 +260,7 @@ impl ExecutionRuntime {
             return Ok(None);
         };
         if head.state == ExecutionState::Requested {
+            abort_at_execution_failpoint(ExecutionFailpoint::AfterExecutionRequested, &head.action);
             store.commit_execution_transition(
                 &store.fence(),
                 ExecutionTransition::DispatchStarted {
@@ -206,6 +274,7 @@ impl ExecutionRuntime {
                 "execution outbox head is not dispatchable",
             ));
         }
+        abort_at_execution_failpoint(ExecutionFailpoint::AfterDispatchStarted, &head.action);
 
         let work = execution_work(head.execution_id.clone(), head.binding)?;
         let epoch = self.connection_epoch;
@@ -248,6 +317,15 @@ impl ExecutionRuntime {
         {
             return Ok(false);
         }
+        let head = execution_head(store)?.ok_or(ExecutionRuntimeError::InvalidAuthorityState(
+            "matching completion is missing its durable outbox head",
+        ))?;
+        if head.execution_id != completion.execution_id {
+            return Err(ExecutionRuntimeError::InvalidAuthorityState(
+                "matching completion does not target the durable outbox head",
+            ));
+        }
+        abort_at_execution_failpoint(ExecutionFailpoint::AfterEffectBeforeResult, &head.action);
         let transition = match completion.result {
             Ok(result_ref) => ExecutionTransition::ResultObserved {
                 execution_id: completion.execution_id,
@@ -300,6 +378,7 @@ fn commit_terminal_transition(
 struct ExecutionHead {
     execution_id: String,
     binding: GateBindingSnapshotV1,
+    action: String,
     state: ExecutionState,
     retry_class: RetryClass,
 }
@@ -311,7 +390,7 @@ fn execution_head(store: &AuthorityStore) -> Result<Option<ExecutionHead>, Execu
     let Some(item) = store.state().execution_book.outbox.first() else {
         return Ok(None);
     };
-    GateBindingV1::try_from_snapshot(item.binding.clone()).map_err(|_| {
+    let binding = GateBindingV1::try_from_snapshot(item.binding.clone()).map_err(|_| {
         ExecutionRuntimeError::InvalidAuthorityState("execution binding snapshot is invalid")
     })?;
     let index = store
@@ -333,6 +412,7 @@ fn execution_head(store: &AuthorityStore) -> Result<Option<ExecutionHead>, Execu
     Ok(Some(ExecutionHead {
         execution_id: item.execution_id.clone(),
         binding: item.binding.clone(),
+        action: binding.intent().action().to_owned(),
         state: ledger.state,
         retry_class: ledger.retry_class,
     }))
@@ -372,7 +452,10 @@ mod tests {
         RetryClass,
     };
 
-    use super::{ExecutionCompletion, ExecutionFailure, ExecutionRuntime, ExecutionWork};
+    use super::{
+        ExecutionCompletion, ExecutionFailpoint, ExecutionFailure, ExecutionRuntime, ExecutionWork,
+        execution_failpoint_from_values,
+    };
     use crate::authority_store::{AuthorityStore, PolicyActivation};
     use crate::capability::{
         BUILTIN_MANIFEST_JSON, CapabilityRuntime, CommandIntent, PI_LOOPBACK_PRINCIPAL,
@@ -458,6 +541,71 @@ mod tests {
         assert_eq!(execution_id, expected_id);
         assert_eq!(binding.executor_kind, Some(expected_executor));
         assert_eq!(binding.retry_class, Some(expected_retry));
+    }
+
+    #[test]
+    fn test_execution_failpoint_is_exact_headless_and_action_bound() {
+        for (value, expected) in [
+            (
+                "after_execution_requested",
+                ExecutionFailpoint::AfterExecutionRequested,
+            ),
+            (
+                "after_dispatch_started",
+                ExecutionFailpoint::AfterDispatchStarted,
+            ),
+            (
+                "after_effect_before_result",
+                ExecutionFailpoint::AfterEffectBeforeResult,
+            ),
+        ] {
+            let config = execution_failpoint_from_values(Some("1"), Some(value), Some("agent.ask"))
+                .expect("exact headless failpoint values must be enabled");
+            assert_eq!(config.failpoint, expected);
+            assert!(config.matches(expected, "agent.ask"));
+            assert!(!config.matches(expected, "agent.ask.extra"));
+            let wrong_phase = if expected == ExecutionFailpoint::AfterExecutionRequested {
+                ExecutionFailpoint::AfterDispatchStarted
+            } else {
+                ExecutionFailpoint::AfterExecutionRequested
+            };
+            assert!(!config.matches(wrong_phase, "agent.ask"));
+        }
+
+        for (headless, failpoint, target) in [
+            (None, Some("after_execution_requested"), Some("app.clear")),
+            (
+                Some("0"),
+                Some("after_execution_requested"),
+                Some("app.clear"),
+            ),
+            (
+                Some("true"),
+                Some("after_execution_requested"),
+                Some("app.clear"),
+            ),
+            (
+                Some("1 "),
+                Some("after_execution_requested"),
+                Some("app.clear"),
+            ),
+            (Some("1"), None, Some("app.clear")),
+            (Some("1"), Some(""), Some("app.clear")),
+            (
+                Some("1"),
+                Some("after_execution_requested "),
+                Some("app.clear"),
+            ),
+            (Some("1"), Some("unknown"), Some("app.clear")),
+            (Some("1"), Some("after_execution_requested"), None),
+            (Some("1"), Some("after_execution_requested"), Some("")),
+        ] {
+            assert_eq!(
+                execution_failpoint_from_values(headless, failpoint, target),
+                None,
+                "non-exact or incomplete execution failpoint must fail closed"
+            );
+        }
     }
 
     #[test]

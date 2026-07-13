@@ -34,11 +34,20 @@ jobs:
       - name: Test typed ingress
         run: npm --prefix .pi/extensions/makepad run test:typed
 
+      - name: Test S4d capability execution
+        run: npm --prefix .pi/extensions/makepad run test:s4d
+
       - name: Remove ignored extension build artifacts
         run: rm -rf .pi/extensions/makepad/dist
 
       - name: Test Rust workspace
         run: cargo test --workspace
+
+      - name: Test S4d authority boundary
+        run: cargo test -p makepad-host test_s4d_authority_boundary_and_ci_gates -- --exact
+
+      - name: Test S4d real crash recovery
+        run: cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture --test-threads=1
 
       - name: Test TypeScript CFP-lite fixtures
         run: npm --prefix .pi/extensions/makepad run test:cfp
@@ -78,3 +87,9 @@ jobs:
 
       - name: Lint CFP-lite S4c contract
         run: agent-spec lint specs/cfp-lite-s4c-authority-store-runtime-log.spec --min-score 0.7
+
+      - name: Parse CFP-lite S4d contract
+        run: agent-spec parse specs/cfp-lite-s4d-capability-execution.spec
+
+      - name: Lint CFP-lite S4d contract
+        run: agent-spec lint specs/cfp-lite-s4d-capability-execution.spec --min-score 0.7

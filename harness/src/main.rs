@@ -2532,22 +2532,31 @@ async fn execute_work(
 
 fn schedule_execution(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
     tokio::spawn(async move {
-        let prepared = {
+        let (prepared, projection_failed) = {
             let mut bridge = bridge.lock().await;
             let BridgeState {
                 execution_runtime,
                 authority_delivery,
                 ..
             } = &mut *bridge;
-            execution_runtime.prepare(authority_delivery.store_mut())
-        };
-        let prepared = match prepared {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("[harness] execution scheduling failed: {error}");
-                return;
+            let prepared = execution_runtime.prepare(authority_delivery.store_mut());
+            match prepared {
+                Ok(Some(prepared)) => {
+                    let projection_failed = !project_authority_views(&mut bridge);
+                    (Some(prepared), projection_failed)
+                }
+                Ok(None) => (None, false),
+                Err(error) => {
+                    eprintln!("[harness] execution scheduling failed: {error}");
+                    return;
+                }
             }
+        };
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
+        }
+        let Some(prepared) = prepared else {
+            return;
         };
         let result = prepared.send();
         let mut bridge = bridge.lock().await;
@@ -5488,8 +5497,14 @@ mod tests {
                 .authority_head
                 .unwrap()
         });
-        assert_eq!(projected_head.head_log_seq, 4);
-        assert_eq!(projected_head.store_generation, 2);
+        assert_eq!(
+            projected_head.head_log_seq, 5,
+            "the durable DispatchStarted event must be projected before executor send"
+        );
+        assert_eq!(
+            projected_head.store_generation, 3,
+            "the DispatchStarted commit must advance the projected store generation"
+        );
         let bridge = bridge.lock().await;
         assert_eq!(bridge.authority_delivery.store().state().pi_outbox.len(), 1);
         assert_eq!(
