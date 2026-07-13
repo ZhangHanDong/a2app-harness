@@ -11,8 +11,8 @@ use samod::{ConnDirection, DocumentId, Repo};
 use serde_json::{Value, json};
 use shared::cfp_lite::{ExecutionIntent, RUNTIME_REDUCER_VERSION, RuntimeProjection};
 use shared::{
-    AgentDoc, AppStatus, IngressAck, IngressDoc, JSON_WS_PORT, NotifyInboxItem, SAMOD_WS_PORT,
-    WireClaimedActor,
+    AgentDoc, AppStatus, IngressAck, IngressDoc, JSON_WS_PORT, NotifyInboxItem, ReviewAck,
+    ReviewDoc, ReviewResponseInboxItem, ReviewView, SAMOD_WS_PORT, WireClaimedActor,
 };
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -41,6 +41,12 @@ const REPLAY_CLEAR_COMMAND_ID: &str = "pi:smoke:replay-clear";
 const AMBIGUOUS_LAUNCH_COMMAND_ID: &str = "pi:smoke:ambiguous-launch";
 const AMBIGUOUS_PRODUCER_ID: &str = "makepad-host:smoke-ambiguous";
 const AMBIGUOUS_INGRESS_ID: &str = "makepad-host:smoke-ambiguous:1";
+const REVIEW_INGRESS_PRODUCER_ID: &str = "makepad-host:review-smoke";
+const REVIEW_INGRESS_ID: &str = "makepad-host:review-smoke:1";
+const REVIEW_RESPONSE_PRODUCER_ID: &str = "makepad-host-review:review-smoke-restart";
+const REVIEW_APPROVE_RESPONSE_ID: &str = "makepad-host-review:review-smoke-restart:1";
+const REVIEW_REJECT_RESPONSE_ID: &str = "makepad-host-review:review-smoke-restart:2";
+const REVIEW_RESTART_LAUNCH_COMMAND_ID: &str = "pi:review-smoke:restart-launch";
 const WAL_MAGIC: &[u8; 8] = b"A2AWAL01";
 const WAL_COMMIT_MARKER: &[u8; 8] = b"A2COMMIT";
 const MAX_WAIT: Duration = Duration::from_secs(20);
@@ -57,6 +63,9 @@ async fn smoke_json_ws_launch_clear_debug_streaming() {
     run_crash_recovery_projection_flow(&harness_bin, temp_home.path())
         .await
         .expect("crash/restart JSON WS projection flow should succeed");
+    run_persistent_review_recovery_flow(&harness_bin, temp_home.path())
+        .await
+        .expect("persistent review recovery flow should succeed");
     assert_sole_fixed_port_harness_smoke();
 }
 
@@ -194,6 +203,444 @@ async fn run_crash_recovery_projection_flow(
     Ok(())
 }
 
+async fn run_persistent_review_recovery_flow(
+    harness_bin: &str,
+    temp_home: &Path,
+) -> Result<(), String> {
+    let authority_directory = temp_home.join("review-authority");
+    let review_ingress = fixed_review_ingress_item();
+    let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
+    let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
+
+    let mut first = spawn_harness(
+        harness_bin,
+        temp_home,
+        &authority_directory,
+        HarnessSpawnConfig {
+            profile: Some("enforce"),
+            ..HarnessSpawnConfig::default()
+        },
+    )?;
+    let first_runtime_id = parse_http_document_id("/doc_id").await?;
+    let first_ingress_id = parse_http_document_id("/ingress_doc_id").await?;
+    let first_review_id = parse_http_document_id("/review_doc_id").await?;
+    if [
+        first_runtime_id.to_string(),
+        first_ingress_id.to_string(),
+        first_review_id.to_string(),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>()
+    .len()
+        != 3
+    {
+        return Err("enforce Harness must publish three distinct documents".to_owned());
+    }
+
+    let first_repo = Repo::build_tokio().load().await;
+    let first_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let first_connection = first_repo
+        .connect_tungstenite(first_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach first review replica: {error:?}"))?;
+    let first_runtime = wait_for_doc_handle(&first_repo, first_runtime_id.clone()).await?;
+    let first_ingress = wait_for_doc_handle(&first_repo, first_ingress_id).await?;
+    let first_review = wait_for_doc_handle(&first_repo, first_review_id.clone()).await?;
+    let first_review_state = first_review
+        .with_document(|document| hydrate::<_, ReviewDoc>(document))
+        .map_err(|error| format!("hydrate first review document: {error}"))?;
+    if first_review_state != ReviewDoc::default() {
+        return Err(format!(
+            "first review document did not start empty: {first_review_state:?}"
+        ));
+    }
+    let mut first_json = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(&mut first_json, "first enforce welcome", |message| {
+        message == &json!({"type":"welcome"})
+    })
+    .await?;
+
+    append_ingress_item(&first_ingress, &review_ingress)?;
+    wait_for_ingress_doc_state(&first_ingress, "review ingress ack", |document| {
+        document
+            .acks
+            .iter()
+            .any(|ack| ack.producer_id == REVIEW_INGRESS_PRODUCER_ID && ack.through_sequence == 1)
+    })
+    .await?;
+    let pending_state = wait_for_doc_state(&first_runtime, "pending review projection", |agent| {
+        agent.review_views.iter().any(|view| {
+            view.app_id == SMOKE_APP_ID && view.action == "agent.ask" && view.status == "pending"
+        })
+    })
+    .await?;
+    let pending = pending_state
+        .review_views
+        .iter()
+        .find(|view| {
+            view.app_id == SMOKE_APP_ID && view.action == "agent.ask" && view.status == "pending"
+        })
+        .cloned()
+        .ok_or_else(|| "pending review disappeared from matched projection".to_owned())?;
+    if pending_state
+        .gate_execution_views
+        .iter()
+        .any(|view| view.source_event_id == pending.source_event_id && view.execution_id.is_some())
+    {
+        return Err("pending review became executable before approval".to_owned());
+    }
+
+    // Simulate a Makepad Host replica restart while Harness remains alive.
+    drop(first_review);
+    drop(first_ingress);
+    drop(first_runtime);
+    drop(first_connection);
+    drop(first_repo);
+    let host_restart_repo = Repo::build_tokio().load().await;
+    let host_restart_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let host_restart_connection = host_restart_repo
+        .connect_tungstenite(host_restart_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach restarted Host replica: {error:?}"))?;
+    let host_restart_runtime =
+        wait_for_doc_handle(&host_restart_repo, first_runtime_id.clone()).await?;
+    let host_restart_review =
+        wait_for_doc_handle(&host_restart_repo, first_review_id.clone()).await?;
+    let host_recovered = wait_for_doc_state(
+        &host_restart_runtime,
+        "Host replica recovered pending review",
+        |agent| {
+            agent
+                .review_views
+                .iter()
+                .any(|view| same_review_binding(view, &pending) && view.status == "pending")
+        },
+    )
+    .await?;
+    if host_recovered
+        .review_views
+        .iter()
+        .filter(|view| same_review_binding(view, &pending))
+        .count()
+        != 1
+    {
+        return Err("Host replica did not recover exactly one pending review".to_owned());
+    }
+    let host_review_state = host_restart_review
+        .with_document(|document| hydrate::<_, ReviewDoc>(document))
+        .map_err(|error| format!("hydrate restarted Host review document: {error}"))?;
+    if host_review_state != ReviewDoc::default() {
+        return Err(format!(
+            "Host replica restart changed ReviewDoc state: {host_review_state:?}"
+        ));
+    }
+
+    first.terminate_and_reap()?;
+    drop(first_json);
+    drop(host_restart_review);
+    drop(host_restart_runtime);
+    drop(host_restart_connection);
+    drop(host_restart_repo);
+
+    let mut restarted = spawn_harness(
+        harness_bin,
+        temp_home,
+        &authority_directory,
+        HarnessSpawnConfig {
+            profile: Some("enforce"),
+            ..HarnessSpawnConfig::default()
+        },
+    )?;
+    let restarted_runtime_id = parse_http_document_id("/doc_id").await?;
+    let restarted_ingress_id = parse_http_document_id("/ingress_doc_id").await?;
+    let restarted_review_id = parse_http_document_id("/review_doc_id").await?;
+    if [
+        restarted_runtime_id.to_string(),
+        restarted_ingress_id.to_string(),
+        restarted_review_id.to_string(),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>()
+    .len()
+        != 3
+    {
+        return Err("restarted Harness must publish three distinct documents".to_owned());
+    }
+    let restarted_repo = Repo::build_tokio().load().await;
+    let restarted_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let restarted_connection = restarted_repo
+        .connect_tungstenite(restarted_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach Harness restart review replica: {error:?}"))?;
+    let restarted_runtime =
+        wait_for_doc_handle(&restarted_repo, restarted_runtime_id.clone()).await?;
+    let restarted_review = wait_for_doc_handle(&restarted_repo, restarted_review_id).await?;
+    let recovered = wait_for_doc_state(
+        &restarted_runtime,
+        "Harness restart recovered pending review",
+        |agent| {
+            agent
+                .review_views
+                .iter()
+                .any(|view| same_review_binding(view, &pending) && view.status == "pending")
+        },
+    )
+    .await?;
+    let recovered_pending = recovered
+        .review_views
+        .iter()
+        .find(|view| same_review_binding(view, &pending))
+        .cloned()
+        .ok_or_else(|| "Harness restart lost pending review binding".to_owned())?;
+    if recovered_pending.expires_at_ms != pending.expires_at_ms {
+        return Err(format!(
+            "Harness restart changed review expiry: before={} after={}",
+            pending.expires_at_ms, recovered_pending.expires_at_ms
+        ));
+    }
+    let fresh_review = restarted_review
+        .with_document(|document| hydrate::<_, ReviewDoc>(document))
+        .map_err(|error| format!("hydrate fresh restarted ReviewDoc: {error}"))?;
+    if fresh_review != ReviewDoc::default() {
+        return Err(format!(
+            "Harness restart ReviewDoc must be a fresh transport: {fresh_review:?}"
+        ));
+    }
+
+    let mut restarted_json = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    wait_for_ws_json(
+        &mut restarted_json,
+        "restarted enforce welcome",
+        |message| message == &json!({"type":"welcome"}),
+    )
+    .await?;
+    send_ws_json(
+        &mut restarted_json,
+        json!({
+            "type":"launch",
+            "app_id":SMOKE_APP_ID,
+            "splash_body":TODO_SPLASH_BODY,
+            "command_id":REVIEW_RESTART_LAUNCH_COMMAND_ID,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&restarted_runtime, "restarted review app scope", |agent| {
+        agent.pending_app.as_ref().is_some_and(|app| {
+            app.id == SMOKE_APP_ID
+                && app.splash_body == TODO_SPLASH_BODY
+                && app.status == AppStatus::Launched
+        })
+    })
+    .await?;
+    wait_for_ws_json(
+        &mut restarted_json,
+        "restarted review launch status",
+        |message| {
+            message
+                == &json!({
+                    "type":"status",
+                    "app_id":SMOKE_APP_ID,
+                    "status":"Launched",
+                })
+        },
+    )
+    .await?;
+    wait_for_doc_state(
+        &restarted_runtime,
+        "restarted review launch terminal",
+        |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.source_event_id == REVIEW_RESTART_LAUNCH_COMMAND_ID
+                    && view.action == "app.launch"
+                    && view.state == "result_observed"
+            })
+        },
+    )
+    .await?;
+
+    let approve = review_response(1, "review.approve", &recovered_pending);
+    append_review_response(&restarted_review, &approve)?;
+    wait_for_review_doc_state(&restarted_review, "approve response ack", |document| {
+        document
+            .acks
+            .iter()
+            .any(|ack| ack.producer_id == REVIEW_RESPONSE_PRODUCER_ID && ack.through_sequence == 1)
+    })
+    .await?;
+
+    let interaction = wait_for_ws_json(
+        &mut restarted_json,
+        "approved review execution delivery",
+        |message| {
+            (message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
+                && message.get("action").and_then(Value::as_str) == Some("agent.ask"))
+                || (message.get("type").and_then(Value::as_str) == Some("user_response")
+                    && message.get("app_id").and_then(Value::as_str) == Some(SMOKE_APP_ID)
+                    && message.get("response").and_then(Value::as_str)
+                        == Some("ai:ask:persistent review recovery")
+                    && message.get("source_event_id").and_then(Value::as_str)
+                        == Some(pending.source_event_id.as_str()))
+        },
+    )
+    .await?;
+    let completion_source = interaction
+        .get("event_id")
+        .or_else(|| interaction.get("source_event_id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "approved interaction frame has no completion source".to_owned())?
+        .to_owned();
+    let dispatched = wait_for_doc_state(
+        &restarted_runtime,
+        "approved review DispatchStarted",
+        |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.source_event_id == pending.source_event_id
+                    && view.action == "agent.ask"
+                    && view.state == "dispatch_started"
+                    && view.execution_id.is_some()
+            })
+        },
+    )
+    .await?;
+    let execution_id = dispatched
+        .gate_execution_views
+        .iter()
+        .find(|view| view.source_event_id == pending.source_event_id)
+        .and_then(|view| view.execution_id.clone())
+        .ok_or_else(|| "approved review projection has no execution ID".to_owned())?;
+    send_ws_json(
+        &mut restarted_json,
+        json!({
+            "type":"send_streaming_end",
+            "app_id":SMOKE_APP_ID,
+            "final_text":"review-approved answer",
+            "source_event_id":completion_source,
+            "code":null,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(
+        &restarted_runtime,
+        "approved review ResultObserved",
+        |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.execution_id.as_deref() == Some(execution_id.as_str())
+                    && view.state == "result_observed"
+            }) && agent
+                .review_views
+                .iter()
+                .any(|view| view.review_id == pending.review_id && view.status == "approved")
+        },
+    )
+    .await?;
+
+    let conflict = review_response(2, "review.reject", &recovered_pending);
+    append_review_responses_and_clear_ack(&restarted_review, &[approve.clone(), conflict.clone()])?;
+    wait_for_review_doc_state(
+        &restarted_review,
+        "duplicate/conflict response ack",
+        |document| {
+            document.acks.iter().any(|ack| {
+                ack.producer_id == REVIEW_RESPONSE_PRODUCER_ID && ack.through_sequence == 2
+            })
+        },
+    )
+    .await?;
+    let terminal = wait_for_doc_state(
+        &restarted_runtime,
+        "terminal conflict remains single approved execution",
+        |agent| {
+            agent.review_views.iter().any(|view| {
+                view.review_id == pending.review_id
+                    && view.status == "approved"
+                    && view.code.as_deref() == Some("invalid_review_transition")
+            })
+        },
+    )
+    .await?;
+    let matching_executions = terminal
+        .gate_execution_views
+        .iter()
+        .filter(|view| view.source_event_id == pending.source_event_id)
+        .collect::<Vec<_>>();
+    if matching_executions.len() != 1
+        || matching_executions[0].execution_id.as_deref() != Some(execution_id.as_str())
+        || matching_executions[0].state != "result_observed"
+    {
+        return Err(format!(
+            "review replay/conflict changed execution cardinality: {matching_executions:?}"
+        ));
+    }
+
+    restarted.terminate_and_reap()?;
+    drop(restarted_json);
+    drop(restarted_review);
+    drop(restarted_runtime);
+    drop(restarted_connection);
+    drop(restarted_repo);
+    assert_review_authority_wal_facts(
+        &authority_directory,
+        &pending,
+        &execution_id,
+        &conflict.response_id,
+    )?;
+    eprintln!(
+        "[test] persistent review recovered {} and executed {} exactly once",
+        pending.review_id, execution_id
+    );
+    Ok(())
+}
+
+fn fixed_review_ingress_item() -> NotifyInboxItem {
+    NotifyInboxItem {
+        protocol: "cfp-lite/0.1".to_owned(),
+        producer_id: REVIEW_INGRESS_PRODUCER_ID.to_owned(),
+        producer_sequence: 1,
+        ingress_id: REVIEW_INGRESS_ID.to_owned(),
+        request_id: REVIEW_INGRESS_ID.to_owned(),
+        app_id: SMOKE_APP_ID.to_owned(),
+        claimed_actor: Some(WireClaimedActor {
+            kind: "review-smoke".to_owned(),
+            id: "forged-review-smoke".to_owned(),
+        }),
+        action: "agent.ask".to_owned(),
+        payload_json: json!({"message":"persistent review recovery"}).to_string(),
+        created_at: "1784000000000".to_owned(),
+    }
+}
+
+fn same_review_binding(left: &ReviewView, right: &ReviewView) -> bool {
+    left.review_id == right.review_id
+        && left.source_event_id == right.source_event_id
+        && left.intent_hash == right.intent_hash
+        && left.manifest_hash == right.manifest_hash
+        && left.expires_at_ms == right.expires_at_ms
+}
+
+fn review_response(sequence: u64, action: &str, view: &ReviewView) -> ReviewResponseInboxItem {
+    let payload = serde_json::to_string(&BTreeMap::from([
+        ("intent_hash", view.intent_hash.as_str()),
+        ("manifest_hash", view.manifest_hash.as_str()),
+        ("review_id", view.review_id.as_str()),
+    ]))
+    .expect("review payload is serializable");
+    ReviewResponseInboxItem {
+        protocol: "cfp-lite/0.1".to_owned(),
+        producer_id: REVIEW_RESPONSE_PRODUCER_ID.to_owned(),
+        producer_sequence: sequence,
+        response_id: match sequence {
+            1 => REVIEW_APPROVE_RESPONSE_ID.to_owned(),
+            2 => REVIEW_REJECT_RESPONSE_ID.to_owned(),
+            _ => format!("{REVIEW_RESPONSE_PRODUCER_ID}:{sequence}"),
+        },
+        app_id: view.app_id.clone(),
+        claimed_reviewer: Some(WireClaimedActor {
+            kind: "reviewer".to_owned(),
+            id: "forged-reviewer-claim".to_owned(),
+        }),
+        action: action.to_owned(),
+        payload_json: payload,
+        created_at: format!("178400000000{sequence}"),
+    }
+}
+
 fn fixed_typed_ingress_item() -> NotifyInboxItem {
     NotifyInboxItem {
         protocol: "cfp-lite/0.1".to_owned(),
@@ -247,6 +694,7 @@ struct HarnessSpawnConfig<'a> {
     authority_failpoint: Option<&'a str>,
     execution_failpoint: Option<&'a str>,
     execution_target: Option<&'a str>,
+    profile: Option<&'a str>,
 }
 
 fn spawn_harness(
@@ -263,6 +711,7 @@ fn spawn_harness(
         .env_remove("A2APP_AUTHORITY_FAILPOINT")
         .env_remove("A2APP_EXECUTION_FAILPOINT")
         .env_remove("A2APP_EXECUTION_TEST_EFFECT")
+        .env_remove("A2APP_CFP_PROFILE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -274,6 +723,9 @@ fn spawn_harness(
     }
     if let Some(target) = config.execution_target {
         command.env("A2APP_EXECUTION_TEST_EFFECT", target);
+    }
+    if let Some(profile) = config.profile {
+        command.env("A2APP_CFP_PROFILE", profile);
     }
     let child = command
         .spawn()
@@ -1188,13 +1640,7 @@ impl Drop for HarnessChildGuard {
     }
 }
 
-fn assert_authority_wal_recovery_facts(
-    authority_directory: &Path,
-    expected_event_id: &str,
-    replay_execution_id: &str,
-    ambiguous_execution_id: &str,
-    ambiguous_source_event_id: &str,
-) -> Result<(), String> {
+fn read_authority_wal_commits(authority_directory: &Path) -> Result<Vec<Value>, String> {
     let wal_path = authority_directory.join("authority.wal");
     let bytes = fs::read(&wal_path)
         .map_err(|error| format!("read authority WAL {}: {error}", wal_path.display()))?;
@@ -1253,6 +1699,17 @@ fn assert_authority_wal_recovery_facts(
         commits.push(commit);
         cursor = marker_end;
     }
+    Ok(commits)
+}
+
+fn assert_authority_wal_recovery_facts(
+    authority_directory: &Path,
+    expected_event_id: &str,
+    replay_execution_id: &str,
+    ambiguous_execution_id: &str,
+    ambiguous_source_event_id: &str,
+) -> Result<(), String> {
+    let commits = read_authority_wal_commits(authority_directory)?;
 
     let generations = commits
         .iter()
@@ -1568,6 +2025,164 @@ fn assert_authority_wal_recovery_facts(
     Ok(())
 }
 
+fn assert_review_authority_wal_facts(
+    authority_directory: &Path,
+    review: &ReviewView,
+    execution_id: &str,
+    conflict_response_id: &str,
+) -> Result<(), String> {
+    let commits = read_authority_wal_commits(authority_directory)?;
+    let generations = commits
+        .iter()
+        .map(|commit| commit.get("generation").and_then(Value::as_u64))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "review WAL commit is missing generation".to_owned())?;
+    if generations
+        .iter()
+        .enumerate()
+        .any(|(index, generation)| *generation != index as u64)
+    {
+        return Err(format!(
+            "review WAL generations are not continuous: {generations:?}"
+        ));
+    }
+    let activation = commits
+        .get(1)
+        .and_then(|commit| commit.get("policy_activation_after"))
+        .ok_or_else(|| "review WAL is missing enforce activation".to_owned())?;
+    if activation.get("profile").and_then(Value::as_str) != Some("Enforce") {
+        return Err(format!(
+            "review WAL did not retain Enforce profile: {activation}"
+        ));
+    }
+
+    let events = commits
+        .iter()
+        .enumerate()
+        .flat_map(|(commit_index, commit)| {
+            commit["appended_events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |event| (commit_index, event))
+        })
+        .collect::<Vec<_>>();
+    let review_events = events
+        .iter()
+        .copied()
+        .filter(|(_, event)| {
+            event
+                .pointer("/body/fact/review_id")
+                .and_then(Value::as_str)
+                == Some(review.review_id.as_str())
+        })
+        .collect::<Vec<_>>();
+    let review_counts = review_events.iter().fold(
+        BTreeMap::<String, usize>::new(),
+        |mut counts, (_, event)| {
+            let event_type = event["event_type"]
+                .as_str()
+                .expect("review event has event_type");
+            *counts.entry(event_type.to_owned()).or_default() += 1;
+            counts
+        },
+    );
+    for (event_type, expected) in [
+        ("review.proposed", 1),
+        ("review.approved", 1),
+        ("review.decision_ignored", 1),
+    ] {
+        if review_counts.get(event_type) != Some(&expected) {
+            return Err(format!(
+                "review {event_type} count mismatch: {review_counts:?}"
+            ));
+        }
+    }
+    if review_counts.len() != 3 {
+        return Err(format!(
+            "review replay/conflict appended an unexpected transition: {review_counts:?}"
+        ));
+    }
+    let (approval_commit, approved) = review_events
+        .iter()
+        .copied()
+        .find(|(_, event)| event["event_type"] == "review.approved")
+        .ok_or_else(|| "review WAL has no approved fact".to_owned())?;
+    if approved
+        .pointer("/body/fact/response_id")
+        .and_then(Value::as_str)
+        != Some(REVIEW_APPROVE_RESPONSE_ID)
+        || approved
+            .pointer("/body/fact/execution_id")
+            .and_then(Value::as_str)
+            != Some(execution_id)
+    {
+        return Err(format!("approved review binding mismatch: {approved}"));
+    }
+    let ignored = review_events
+        .iter()
+        .map(|(_, event)| *event)
+        .find(|event| event["event_type"] == "review.decision_ignored")
+        .ok_or_else(|| "review WAL has no terminal conflict fact".to_owned())?;
+    if ignored
+        .pointer("/body/fact/response_id")
+        .and_then(Value::as_str)
+        != Some(conflict_response_id)
+        || ignored.pointer("/body/fact/code").and_then(Value::as_str)
+            != Some("invalid_review_transition")
+    {
+        return Err(format!("ignored terminal conflict mismatch: {ignored}"));
+    }
+
+    let execution_events = events
+        .iter()
+        .copied()
+        .filter(|(_, event)| {
+            event
+                .pointer("/body/fact/execution_id")
+                .and_then(Value::as_str)
+                == Some(execution_id)
+        })
+        .collect::<Vec<_>>();
+    let execution_counts = execution_events.iter().fold(
+        BTreeMap::<String, usize>::new(),
+        |mut counts, (_, event)| {
+            let event_type = event["event_type"]
+                .as_str()
+                .expect("execution event has event_type");
+            *counts.entry(event_type.to_owned()).or_default() += 1;
+            counts
+        },
+    );
+    for event_type in [
+        "execution.requested",
+        "execution.dispatch_started",
+        "execution.result_observed",
+    ] {
+        if execution_counts.get(event_type) != Some(&1) {
+            return Err(format!(
+                "review execution lifecycle count mismatch: {execution_counts:?}"
+            ));
+        }
+    }
+    let (request_commit, requested) = execution_events
+        .iter()
+        .copied()
+        .find(|(_, event)| event["event_type"] == "execution.requested")
+        .ok_or_else(|| "review WAL has no execution request".to_owned())?;
+    if request_commit != approval_commit
+        || requested
+            .pointer("/body/fact/source_event_id")
+            .and_then(Value::as_str)
+            != Some(review.source_event_id.as_str())
+    {
+        return Err(format!(
+            "review approval and request are not atomically bound: approved={approved} requested={requested}"
+        ));
+    }
+    Ok(())
+}
+
 async fn wait_for_http_id(path: &str, max_wait: Duration) -> Result<String, String> {
     let client = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{JSON_WS_PORT}{path}");
@@ -1679,6 +2294,32 @@ where
     ))
 }
 
+async fn wait_for_review_doc_state<F>(
+    doc_handle: &samod::DocHandle,
+    description: &str,
+    predicate: F,
+) -> Result<ReviewDoc, String>
+where
+    F: Fn(&ReviewDoc) -> bool,
+{
+    let started = Instant::now();
+    let mut last_state = ReviewDoc::default();
+
+    while started.elapsed() < MAX_WAIT {
+        last_state = doc_handle
+            .with_document(|doc| hydrate::<_, ReviewDoc>(doc))
+            .map_err(|err| format!("hydrate review document: {err}"))?;
+        if predicate(&last_state) {
+            return Ok(last_state);
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+
+    Err(format!(
+        "timed out waiting for {description}; last review state: {last_state:?}"
+    ))
+}
+
 fn append_ingress_item(
     doc_handle: &samod::DocHandle,
     item: &NotifyInboxItem,
@@ -1698,6 +2339,57 @@ fn append_ingress_item(
         let mut tx = document.transaction();
         autosurgeon::reconcile_insert(&mut tx, notify_items, insert_at, item.clone())
             .map_err(|error| format!("append ingress item: {error}"))?;
+        tx.commit();
+        Ok(())
+    })
+}
+
+fn append_review_response(
+    doc_handle: &samod::DocHandle,
+    item: &ReviewResponseInboxItem,
+) -> Result<(), String> {
+    doc_handle.with_document(|document| {
+        let Some((value, response_items)) = document
+            .get(&ROOT, "response_items")
+            .map_err(|error| format!("read review response_items: {error}"))?
+        else {
+            return Err("review document has no response_items list".to_owned());
+        };
+        if !matches!(value, AutomergeValue::Object(ObjType::List)) {
+            return Err("review response_items field is not a list".to_owned());
+        }
+        let insert_at = document.length(&response_items);
+        let mut tx = document.transaction();
+        autosurgeon::reconcile_insert(&mut tx, response_items, insert_at, item.clone())
+            .map_err(|error| format!("append review response: {error}"))?;
+        tx.commit();
+        Ok(())
+    })
+}
+
+fn append_review_responses_and_clear_ack(
+    doc_handle: &samod::DocHandle,
+    items: &[ReviewResponseInboxItem],
+) -> Result<(), String> {
+    doc_handle.with_document(|document| {
+        let Some((value, response_items)) = document
+            .get(&ROOT, "response_items")
+            .map_err(|error| format!("read replay review response_items: {error}"))?
+        else {
+            return Err("review document has no response_items list".to_owned());
+        };
+        if !matches!(value, AutomergeValue::Object(ObjType::List)) {
+            return Err("review response_items field is not a list".to_owned());
+        }
+        let mut insert_at = document.length(&response_items);
+        let mut tx = document.transaction();
+        for item in items {
+            autosurgeon::reconcile_insert(&mut tx, response_items.clone(), insert_at, item.clone())
+                .map_err(|error| format!("append replay review response: {error}"))?;
+            insert_at += 1;
+        }
+        autosurgeon::reconcile_prop(&mut tx, ROOT, "acks", &Vec::<ReviewAck>::new())
+            .map_err(|error| format!("clear review ack projection: {error}"))?;
         tx.commit();
         Ok(())
     })

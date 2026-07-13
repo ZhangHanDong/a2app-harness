@@ -483,11 +483,11 @@ git commit -m "feat(host): render persistent review decisions"
 - Consumes: complete S4e production path.
 - Produces: sequential real-process evidence for pending review, Host replica restart, Harness restart, approval, replay, and one execution.
 
-- [ ] **Step 1: Extend the existing smoke test first**
+- [x] **Step 1: Extend the existing smoke test first**
 
 Within `smoke_json_ws_launch_clear_debug_streaming`, add an enforce AuthorityStore phase using the existing child helper. Submit a RequiresConfirmation action, connect a samod test replica to RuntimeDoc and ReviewDoc, capture the pending ReviewView, drop/recreate the replica, then abort/restart Harness against the same store.
 
-- [ ] **Step 2: Verify RED at the first missing recovery behavior**
+- [x] **Step 2: Verify RED at the first missing recovery behavior**
 
 Run:
 
@@ -497,11 +497,11 @@ cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture 
 
 Expected: fail at pending review/review document observation before the production path is complete; it must not fail from port leakage or an unrelated fixture error.
 
-- [ ] **Step 3: Complete only the production seams exposed by RED**
+- [x] **Step 3: Complete only the production seams exposed by RED**
 
 After restart, assert identical review ID, intent hash, manifest hash, and expiry. Append an exact ReviewDoc approve response, await one execution lifecycle, replay the response and append a conflicting reject, then inspect WAL for one Approved, one Requested, and one ignored terminal conflict. Reuse existing framed-WAL inspectors and child guards.
 
-- [ ] **Step 4: Verify fixed-port GREEN repeatedly**
+- [x] **Step 4: Verify fixed-port GREEN repeatedly**
 
 Run three times sequentially:
 
@@ -513,7 +513,7 @@ done
 
 Expected: 3/3 pass; ports 2341/2342 are released after every run; no child or replica survives.
 
-- [ ] **Step 5: Commit Task 7**
+- [x] **Step 5: Commit Task 7**
 
 ```bash
 git add harness/tests/integration_smoke.rs harness/src/main.rs

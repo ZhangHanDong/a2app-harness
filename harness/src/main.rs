@@ -14,7 +14,8 @@ use futures::{SinkExt, StreamExt};
 use samod::DocHandle;
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    ExecutionIntent, ExecutionState, ExecutorKind, GateBindingV1, Principal, stable_execution_id,
+    EffectiveDecision, ExecutionIntent, ExecutionState, ExecutorKind, GateBindingV1,
+    PermissionLevel, Principal, stable_execution_id,
 };
 use shared::{AgentDoc, IngressDoc, ReviewDoc};
 
@@ -2000,10 +2001,34 @@ fn legacy_agent_command(
     }))
 }
 
-fn rebuild_legacy_pi_context(
+fn is_lower_hex_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 64
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn is_reviewed_host_pi_recovery_binding(binding: &GateBindingV1) -> bool {
+    binding
+        .principal()
+        .id
+        .strip_prefix("transport:makepad-host:")
+        .is_some_and(|channel_id| !channel_id.is_empty())
+        && is_lower_hex_id(binding.source_event_id(), "ingress-command:")
+        && binding.effective_decision() == EffectiveDecision::ReviewedDispatch
+        && binding.permission() == Some(PermissionLevel::RequiresConfirmation)
+        && binding.executor_kind() == Some(ExecutorKind::PiAgent)
+        && binding.review_authorization_id().is_some()
+}
+
+fn rebuild_pi_context_from_durable_binding(
     binding: &GateBindingV1,
 ) -> Result<Option<PiDeliveryContext>, execution::ExecutionFailure> {
-    if binding.principal().id != "transport:legacy-runtime-doc" {
+    if binding.principal().id != "transport:legacy-runtime-doc"
+        && !is_reviewed_host_pi_recovery_binding(binding)
+    {
         return Ok(None);
     }
     let response = match binding.intent().action() {
@@ -2606,7 +2631,7 @@ async fn execute_pi_agent_delivery(
             (true, entry.body, entry.event_id)
         } else if let Some(context) = context {
             (false, context.body, context.external_source_event_id)
-        } else if let Some(context) = rebuild_legacy_pi_context(binding)? {
+        } else if let Some(context) = rebuild_pi_context_from_durable_binding(binding)? {
             (false, context.body, context.external_source_event_id)
         } else {
             return Err(execution::ExecutionFailure::new(
@@ -3718,7 +3743,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rebuild_legacy_pi_context_from_durable_binding_is_narrow_and_exact() {
+    fn test_rebuild_pi_context_from_durable_binding_is_narrow_and_exact() {
         for (source, response, action, field, value) in [
             (
                 "legacy-runtime-doc:restart-ask",
@@ -3742,7 +3767,7 @@ mod tests {
                 action,
                 serde_json::json!({field:value}),
             ));
-            let context = rebuild_legacy_pi_context(&binding)
+            let context = rebuild_pi_context_from_durable_binding(&binding)
                 .unwrap()
                 .expect("exact durable legacy binding must rebuild without process-local context");
             assert_eq!(context.external_source_event_id, source);
@@ -3757,6 +3782,39 @@ mod tests {
             );
         }
 
+        let runtime =
+            capability::CapabilityRuntime::from_parts("enforce", capability::BUILTIN_MANIFEST_JSON)
+                .unwrap();
+        let reviewed_command = test_command_intent(
+            "ingress-command:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "app:review-restart",
+            "transport:makepad-host:review-restart",
+            "agent.ask",
+            serde_json::json!({"message":"approved after restart"}),
+        );
+        let capability::GatePlan::Persist { binding: park, .. } =
+            runtime.plan(reviewed_command).unwrap()
+        else {
+            panic!("enforced agent.ask must park")
+        };
+        let reviewed = park
+            .authorize_review(
+                "review:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+        let reviewed_context = rebuild_pi_context_from_durable_binding(&reviewed)
+            .unwrap()
+            .expect("review-authorized Host binding must rebuild after Harness restart");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reviewed_context.body).unwrap(),
+            serde_json::json!({
+                "type":"user_response",
+                "app_id":"app:review-restart",
+                "response":"ai:ask:approved after restart",
+                "source_event_id":reviewed.source_event_id(),
+            })
+        );
+
         let nonlegacy = shadow_binding(test_command_intent(
             "host:missing-linked-context",
             "app:legacy-restart",
@@ -3764,7 +3822,21 @@ mod tests {
             "agent.ask",
             serde_json::json!({"message":"hello"}),
         ));
-        assert!(rebuild_legacy_pi_context(&nonlegacy).unwrap().is_none());
+        assert!(
+            rebuild_pi_context_from_durable_binding(&nonlegacy)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut malformed_reviewed_snapshot = reviewed.to_snapshot();
+        malformed_reviewed_snapshot.source_event_id = "ingress-command:not-a-digest".into();
+        let malformed_reviewed =
+            GateBindingV1::try_from_snapshot(malformed_reviewed_snapshot).unwrap();
+        assert!(
+            rebuild_pi_context_from_durable_binding(&malformed_reviewed)
+                .unwrap()
+                .is_none()
+        );
 
         let mut forged_snapshot = shadow_binding(test_command_intent(
             "legacy-runtime-doc:forged",
@@ -3776,7 +3848,11 @@ mod tests {
         .to_snapshot();
         forged_snapshot.principal_id = "transport:legacy-runtime-doc:forged".into();
         let forged = GateBindingV1::try_from_snapshot(forged_snapshot).unwrap();
-        assert!(rebuild_legacy_pi_context(&forged).unwrap().is_none());
+        assert!(
+            rebuild_pi_context_from_durable_binding(&forged)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
