@@ -248,12 +248,16 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
     过滤: test_real_host_ingress_broadcasts_gate_execution_lifecycle_and_projection_codes
     包: harness
     过滤: test_pi_connection_epoch_exhaustion_fails_closed
+    包: harness
+    过滤: test_pre_authority_outcomes_emit_no_authoritative_gate_status
+    包: harness
+    过滤: test_terminal_commit_and_concurrent_gate_publish_each_log_tail_once
   Level: integration
   Targets: Host ingress rejection atomicity, compatibility executor routing, Pi refusal terminal and status projection
-  假设enforce Host同一producer依次提交core可绑定但capability payload无效的agent.ask与合法agent.session.init，shadow Host提交Forbidden及registry外host.debug namespace action
-  当Host snapshot经单一gate transaction处理且Pi normalizer拒绝typed PiAgent action
+  假设enforce Host同一producer依次提交core可绑定但capability payload无效的agent.ask与合法agent.session.init，shadow Host提交Forbidden及registry外host.debug namespace action，并发提交execution终态与另一gate decision
+  当Host snapshot经单一gate transaction处理、Pi normalizer拒绝typed PiAgent action且RejectBeforeAuthority/Observe未产生权威事实
   那么无效Host项被脱敏InteractionRejected并与ack原子持久，后续合法项继续Park；unknown debug不误入本地Debug而以原typed body到Pi
-  并且PiActionRejected只被PiAgent waiter接受、不会写RuntimeDoc、对应execution进入Failed且FIFO继续；Host Park/Refuse与execution lifecycle只在durable commit后广播并投影稳定code，epoch耗尽拒绝sender且不回绕
+  并且PiActionRejected只被PiAgent waiter接受、不会写RuntimeDoc、对应execution进入Failed且FIFO继续；无权威事实的RejectBeforeAuthority/Observe不广播gate_status，每次durable capability/execution commit后才按RuntimeEvent顺序各广播一次对应gate_status/execution_status并投影稳定code，epoch耗尽拒绝sender且不回绕
 
 场景: 真正kill restart区分ReplaySafe重试与Ambiguous reconcile
   测试:
