@@ -73,6 +73,16 @@ pub struct IngressAck {
     pub through_sequence: u64,
 }
 
+/// Rebuildable AuthorityStore head projection. This is not authorization input.
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct AuthorityHead {
+    pub store_generation: u64,
+    pub head_log_seq: u64,
+    pub reducer_version: u32,
+    pub head_commit_hash: String,
+    pub projection_hash: String,
+}
+
 #[derive(Debug, Clone, Default, Reconcile, Hydrate, PartialEq)]
 pub struct AgentDoc {
     /// The single app that the pi extension wants launched.
@@ -116,6 +126,9 @@ pub struct AgentDoc {
     /// When the makepad-host panics during handle_event, the panic backtrace
     /// is captured and written here so the harness + pi can read it.
     pub panic_backtrace: Option<String>,
+    /// Disposable projection of the Harness-owned authority head.
+    #[autosurgeon(missing = "Default::default")]
+    pub authority_head: Option<AuthorityHead>,
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
