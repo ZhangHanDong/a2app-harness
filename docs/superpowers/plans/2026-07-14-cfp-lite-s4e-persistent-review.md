@@ -532,15 +532,15 @@ git commit -m "test(harness): prove persistent review recovery"
 - Consumes: all S4e selectors and prior S1–S4d gates.
 - Produces: `test_s4e_review_authority_boundary_and_ci_gates`, CI commands, lifecycle logs, explain, and stamp.
 
-- [ ] **Step 1: Write failing S4e boundary/CI test**
+- [x] **Step 1: Write failing S4e boundary/CI test**
 
 Add `test_s4e_review_authority_boundary_and_ci_gates` before CI edits. Require exact core dependency allowlist, three-doc Host env, Harness-only persistent review/event/request writers, Host-only ReviewDoc append, absent Pi decision variants, unchanged forbidden files, all 15 S4e selectors, parse/lint commands, workspace test, and sole fixed-port recovery command.
 
-- [ ] **Step 2: Verify RED then add exact CI gates**
+- [x] **Step 2: Verify RED then add exact CI gates**
 
 Run the selector and confirm it fails only for missing S4e CI lines. Add explicit `agent-spec parse/lint`, focused core/shared/Harness/Host review selectors, workspace serial test, and the sole smoke command. Rerun until GREEN.
 
-- [ ] **Step 3: Run focused and full verification**
+- [x] **Step 3: Run focused and full verification**
 
 Run:
 
@@ -558,7 +558,7 @@ git diff --check
 
 Expected: zero failures; only pre-existing duplicate Makepad packages and unused ingress constructor warnings may remain.
 
-- [ ] **Step 4: Parse/lint and run strict lifecycle with explicit changes**
+- [x] **Step 4: Parse/lint and run strict lifecycle with explicit changes**
 
 First verify CLI and contract:
 
@@ -571,7 +571,7 @@ agent-spec contract specs/cfp-lite-s4e-persistent-review.spec
 
 Build one `--change` argument per exact path changed from the S4e base; do not use an empty worktree scope after commits. Run strict lifecycle with a dedicated run-log directory. Require 15 authored scenarios plus the synthetic boundary, with zero failed/skipped/uncertain/pending.
 
-- [ ] **Step 5: Guard, explain, stamp, and requirement audit**
+- [x] **Step 5: Guard, explain, stamp, and requirement audit**
 
 Use an isolated spec-dir symlink containing only S4e for the S4e guard, then run:
 

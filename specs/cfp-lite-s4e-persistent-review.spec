@@ -65,8 +65,11 @@ ReviewResponseInbox 接收 Makepad Host 决定。ReviewProjection 仍是可删�
 - shared/src/lib.rs
 - shared/tests/review_doc_contract.rs
 - shared/tests/execution_projection_contract.rs
+- shared/tests/authority_head_contract.rs
+- shared/tests/ingress_doc_contract.rs
 - harness/src/authority_store.rs
 - harness/src/capability.rs
+- harness/src/ingress.rs
 - harness/src/review.rs
 - harness/src/main.rs
 - harness/tests/integration_smoke.rs
@@ -163,7 +166,7 @@ ReviewResponseInbox 接收 Makepad Host 决定。ReviewProjection 仍是可删�
     过滤: test_review_ingress_dedupes_rejects_forgery_and_advances_ack
   Level: integration
   Targets: ReviewDoc adapter, core ingress state and atomic review ack
-  假设 同一 Host producer 的乱序、重复、payload 超限、未知 decision、伪造 claimed reviewer与随后合法 response
+  假设 同一 Host producer 的乱序、重复、payload 超限、CRDT字段类型损坏但路由身份仍可提取、未知 decision、伪造 claimed reviewer与随后合法 response
   当 review change loop 先订阅再处理 initial snapshot与竞态 change
   那么 principal 只等于 Harness transport binding，非法项脱敏 ack 且不毒化 stream，合法项各处理一次
   并且 contiguous ack 不跨过 gap，duplicate/conflict 不产生第二 review event或 execution

@@ -279,11 +279,11 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
   假设审计workspace/Node manifests、Host/Pi/shared source、spawn env与独立CI run commands
   当追踪manifest/profile/gate/ledger/outbox/reconcile/write能力与S1至S4d selectors
   那么core依赖精确为serde/serde_json/blake3且源码无I/O/samod/tokio/时钟/熵源，只有Harness可写authority/gate/execution，Host/Pi无store/manifest/profile/dispatch能力且Host env被清理
-  并且CI保留workspace与Node及S1/S2a/S3/S4a/S4b/S4c gates，新增S4d parse/lint/Node/real recovery gate；Makepad Host生产源码未变、无可视UI、review decision入口或CFP v0.3合规声明
+  并且CI保留workspace与Node及S1/S2a/S3/S4a/S4b/S4c gates，新增S4d parse/lint/Node/real recovery gate；S4e可在不改变本场景gate/execution断言的前提下显式扩展Host源码与review decision入口，仍无CFP v0.3合规声明
 
 ## 排除范围
 
-- 不创建持久ReviewChain、ReviewProjection、reviewer principal、expiry timer，不接受approve/reject/defer/withdraw/expire或由approval追加ExecutionRequested；这些全部属于S4e
+- S4d单独交付不创建持久ReviewChain、ReviewProjection、reviewer principal、expiry timer，不接受approve/reject/defer/withdraw/expire或由approval追加ExecutionRequested；后续S4e合同可显式扩展这些边界，但不得削弱本合同的gate、ledger、executor与恢复语义
 - 不实现人工reconcile UI或自动猜测Ambiguous effect结果；S4d只持久ReconcileRequired并投影稳定ID/脱敏状态，operator retry/mark-result协议另立合同
 - 不实现外部runtime manifest加载、hot reload、AppBundle/bundle-scoped capability或permission提升；S4d只有compiled manifest且变化等价binary upgrade/restart
 - 不把streaming delta、完整模型输出、Splash source、prompt/system prompt、debug params、secret或错误栈写入RuntimeEvent；WAL/outbox为恢复可能保留bounded pending payload，不提供encryption、secure erasure或compaction

@@ -43,8 +43,53 @@ jobs:
       - name: Test Rust workspace
         run: cargo test --workspace
 
+      - name: Test Rust workspace serial for S4e
+        run: cargo test --workspace -- --test-threads=1
+
       - name: Test S4d authority boundary
         run: cargo test -p makepad-host test_s4d_authority_boundary_and_ci_gates -- --exact
+
+      - name: Test S4e persistent review binding
+        run: cargo test -p cfp-lite-core test_persistent_review_chain_binding_snapshot_and_replay -- --exact
+
+      - name: Test S4e review transition matrix
+        run: cargo test -p cfp-lite-core test_persistent_review_transition_matrix_and_expiry -- --exact
+
+      - name: Test S4e review event projection
+        run: cargo test -p cfp-lite-core test_review_runtime_events_rebuild_projection_and_redact_payloads -- --exact
+
+      - name: Test S4e atomic review proposal
+        run: cargo test -p harness authority_store::tests::test_park_atomically_proposes_review_and_replaces_active_slot -- --exact
+
+      - name: Test S4e atomic review approval
+        run: cargo test -p harness authority_store::tests::test_review_approve_atomically_requests_original_execution_once -- --exact
+
+      - name: Test S4e non-approval transitions
+        run: cargo test -p harness authority_store::tests::test_review_non_approve_transitions_and_startup_expiry_never_execute -- --exact
+
+      - name: Test S4e review ingress
+        run: cargo test -p harness review::tests::test_review_ingress_dedupes_rejects_forgery_and_advances_ack -- --exact
+
+      - name: Test S4e manifest re-gate
+        run: cargo test -p harness authority_store::tests::test_manifest_regate_withdraws_review_and_rebinds_or_dispatches -- --exact
+
+      - name: Test S4e shared projection boundary
+        run: cargo test -p shared test_review_doc_round_trip_and_projection_boundary -- --exact
+
+      - name: Test S4e three-document recovery
+        run: cargo test -p harness review::tests::test_review_startup_three_doc_contract_and_projection_rebuild -- --exact
+
+      - name: Test S4e Host review boundary
+        run: cargo test -p makepad-host test_s4e_host_review_card_and_response_boundary -- --exact
+
+      - name: Test S4e unforgeable review ingress
+        run: cargo test -p harness review::tests::test_pi_legacy_and_gate_shaped_inputs_cannot_approve_review -- --exact
+
+      - name: Test S4e review authority recovery
+        run: cargo test -p harness authority_store::tests::test_review_authority_recovery_rejects_corrupt_or_legacy_state -- --exact
+
+      - name: Test S4e authority boundary
+        run: cargo test -p makepad-host test_s4e_review_authority_boundary_and_ci_gates -- --exact
 
       - name: Test S4d real crash recovery
         run: cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture --test-threads=1
@@ -93,3 +138,9 @@ jobs:
 
       - name: Lint CFP-lite S4d contract
         run: agent-spec lint specs/cfp-lite-s4d-capability-execution.spec --min-score 0.7
+
+      - name: Parse CFP-lite S4e contract
+        run: agent-spec parse specs/cfp-lite-s4e-persistent-review.spec
+
+      - name: Lint CFP-lite S4e contract
+        run: agent-spec lint specs/cfp-lite-s4e-persistent-review.spec --min-score 0.7

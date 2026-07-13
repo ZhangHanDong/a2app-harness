@@ -1166,6 +1166,293 @@ fn test_s4d_authority_boundary_and_ci_gates() {
     assert_harness_only_authority_product_path();
 }
 
+#[test]
+fn test_s4e_review_authority_boundary_and_ci_gates() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("makepad-host must have a workspace parent");
+    let core_manifest_source =
+        fs::read_to_string(workspace.join("cfp-lite-core/Cargo.toml")).expect("read core manifest");
+    let core_manifest: toml::Value =
+        toml::from_str(&core_manifest_source).expect("parse core manifest");
+    let core_dependencies = core_manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .expect("core dependencies")
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        core_dependencies,
+        ["blake3", "serde", "serde_json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "S4e must not expand the pure core dependency allowlist"
+    );
+
+    let harness_main =
+        fs::read_to_string(workspace.join("harness/src/main.rs")).expect("read Harness main");
+    let harness_review =
+        fs::read_to_string(workspace.join("harness/src/review.rs")).expect("read Harness review");
+    let authority_store = fs::read_to_string(workspace.join("harness/src/authority_store.rs"))
+        .expect("read Harness AuthorityStore");
+    let host_main =
+        fs::read_to_string(workspace.join("makepad-host/src/main.rs")).expect("read Host main");
+    let host_review = fs::read_to_string(workspace.join("makepad-host/src/review.rs"))
+        .expect("read Host review adapter");
+    for marker in [
+        "runtime, ingress, and review document IDs must be distinct",
+        "(\"MAKEPAD_HOST_DOC_ID\", &self.runtime_doc_id)",
+        "(\"MAKEPAD_HOST_INGRESS_DOC_ID\", &self.ingress_doc_id)",
+        "(\"MAKEPAD_HOST_REVIEW_DOC_ID\", &self.review_doc_id)",
+        "(\"MAKEPAD_HOST_REVIEW_PRODUCER_ID\", &self.review_producer_id)",
+    ] {
+        assert!(
+            harness_main.contains(marker),
+            "Harness three-document Host boundary is missing `{marker}`"
+        );
+    }
+    for marker in [
+        "MAKEPAD_HOST_DOC_ID",
+        "MAKEPAD_HOST_INGRESS_DOC_ID",
+        "MAKEPAD_HOST_REVIEW_DOC_ID",
+        "REVIEW_DOC.set(review_doc_handle)",
+    ] {
+        assert!(
+            host_main.contains(marker),
+            "Host three-document wiring is missing `{marker}`"
+        );
+    }
+    for marker in [
+        "PersistentReviewChain",
+        "commit_gated_ingress_with_review",
+        "commit_gated_command_with_review",
+        "commit_review_response",
+        "commit_due_review_expiries",
+        "RuntimeEvent::review_approved",
+    ] {
+        assert!(
+            authority_store.contains(marker),
+            "Harness persistent review authority is missing `{marker}`"
+        );
+    }
+    assert!(harness_review.contains("reconcile_review_acks"));
+    assert!(
+        !harness_review.contains("reconcile_insert"),
+        "Harness may ack ReviewDoc but must not append Host response items"
+    );
+    for marker in [
+        "pub fn append_review_response(",
+        "autosurgeon::reconcile_insert",
+        "Self::Approve => \"review.approve\"",
+        "Self::Reject => \"review.reject\"",
+        "Self::Defer => \"review.defer\"",
+    ] {
+        assert!(
+            host_review.contains(marker),
+            "Host response-only ReviewDoc adapter is missing `{marker}`"
+        );
+    }
+
+    let mut host_sources = Vec::new();
+    collect_product_sources(&workspace.join("makepad-host/src"), &mut host_sources);
+    let host_product = host_sources
+        .iter()
+        .map(|path| fs::read_to_string(path).expect("read Host product source"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "PersistentReviewChain",
+        "RuntimeEvent::review_",
+        "ExecutionRequested",
+        "commit_review_response",
+        "commit_gated_command_with_review",
+        "commit_gated_ingress_with_review",
+    ] {
+        assert!(
+            !host_product.contains(forbidden),
+            "Host must remain response/projection-only and cannot own `{forbidden}`"
+        );
+    }
+
+    let mut pi_sources = Vec::new();
+    collect_product_sources(&workspace.join(".pi/extensions/makepad"), &mut pi_sources);
+    let pi_product = pi_sources
+        .iter()
+        .map(|path| fs::read_to_string(path).expect("read Pi product source"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "review.approve",
+        "review.reject",
+        "review.defer",
+        "ReviewDecision",
+        "MAKEPAD_HOST_REVIEW_DOC_ID",
+    ] {
+        assert!(
+            !pi_product.contains(forbidden),
+            "Pi must not gain a review decision input `{forbidden}`"
+        );
+    }
+
+    for (relative, expected_blob) in [
+        ("Cargo.lock", "493f8198e1275f7e2ec1ef413cad53b9e7a52194"),
+        (
+            "makepad-host/src/agent_splash.rs",
+            "1b5f33110fc5e5fcdf26ead31af0840fdee46fb2",
+        ),
+        (
+            "makepad-host/src/ingress.rs",
+            "61a11a08a7691706cea1c9997e6dc4cb6674d890",
+        ),
+        (
+            ".pi/extensions/makepad/tools.ts",
+            "89f0d29aef6e4579550bcad9c1989355551d1080",
+        ),
+        (
+            ".pi/extensions/makepad/index.ts",
+            "801f41b8314defe4aceaccbcc5fbf7c528660a0b",
+        ),
+    ] {
+        assert_eq!(
+            git_blob_id(&workspace.join(relative)),
+            expected_blob,
+            "S4e changed forbidden file {relative}"
+        );
+    }
+
+    let spec_path = "specs/cfp-lite-s4e-persistent-review.spec";
+    let spec = fs::read_to_string(workspace.join(spec_path)).expect("read S4e spec");
+    let expected_selector_commands = [
+        (
+            "test_persistent_review_chain_binding_snapshot_and_replay",
+            "cargo test -p cfp-lite-core test_persistent_review_chain_binding_snapshot_and_replay -- --exact",
+        ),
+        (
+            "test_persistent_review_transition_matrix_and_expiry",
+            "cargo test -p cfp-lite-core test_persistent_review_transition_matrix_and_expiry -- --exact",
+        ),
+        (
+            "test_review_runtime_events_rebuild_projection_and_redact_payloads",
+            "cargo test -p cfp-lite-core test_review_runtime_events_rebuild_projection_and_redact_payloads -- --exact",
+        ),
+        (
+            "test_park_atomically_proposes_review_and_replaces_active_slot",
+            "cargo test -p harness authority_store::tests::test_park_atomically_proposes_review_and_replaces_active_slot -- --exact",
+        ),
+        (
+            "test_review_approve_atomically_requests_original_execution_once",
+            "cargo test -p harness authority_store::tests::test_review_approve_atomically_requests_original_execution_once -- --exact",
+        ),
+        (
+            "test_review_non_approve_transitions_and_startup_expiry_never_execute",
+            "cargo test -p harness authority_store::tests::test_review_non_approve_transitions_and_startup_expiry_never_execute -- --exact",
+        ),
+        (
+            "test_review_ingress_dedupes_rejects_forgery_and_advances_ack",
+            "cargo test -p harness review::tests::test_review_ingress_dedupes_rejects_forgery_and_advances_ack -- --exact",
+        ),
+        (
+            "test_manifest_regate_withdraws_review_and_rebinds_or_dispatches",
+            "cargo test -p harness authority_store::tests::test_manifest_regate_withdraws_review_and_rebinds_or_dispatches -- --exact",
+        ),
+        (
+            "test_review_doc_round_trip_and_projection_boundary",
+            "cargo test -p shared test_review_doc_round_trip_and_projection_boundary -- --exact",
+        ),
+        (
+            "test_review_startup_three_doc_contract_and_projection_rebuild",
+            "cargo test -p harness review::tests::test_review_startup_three_doc_contract_and_projection_rebuild -- --exact",
+        ),
+        (
+            "test_s4e_host_review_card_and_response_boundary",
+            "cargo test -p makepad-host test_s4e_host_review_card_and_response_boundary -- --exact",
+        ),
+        (
+            "test_pi_legacy_and_gate_shaped_inputs_cannot_approve_review",
+            "cargo test -p harness review::tests::test_pi_legacy_and_gate_shaped_inputs_cannot_approve_review -- --exact",
+        ),
+        (
+            "test_review_authority_recovery_rejects_corrupt_or_legacy_state",
+            "cargo test -p harness authority_store::tests::test_review_authority_recovery_rejects_corrupt_or_legacy_state -- --exact",
+        ),
+        (
+            "smoke_json_ws_launch_clear_debug_streaming",
+            "cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture --test-threads=1",
+        ),
+        (
+            "test_s4e_review_authority_boundary_and_ci_gates",
+            "cargo test -p makepad-host test_s4e_review_authority_boundary_and_ci_gates -- --exact",
+        ),
+    ];
+    let spec_selectors = spec
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("过滤:"))
+        .map(str::trim)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        spec_selectors,
+        expected_selector_commands
+            .iter()
+            .map(|(selector, _)| *selector)
+            .collect(),
+        "S4e contract must retain exactly 15 authored selectors"
+    );
+
+    let ci = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
+    let ci_commands = ci
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run:"))
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    for (_, command) in expected_selector_commands {
+        assert!(
+            ci_commands.contains(&command),
+            "CI is missing exact S4e selector command: {command}"
+        );
+    }
+    for command in [
+        "agent-spec parse specs/cfp-lite-s4e-persistent-review.spec",
+        "agent-spec lint specs/cfp-lite-s4e-persistent-review.spec --min-score 0.7",
+        "cargo test --workspace -- --test-threads=1",
+    ] {
+        assert!(
+            ci_commands.contains(&command),
+            "CI is missing exact S4e lifecycle command: {command}"
+        );
+    }
+    assert_eq!(
+        ci_commands
+            .iter()
+            .filter(|command| {
+                **command
+                    == "cargo test -p harness smoke_json_ws_launch_clear_debug_streaming -- --nocapture --test-threads=1"
+            })
+            .count(),
+        1,
+        "CI must contain exactly one fixed-port recovery smoke command"
+    );
+
+    let integration_smoke =
+        fs::read_to_string(workspace.join("harness/tests/integration_smoke.rs"))
+            .expect("read Harness fixed-port smoke");
+    assert_eq!(
+        integration_smoke
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[tokio::test"))
+            .count(),
+        1,
+        "Harness integration smoke must keep one fixed-port Tokio test"
+    );
+    assert_eq!(
+        integration_smoke.matches("fn spawn_harness(").count(),
+        1,
+        "Harness integration smoke must keep one child spawn helper"
+    );
+    assert_harness_only_authority_product_path();
+}
+
 fn assert_harness_only_authority_product_path() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

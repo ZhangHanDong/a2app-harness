@@ -1,7 +1,7 @@
 use std::fmt;
 
 use automerge::{Automerge, ObjType, ROOT, ReadDoc, Value};
-use shared::cfp_lite::Principal;
+use shared::cfp_lite::{Principal, RawIngressItem, accept_ingress};
 use shared::{ReviewAck, ReviewResponseInboxItem};
 
 use crate::authority_store::{
@@ -49,22 +49,36 @@ impl ReviewRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn process_snapshot(
         &mut self,
         store: &mut AuthorityStore,
-        mut items: Vec<ReviewResponseInboxItem>,
+        items: Vec<ReviewResponseInboxItem>,
+        observed_at_ms: u64,
+    ) -> Result<Vec<ReviewCommitResult>, AuthorityStoreError> {
+        self.process_raw_snapshot(
+            store,
+            items.into_iter().map(Into::into).collect(),
+            observed_at_ms,
+        )
+    }
+
+    fn process_raw_snapshot(
+        &mut self,
+        store: &mut AuthorityStore,
+        mut items: Vec<RawIngressItem>,
         observed_at_ms: u64,
     ) -> Result<Vec<ReviewCommitResult>, AuthorityStoreError> {
         items.sort_by(|left, right| {
             (
                 left.producer_id.as_str(),
                 left.producer_sequence,
-                left.response_id.as_str(),
+                left.ingress_id.as_str(),
             )
                 .cmp(&(
                     right.producer_id.as_str(),
                     right.producer_sequence,
-                    right.response_id.as_str(),
+                    right.ingress_id.as_str(),
                 ))
         });
         let mut results = Vec::with_capacity(items.len());
@@ -72,7 +86,7 @@ impl ReviewRuntime {
             results.push(store.commit_review_response(
                 &store.fence(),
                 self.principal.clone(),
-                item.into(),
+                item,
                 observed_at_ms,
             )?);
         }
@@ -89,7 +103,7 @@ impl ReviewRuntime {
             let object = response_items_object(document)?;
             Ok::<_, ReviewDocumentError>(hydrate_response_items_tolerant(document, &object))
         })?;
-        let process_result = self.process_snapshot(store, items, observed_at_ms);
+        let process_result = self.process_raw_snapshot(store, items, observed_at_ms);
         let projection_result = self.project_authority_state(store, document);
         projection_result?;
         process_result.map_err(ReviewRuntimeError::Authority)
@@ -121,22 +135,73 @@ fn response_items_object(document: &Automerge) -> Result<automerge::ObjId, Revie
 fn hydrate_response_items_tolerant(
     document: &Automerge,
     object: &automerge::ObjId,
-) -> Vec<ReviewResponseInboxItem> {
+) -> Vec<RawIngressItem> {
     (0..document.length(object))
         .filter_map(|index| {
             match autosurgeon::hydrate_prop::<_, ReviewResponseInboxItem, _, _>(
                 document, object, index,
             ) {
-                Ok(item) => Some(item),
+                Ok(item) => Some(item.into()),
                 Err(error) => {
                     eprintln!(
                         "[harness] quarantined malformed review list element at index {index}: {error}"
                     );
-                    None
+                    bindable_malformed_review_item(document, object, index)
                 }
             }
         })
         .collect()
+}
+
+fn bindable_malformed_review_item(
+    document: &Automerge,
+    response_items: &automerge::ObjId,
+    index: usize,
+) -> Option<RawIngressItem> {
+    let (value, item_object) = document.get(response_items, index).ok()??;
+    if !matches!(value, Value::Object(ObjType::Map)) {
+        return None;
+    }
+    let producer_id =
+        autosurgeon::hydrate_prop::<_, String, _, _>(document, &item_object, "producer_id").ok()?;
+    let producer_sequence =
+        autosurgeon::hydrate_prop::<_, u64, _, _>(document, &item_object, "producer_sequence")
+            .ok()?;
+    let response_id =
+        autosurgeon::hydrate_prop::<_, String, _, _>(document, &item_object, "response_id").ok()?;
+
+    let candidate = RawIngressItem {
+        // Preserve only the three critical routing fields. An invalid protocol
+        // forces a durable, redacted rejection after the stream identity is
+        // bound, so structurally malformed content cannot gain authority.
+        protocol: String::new(),
+        producer_id,
+        producer_sequence,
+        ingress_id: response_id.clone(),
+        request_id: response_id,
+        app_id: String::new(),
+        claimed_actor: None,
+        action: String::new(),
+        payload_json: String::new(),
+        created_at: String::new(),
+    };
+
+    // Delegate critical routing validation to the pure CFP ingress boundary.
+    // The deliberately invalid protocol must produce a bindable rejection;
+    // an Err means the stream identity itself is unsafe to acknowledge.
+    if accept_ingress(
+        Principal {
+            id: "transport:review-quarantine-validation".into(),
+        },
+        candidate.clone(),
+    )
+    .is_err()
+    {
+        eprintln!("[harness] ignored unbindable malformed review list element at index {index}");
+        return None;
+    }
+
+    Some(candidate)
 }
 
 fn reconcile_review_acks(
@@ -198,8 +263,9 @@ impl From<ReviewDocumentError> for ReviewRuntimeError {
 
 #[cfg(test)]
 mod tests {
+    use automerge::transaction::Transactable;
     use shared::cfp_lite::{ExecutionIntent, GateProfile, Principal, RuntimeEventBodyV2};
-    use shared::{ReviewResponseInboxItem, WireClaimedActor};
+    use shared::{ReviewDoc, ReviewResponseInboxItem, WireClaimedActor};
 
     use super::*;
     use crate::authority_store::{
@@ -348,6 +414,153 @@ mod tests {
                 .unwrap()
                 .contains("forged-root")
         );
+
+        let malformed_directory = tempfile::tempdir().unwrap();
+        let mut malformed_store = AuthorityStore::open(malformed_directory.path()).unwrap();
+        let malformed_pending = seed_review(&mut malformed_store);
+        let malformed_valid_payload = shared::cfp_lite::canonical_json(&serde_json::json!({
+            "review_id": malformed_pending.review_id,
+            "intent_hash": malformed_pending.proposal.binding.intent.intent_hash,
+            "manifest_hash": malformed_pending.proposal.binding.manifest_hash,
+        }));
+        let mut malformed_document = Automerge::new();
+        {
+            let mut tx = malformed_document.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                &ReviewDoc {
+                    schema_version: 1,
+                    response_items: vec![
+                        response(
+                            1,
+                            "review.defer",
+                            malformed_valid_payload.clone(),
+                            "forged-structural-reviewer",
+                        ),
+                        response(
+                            2,
+                            "review.approve",
+                            malformed_valid_payload,
+                            "forged-structural-reviewer",
+                        ),
+                    ],
+                    acks: Vec::new(),
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+        let (_, response_items) = malformed_document
+            .get(&ROOT, "response_items")
+            .unwrap()
+            .unwrap();
+        let (_, first_response) = malformed_document.get(&response_items, 0).unwrap().unwrap();
+        let mut malformed_tx = malformed_document.transaction();
+        malformed_tx
+            .put(&first_response, "payload_json", 7_u64)
+            .unwrap();
+        malformed_tx.commit();
+
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let repo = tokio_runtime.block_on(async { samod::Repo::build_tokio().load().await });
+        let document = tokio_runtime
+            .block_on(repo.create(malformed_document))
+            .unwrap();
+        let mut malformed_runtime = ReviewRuntime::new(LOCAL_REVIEW_PRINCIPAL_ID);
+        malformed_runtime
+            .process_document(&mut malformed_store, &document, 3_000)
+            .expect("a bindable malformed review must be rejected without poisoning sequence 2");
+        assert_eq!(
+            malformed_store.state().review_ack_cursors[LOCAL_REVIEW_PRINCIPAL_ID]["makepad-host-review:test"],
+            2,
+            "structural poison at sequence 1 must be durably rejected and advance the cursor"
+        );
+        assert_eq!(malformed_store.state().execution_book.ledger.len(), 1);
+        let projected_acks = document.with_document(|document| {
+            autosurgeon::hydrate_prop::<_, Vec<ReviewAck>, _, _>(document, &ROOT, "acks").unwrap()
+        });
+        assert_eq!(projected_acks.len(), 1);
+        assert_eq!(projected_acks[0].through_sequence, 2);
+
+        for poison_kind in [
+            "empty-producer",
+            "oversized-producer",
+            "zero-sequence",
+            "empty-response-id",
+            "oversized-response-id",
+        ] {
+            let poison_directory = tempfile::tempdir().unwrap();
+            let mut poison_store = AuthorityStore::open(poison_directory.path()).unwrap();
+            let poison_pending = seed_review(&mut poison_store);
+            let poison_valid_payload = shared::cfp_lite::canonical_json(&serde_json::json!({
+                "review_id": poison_pending.review_id,
+                "intent_hash": poison_pending.proposal.binding.intent.intent_hash,
+                "manifest_hash": poison_pending.proposal.binding.manifest_hash,
+            }));
+            let mut poison = response(
+                1,
+                "review.defer",
+                poison_valid_payload.clone(),
+                "forged-unbindable-reviewer",
+            );
+            match poison_kind {
+                "empty-producer" => poison.producer_id.clear(),
+                "oversized-producer" => poison.producer_id = "p".repeat(129),
+                "zero-sequence" => poison.producer_sequence = 0,
+                "empty-response-id" => poison.response_id.clear(),
+                "oversized-response-id" => poison.response_id = "r".repeat(129),
+                _ => unreachable!(),
+            }
+            let unrelated_producer = format!("makepad-host-review:unrelated-{poison_kind}");
+            let mut unrelated = response(
+                1,
+                "review.approve",
+                poison_valid_payload,
+                "forged-unrelated-reviewer",
+            );
+            unrelated.producer_id = unrelated_producer.clone();
+
+            let mut poison_document = Automerge::new();
+            {
+                let mut tx = poison_document.transaction();
+                autosurgeon::reconcile(
+                    &mut tx,
+                    &ReviewDoc {
+                        schema_version: 1,
+                        response_items: vec![poison, unrelated],
+                        acks: Vec::new(),
+                    },
+                )
+                .unwrap();
+                tx.commit();
+            }
+            let (_, response_items) = poison_document
+                .get(&ROOT, "response_items")
+                .unwrap()
+                .unwrap();
+            let (_, poison_response) = poison_document.get(&response_items, 0).unwrap().unwrap();
+            let mut poison_tx = poison_document.transaction();
+            poison_tx
+                .put(&poison_response, "payload_json", 7_u64)
+                .unwrap();
+            poison_tx.commit();
+            let poison_doc_handle = tokio_runtime
+                .block_on(repo.create(poison_document))
+                .unwrap();
+            let mut poison_runtime = ReviewRuntime::new(LOCAL_REVIEW_PRINCIPAL_ID);
+            poison_runtime
+                .process_document(&mut poison_store, &poison_doc_handle, 4_000)
+                .unwrap_or_else(|error| {
+                    panic!("{poison_kind} structural poison aborted unrelated review: {error}")
+                });
+            assert_eq!(
+                poison_store.state().review_ack_cursors[LOCAL_REVIEW_PRINCIPAL_ID]
+                    [&unrelated_producer],
+                1,
+                "{poison_kind} structural poison blocked an unrelated producer"
+            );
+            assert_eq!(poison_store.state().execution_book.ledger.len(), 1);
+        }
     }
 
     #[tokio::test]
