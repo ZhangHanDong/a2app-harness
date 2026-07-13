@@ -281,6 +281,7 @@ Commit: `feat(harness): atomically persist typed ingress facts`
 - Modify: `harness/src/main.rs`
 - Modify: `harness/src/ingress.rs`
 - Modify: `harness/src/authority_store.rs`
+- Modify: `harness/tests/integration_smoke.rs` (Task 6 compatibility assertion only: preserve exact legacy defaults while accepting the required projected genesis `AuthorityHead`; the kill/restart expansion remains Task 7)
 
 - [ ] **Step 1: Write projection and durable-delivery REDs**
 
@@ -333,6 +334,12 @@ git diff --check
 ```
 
 The old S4b queue test may be refactored to the new durable semantics, but its >16/no-lag/FIFO evidence must remain. The reviewer must explicitly reject any removal on mpsc enqueue rather than WebSocket write completion.
+
+Because Task 6 now projects the recovered authority head before either port is exposed, the
+pre-existing fixed-port smoke may replace its whole-`AgentDoc::default()` startup assertion with
+an exact legacy-field-default assertion plus an exact generation/log-seq-0 genesis
+`AuthorityHead` assertion. No Task 7 crash/restart, process-spawn, or WAL-inspection behavior is
+authorized in this compatibility edit.
 
 Commit: `feat(harness): recover and deliver authority outbox`
 
