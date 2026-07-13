@@ -1,7 +1,9 @@
 use cfp_lite_core::{
-    ActionRegistry, CapabilityManifest, ExecutionIntent, GateDecision, ParkDecision, Principal,
-    ProtocolError, ProtocolErrorCode, ReviewChain, ReviewEvent, ReviewOutcome, ReviewStatus, Scope,
-    canonical_json, evaluate_gate,
+    ActionRegistry, BoundReviewDecisionV1, BoundReviewProposalV1, CapabilityManifest,
+    EffectiveDecision, ExecutionIntent, GateBindingV1, GateDecision, GateProfile, ParkDecision,
+    PermissionLevel, PersistentReviewChain, PersistentReviewEvent, PersistentReviewOutcome,
+    PolicyDecision, Principal, ProtocolError, ProtocolErrorCode, REVIEW_LIFETIME_MS, ReviewChain,
+    ReviewEvent, ReviewOutcome, ReviewStatus, Scope, canonical_json, evaluate_gate,
 };
 
 fn park(action: &str, payload: serde_json::Value) -> ParkDecision {
@@ -41,6 +43,70 @@ fn pending_chain() -> (ReviewChain, String, String, ExecutionIntent) {
         panic!("expected Proposed outcome");
     };
     (chain, review_id, intent_hash, intent)
+}
+
+fn persistent_binding(source_event_id: &str, message: &str) -> GateBindingV1 {
+    GateBindingV1::try_new(
+        source_event_id,
+        ExecutionIntent::try_new("agent.ask", serde_json::json!({"message": message})).unwrap(),
+        Principal {
+            id: "transport:pi".into(),
+        },
+        Scope {
+            app_id: "app:chat".into(),
+        },
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn local_reviewer() -> Principal {
+    Principal {
+        id: "transport:makepad-host-review".into(),
+    }
+}
+
+fn persistent_proposal(
+    source_event_id: &str,
+    message: &str,
+    proposed_at_ms: u64,
+) -> BoundReviewProposalV1 {
+    BoundReviewProposalV1::try_new(
+        persistent_binding(source_event_id, message),
+        local_reviewer(),
+        proposed_at_ms,
+        proposed_at_ms.checked_add(REVIEW_LIFETIME_MS).unwrap(),
+    )
+    .unwrap()
+}
+
+fn persistent_decision(
+    review_id: &str,
+    reviewer: Principal,
+    app_id: &str,
+    intent_hash: &str,
+    manifest_hash: &str,
+    observed_at_ms: u64,
+) -> BoundReviewDecisionV1 {
+    BoundReviewDecisionV1::try_new(
+        review_id,
+        intent_hash,
+        manifest_hash,
+        reviewer,
+        Scope {
+            app_id: app_id.into(),
+        },
+        observed_at_ms,
+    )
+    .unwrap()
 }
 
 fn assert_failed_transaction(
@@ -652,4 +718,416 @@ fn test_review_chain_replay_is_deterministic() {
     assert_no_nondeterministic_fields(&serde_json::to_value(&second_events).unwrap());
     assert_no_nondeterministic_fields(&serde_json::to_value(&first).unwrap());
     assert_no_nondeterministic_fields(&serde_json::to_value(&second).unwrap());
+}
+
+#[test]
+fn test_persistent_review_chain_binding_snapshot_and_replay() {
+    let proposal = persistent_proposal("event:one", "hello", 1_000);
+    let expected_binding = proposal.binding().to_snapshot();
+    let intent_hash = proposal.binding().intent_hash().to_owned();
+    let manifest_hash = proposal.binding().manifest_hash().to_owned();
+
+    let (pending, proposed) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose { proposal })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id,
+        replaced_review_id,
+    } = proposed
+    else {
+        panic!("expected persistent proposal")
+    };
+    assert_eq!(replaced_review_id, None);
+    assert!(review_id.starts_with("review:"));
+
+    let decision = persistent_decision(
+        &review_id,
+        local_reviewer(),
+        "app:chat",
+        &intent_hash,
+        &manifest_hash,
+        1_001,
+    );
+    let (deferred, outcome) = pending
+        .apply(PersistentReviewEvent::Defer { decision })
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PersistentReviewOutcome::Deferred {
+            review_id: review_id.clone()
+        }
+    );
+
+    let snapshot = deferred.to_snapshot();
+    let restored_a = PersistentReviewChain::try_from_snapshot(snapshot.clone()).unwrap();
+    let restored_b = PersistentReviewChain::try_from_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&restored_a.to_snapshot()).unwrap(),
+        serde_json::to_vec(&restored_b.to_snapshot()).unwrap()
+    );
+    assert_eq!(restored_a.active_review_id(), Some(review_id.as_str()));
+
+    let approve = persistent_decision(
+        &review_id,
+        local_reviewer(),
+        "app:chat",
+        &intent_hash,
+        &manifest_hash,
+        86_400_999,
+    );
+    let (approved_a, outcome_a) = restored_a
+        .apply(PersistentReviewEvent::Approve {
+            decision: approve.clone(),
+        })
+        .unwrap();
+    let (approved_b, outcome_b) = restored_b
+        .apply(PersistentReviewEvent::Approve { decision: approve })
+        .unwrap();
+    assert_eq!(outcome_a, outcome_b);
+    let PersistentReviewOutcome::Approved {
+        review_id: approved_review_id,
+        binding,
+    } = outcome_a
+    else {
+        panic!("expected persistent approval")
+    };
+    assert_eq!(approved_review_id, review_id);
+    assert_eq!(binding.to_snapshot(), expected_binding);
+    assert_eq!(approved_a.to_snapshot(), approved_b.to_snapshot());
+
+    let assert_invalid_snapshot = |mutated, code, field: &str| {
+        let error = PersistentReviewChain::try_from_snapshot(mutated).unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(error.field.as_deref(), Some(field));
+    };
+
+    let mut mutated = snapshot.clone();
+    mutated.schema_version += 1;
+    assert_invalid_snapshot(
+        mutated,
+        ProtocolErrorCode::UnsupportedProtocolVersion,
+        "schema_version",
+    );
+
+    let mut mutated = snapshot.clone();
+    mutated.records[0].review_id =
+        "review:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
+    assert_invalid_snapshot(
+        mutated,
+        ProtocolErrorCode::ReviewBindingMismatch,
+        "review_id",
+    );
+
+    let mut mutated = snapshot.clone();
+    mutated.records[0].proposal.binding.manifest_hash =
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
+    assert_invalid_snapshot(
+        mutated,
+        ProtocolErrorCode::ReviewBindingMismatch,
+        "review_id",
+    );
+
+    let mut mutated = snapshot.clone();
+    mutated.records[0].proposal.expires_at_ms += 1;
+    assert_invalid_snapshot(mutated, ProtocolErrorCode::InvalidField, "expires_at_ms");
+
+    let mut mutated = snapshot.clone();
+    mutated.active_review_id =
+        Some("review:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
+    assert_invalid_snapshot(mutated, ProtocolErrorCode::InvalidField, "active_review_id");
+
+    let mut mutated = snapshot;
+    mutated.next_proposal_seq = u64::MAX;
+    assert_invalid_snapshot(
+        mutated,
+        ProtocolErrorCode::InvalidField,
+        "next_proposal_seq",
+    );
+}
+
+#[test]
+fn test_persistent_review_transition_matrix_and_expiry() {
+    let first = persistent_proposal("event:first", "first", 5_000);
+    let first_intent_hash = first.binding().intent_hash().to_owned();
+    let first_manifest_hash = first.binding().manifest_hash().to_owned();
+    let (pending, proposed) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose { proposal: first })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id: first_review_id,
+        ..
+    } = proposed
+    else {
+        panic!("expected proposal")
+    };
+
+    for (decision, expected_field) in [
+        (
+            persistent_decision(
+                &first_review_id,
+                Principal {
+                    id: "transport:other-reviewer".into(),
+                },
+                "app:chat",
+                &first_intent_hash,
+                &first_manifest_hash,
+                5_001,
+            ),
+            "reviewer_principal_id",
+        ),
+        (
+            persistent_decision(
+                &first_review_id,
+                local_reviewer(),
+                "app:other",
+                &first_intent_hash,
+                &first_manifest_hash,
+                5_001,
+            ),
+            "scope_app_id",
+        ),
+        (
+            persistent_decision(
+                &first_review_id,
+                local_reviewer(),
+                "app:chat",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                &first_manifest_hash,
+                5_001,
+            ),
+            "intent_hash",
+        ),
+        (
+            persistent_decision(
+                &first_review_id,
+                local_reviewer(),
+                "app:chat",
+                &first_intent_hash,
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                5_001,
+            ),
+            "manifest_hash",
+        ),
+    ] {
+        let before = serde_json::to_vec(&pending.to_snapshot()).unwrap();
+        let error = pending
+            .apply(PersistentReviewEvent::Approve { decision })
+            .unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::ReviewBindingMismatch);
+        assert_eq!(error.field.as_deref(), Some(expected_field));
+        assert_eq!(serde_json::to_vec(&pending.to_snapshot()).unwrap(), before);
+    }
+
+    let at_expiry = persistent_decision(
+        &first_review_id,
+        local_reviewer(),
+        "app:chat",
+        &first_intent_hash,
+        &first_manifest_hash,
+        5_000 + REVIEW_LIFETIME_MS,
+    );
+    let error = pending
+        .apply(PersistentReviewEvent::Approve {
+            decision: at_expiry,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::InvalidReviewTransition);
+    assert_eq!(error.field.as_deref(), Some("observed_at_ms"));
+
+    let missing = persistent_decision(
+        "review:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        local_reviewer(),
+        "app:chat",
+        &first_intent_hash,
+        &first_manifest_hash,
+        5_001,
+    );
+    let error = pending
+        .apply(PersistentReviewEvent::Approve { decision: missing })
+        .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::ReviewNotFound);
+    assert_eq!(error.field.as_deref(), Some("review_id"));
+
+    let defer = persistent_decision(
+        &first_review_id,
+        local_reviewer(),
+        "app:chat",
+        &first_intent_hash,
+        &first_manifest_hash,
+        5_001,
+    );
+    let (deferred, _) = pending
+        .apply(PersistentReviewEvent::Defer { decision: defer })
+        .unwrap();
+    let approve = persistent_decision(
+        &first_review_id,
+        local_reviewer(),
+        "app:chat",
+        &first_intent_hash,
+        &first_manifest_hash,
+        5_000 + REVIEW_LIFETIME_MS - 1,
+    );
+    let (approved, outcome) = deferred
+        .apply(PersistentReviewEvent::Approve { decision: approve })
+        .unwrap();
+    assert!(matches!(outcome, PersistentReviewOutcome::Approved { .. }));
+    let terminal_error = approved
+        .apply(PersistentReviewEvent::Reject {
+            decision: persistent_decision(
+                &first_review_id,
+                local_reviewer(),
+                "app:chat",
+                &first_intent_hash,
+                &first_manifest_hash,
+                5_002,
+            ),
+        })
+        .unwrap_err();
+    assert_eq!(
+        terminal_error.code,
+        ProtocolErrorCode::InvalidReviewTransition
+    );
+
+    let reject_proposal = persistent_proposal("event:reject", "reject", 7_000);
+    let reject_intent_hash = reject_proposal.binding().intent_hash().to_owned();
+    let reject_manifest_hash = reject_proposal.binding().manifest_hash().to_owned();
+    let (reject_pending, reject_outcome) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose {
+            proposal: reject_proposal,
+        })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id: reject_review_id,
+        ..
+    } = reject_outcome
+    else {
+        panic!("expected reject proposal")
+    };
+    let reject_decision = persistent_decision(
+        &reject_review_id,
+        local_reviewer(),
+        "app:chat",
+        &reject_intent_hash,
+        &reject_manifest_hash,
+        7_001,
+    );
+    let (rejected, reject_outcome) = reject_pending
+        .apply(PersistentReviewEvent::Reject {
+            decision: reject_decision.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        reject_outcome,
+        PersistentReviewOutcome::Rejected {
+            review_id: reject_review_id.clone()
+        }
+    );
+    assert_eq!(rejected.active_review_id(), None);
+    assert_eq!(
+        rejected
+            .apply(PersistentReviewEvent::Reject {
+                decision: reject_decision
+            })
+            .unwrap_err()
+            .code,
+        ProtocolErrorCode::InvalidReviewTransition
+    );
+
+    let withdraw_proposal = persistent_proposal("event:withdraw", "withdraw", 8_000);
+    let withdraw_intent_hash = withdraw_proposal.binding().intent_hash().to_owned();
+    let withdraw_manifest_hash = withdraw_proposal.binding().manifest_hash().to_owned();
+    let (withdraw_pending, withdraw_outcome) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose {
+            proposal: withdraw_proposal,
+        })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id: withdraw_review_id,
+        ..
+    } = withdraw_outcome
+    else {
+        panic!("expected withdraw proposal")
+    };
+    let withdraw_event = PersistentReviewEvent::Withdraw {
+        review_id: withdraw_review_id.clone(),
+        intent_hash: withdraw_intent_hash,
+        manifest_hash: withdraw_manifest_hash,
+        observed_at_ms: 8_001,
+    };
+    let (withdrawn, withdraw_outcome) = withdraw_pending.apply(withdraw_event.clone()).unwrap();
+    assert_eq!(
+        withdraw_outcome,
+        PersistentReviewOutcome::Withdrawn {
+            review_id: withdraw_review_id.clone()
+        }
+    );
+    assert_eq!(withdrawn.active_review_id(), None);
+    assert_eq!(
+        withdrawn.apply(withdraw_event).unwrap_err().code,
+        ProtocolErrorCode::InvalidReviewTransition
+    );
+
+    let replacement = persistent_proposal("event:second", "second", 6_000);
+    let replacement_intent_hash = replacement.binding().intent_hash().to_owned();
+    let replacement_manifest_hash = replacement.binding().manifest_hash().to_owned();
+    let (replaced, outcome) = pending
+        .apply(PersistentReviewEvent::Propose {
+            proposal: replacement,
+        })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id: second_review_id,
+        replaced_review_id,
+    } = outcome
+    else {
+        panic!("expected replacement proposal")
+    };
+    assert_eq!(
+        replaced_review_id.as_deref(),
+        Some(first_review_id.as_str())
+    );
+    assert_eq!(replaced.records()[0].status(), ReviewStatus::Withdrawn);
+    assert_eq!(replaced.records()[1].status(), ReviewStatus::Pending);
+
+    let before_expiry_error = replaced
+        .apply(PersistentReviewEvent::Expire {
+            review_id: second_review_id.clone(),
+            intent_hash: replacement_intent_hash.clone(),
+            manifest_hash: replacement_manifest_hash.clone(),
+            observed_at_ms: 6_000 + REVIEW_LIFETIME_MS - 1,
+        })
+        .unwrap_err();
+    assert_eq!(
+        before_expiry_error.code,
+        ProtocolErrorCode::InvalidReviewTransition
+    );
+    assert_eq!(before_expiry_error.field.as_deref(), Some("observed_at_ms"));
+
+    let (expired, outcome) = replaced
+        .apply(PersistentReviewEvent::Expire {
+            review_id: second_review_id.clone(),
+            intent_hash: replacement_intent_hash.clone(),
+            manifest_hash: replacement_manifest_hash.clone(),
+            observed_at_ms: 6_000 + REVIEW_LIFETIME_MS,
+        })
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PersistentReviewOutcome::Expired {
+            review_id: second_review_id.clone()
+        }
+    );
+    assert_eq!(expired.active_review_id(), None);
+    assert_eq!(
+        expired
+            .apply(PersistentReviewEvent::Expire {
+                review_id: second_review_id,
+                intent_hash: replacement_intent_hash,
+                manifest_hash: replacement_manifest_hash,
+                observed_at_ms: 6_000 + REVIEW_LIFETIME_MS,
+            })
+            .unwrap_err()
+            .code,
+        ProtocolErrorCode::InvalidReviewTransition
+    );
 }

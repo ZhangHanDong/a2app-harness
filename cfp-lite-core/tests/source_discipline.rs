@@ -2063,6 +2063,21 @@ fn test_gate_review_sources_exclude_side_effect_apis() {
     );
 
     let sources = production_sources();
+    let review_source = sources
+        .iter()
+        .find(|unit| unit.path == Path::new("review.rs"))
+        .expect("review.rs must be part of the production source closure");
+    for required_symbol in [
+        "BoundReviewProposalV1",
+        "PersistentReviewChain",
+        "PersistentReviewEvent",
+        "REVIEW_LIFETIME_MS",
+    ] {
+        assert!(
+            review_source.source.contains(required_symbol),
+            "persistent review boundary must keep {required_symbol} in the scanned pure module"
+        );
+    }
     assert_eq!(
         scan_source_set(&sources),
         Vec::<String>::new(),
