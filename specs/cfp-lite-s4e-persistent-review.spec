@@ -15,6 +15,7 @@ ReviewResponseInbox 接收 Makepad Host 决定。ReviewProjection 仍是可删�
 - `cfp-lite-core` 必须继续只依赖 serde、serde_json、blake3；review reducer 不得读取 I/O、时钟、随机、samod、tokio、WebSocket 或 Makepad API
 - 现有 `ReviewChain` 必须是 approve/reject/defer/withdraw/expire 的唯一转移状态机；Harness 不得复制第二套 review 状态机
 - 持久 review 必须绑定完整 validated GateBinding、source event ID、canonical intent hash、command transport principal、Harness-bound reviewer principal、app scope、manifest content hash、proposal sequence 与 expiry
+- enforce Park GateBinding 必须保留 manifest 选定的 post-review executor/retry，但在 approve 前仍不可执行；合法 Approved 只能派生保留原绑定字段并携带 review authorization ID 的 `ReviewedDispatch`
 - review lifetime 固定为 `86_400_000` 毫秒；Harness 提供 authoritative proposed/observed time，wire `created_at` 不是 expiry authority
 - review ID 必须使用 domain-separated canonical BLAKE3 且覆盖所有绑定字段（含 expected reviewer 与 proposal time）；绑定、reviewer 或 manifest 变化必须得到不同 ID
 - ReviewChain 保持一个 active Pending/Deferred slot；新 Park 必须在同一提交中 Withdraw 旧 active review 并移除旧 parked binding
@@ -55,14 +56,17 @@ ReviewResponseInbox 接收 Makepad Host 决定。ReviewProjection 仍是可删�
 ### 允许修改
 - cfp-lite-core/src/lib.rs
 - cfp-lite-core/src/review.rs
+- cfp-lite-core/src/execution.rs
 - cfp-lite-core/src/event.rs
 - cfp-lite-core/tests/review_contract.rs
+- cfp-lite-core/tests/execution_contract.rs
 - cfp-lite-core/tests/runtime_event_contract.rs
 - cfp-lite-core/tests/source_discipline.rs
 - shared/src/lib.rs
 - shared/tests/review_doc_contract.rs
 - shared/tests/execution_projection_contract.rs
 - harness/src/authority_store.rs
+- harness/src/capability.rs
 - harness/src/review.rs
 - harness/src/main.rs
 - harness/tests/integration_smoke.rs
@@ -95,7 +99,7 @@ ReviewResponseInbox 接收 Makepad Host 决定。ReviewProjection 仍是可删�
   Targets: PersistentReviewChain opaque reducer and versioned snapshot
   假设 一个完整 GateBinding、authoritative proposal time 与 24 小时 expiry
   当 Propose、Defer、Approve 后做 snapshot round-trip并独立重放两次，再逐字段篡改 binding、hash、manifest、sequence、expiry、active slot
-  那么合法链、review ID 与 outcome bytes 两次完全相同，Approved 返回原 GateBinding
+  那么合法链、review ID 与 outcome bytes 两次完全相同，Approved 返回原 GateBinding且只能派生同 source/intent/execution ID 的 ReviewedDispatch
   并且每个篡改返回稳定 code/field、原链逐字节不变且无 unchecked public constructor/Deserialize
 
 场景: review reducer 精确拒绝越权过期与非法转移

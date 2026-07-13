@@ -65,6 +65,16 @@ Harness:
 - `PersistentReviewOutcome::Approved` returns the original validated
   `GateBindingV1`; no wire payload can substitute a different intent.
 
+An enforced `Park` binding also retains the executor/retry route selected from
+the activated capability manifest, although it remains non-executable. After a
+valid Approved outcome, `GateBindingV1::authorize_review` derives a
+`ReviewedDispatch` binding carrying that review ID. It preserves the original
+source, intent, command principal, scope, manifest, profile, permission, and
+stable execution ID. `ExecutionBook` accepts `ReviewedDispatch` as executable;
+it still rejects the original Park binding. This avoids falsely rewriting a
+RequiresConfirmation policy as AutoExecutable and makes the review
+authorization explicit in the durable outbox snapshot.
+
 The core remains free of I/O, clock reads, randomness, tokio, samod, WebSocket,
 and Makepad. Harness supplies millisecond time at the adapter boundary. The
 compiled review lifetime is exactly 24 hours (`86_400_000` ms); an expiry must
@@ -124,8 +134,8 @@ An accepted review response is processed in one fenced WAL candidate:
 
 - Approve validates reviewer scope, review ID, intent hash, manifest hash,
   active status, and expiry; then appends `review.approved` and the unique
-  `ExecutionRequested`, removes the parked binding, and enqueues the durable
-  execution.
+  `ExecutionRequested`, derives the review-authorized binding, removes the
+  parked binding, and enqueues the durable execution.
 - Reject appends `review.rejected` and removes the parked binding.
 - Defer appends `review.deferred`, keeps the binding parked, and creates no
   execution.

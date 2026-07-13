@@ -99,6 +99,39 @@ git add cfp-lite-core/src/review.rs cfp-lite-core/src/lib.rs cfp-lite-core/tests
 git commit -m "feat(core): bind persistent review subjects"
 ```
 
+### Task 1b: Explicit review-authorized execution binding
+
+**Files:**
+- Modify: `cfp-lite-core/src/execution.rs`
+- Modify: `cfp-lite-core/tests/execution_contract.rs`
+- Modify: `cfp-lite-core/tests/review_contract.rs`
+- Modify: `harness/src/capability.rs`
+
+**Interfaces:**
+- Consumes: enforce Park binding, its retained capability executor/retry route, and a validated Approved review ID.
+- Produces: `EffectiveDecision::ReviewedDispatch`, `GateBindingV1::authorize_review`, a durable review authorization ID, and an executable binding with the unchanged stable execution ID.
+
+- [ ] **Step 1: Write the failing Park authorization test**
+
+Add `test_review_approved_binding_is_the_only_executable_park_derivation`. Require the original Park binding to retain executor/retry but remain rejected by `ExecutionBook::Request`; derive `ReviewedDispatch` with a valid review ID; require every original identity/policy field and stable execution ID to remain unchanged; require request/snapshot restore to pass; reject invalid review IDs, authorization of non-Park bindings, and forged snapshot authorization combinations.
+
+- [ ] **Step 2: Verify RED then implement the explicit authorization state**
+
+Advance the execution snapshot schema once. Add `EffectiveDecision::ReviewedDispatch` and `review_authorization_id: Option<String>` to the binding snapshot. Direct gate construction always has no authorization. `authorize_review` is valid only on enforced Park with a well-formed review ID and retained non-query executor/retry. Treat ReviewedDispatch as executable in ExecutionBook while preserving `PolicyDecision::Park`, `PermissionLevel::RequiresConfirmation`, `GateProfile::Enforce`, and `compatibility_override=false`.
+
+- [ ] **Step 3: Retain the post-review route at the capability gate**
+
+For enforce Park, use the registered action spec's executor/retry; for an unknown compatibility action use the existing PiAgent/AmbiguousExternalEffect fallback. Refuse remains route-free. Update capability matrix tests and require no pre-approval execution request.
+
+- [ ] **Step 4: Verify and commit Task 1b**
+
+Run focused execution/review/capability selectors plus the complete core suite, then commit:
+
+```bash
+git add cfp-lite-core/src/execution.rs cfp-lite-core/tests/execution_contract.rs cfp-lite-core/tests/review_contract.rs harness/src/capability.rs
+git commit -m "feat(core): authorize reviewed execution bindings"
+```
+
 ### Task 2: Review RuntimeEvents and deterministic projection
 
 **Files:**
