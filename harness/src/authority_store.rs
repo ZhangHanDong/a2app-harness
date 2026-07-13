@@ -1409,8 +1409,18 @@ impl AuthorityStore {
     }
 
     #[cfg(test)]
-    fn test_io_trace(&self) -> &[&'static str] {
+    pub(crate) fn test_io_trace(&self) -> &[&'static str] {
         &self.io_trace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clear_io_trace(&mut self) {
+        self.io_trace.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_record_execution_enqueue_attempt(&mut self) {
+        self.trace("execution_enqueue_attempt");
     }
 
     #[cfg(test)]

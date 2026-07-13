@@ -16,6 +16,7 @@ use shared::{AgentDoc, IngressDoc};
 
 mod authority_store;
 mod capability;
+mod execution;
 mod ingress;
 
 // ── Ports ────────────────────────────────────────────────────────────────
