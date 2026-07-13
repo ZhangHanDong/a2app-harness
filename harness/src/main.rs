@@ -1389,24 +1389,6 @@ fn decision_name(decision: shared::cfp_lite::EffectiveDecision) -> &'static str 
     }
 }
 
-fn send_gate_status(
-    bridge: &BridgeState,
-    binding: &GateBindingV1,
-    execution_id: Option<String>,
-    code: Option<&str>,
-) {
-    let message = HarnessToPiMsg::GateStatus {
-        source_event_id: binding.source_event_id().to_owned(),
-        execution_id,
-        action: binding.intent().action().to_owned(),
-        decision: decision_name(binding.effective_decision()).to_owned(),
-        code: code.map(str::to_owned),
-    };
-    if let Ok(json) = serde_json::to_string(&message) {
-        let _ = bridge.pi_tx.send(json);
-    }
-}
-
 fn broadcast_authority_events_since(bridge: &BridgeState, after_log_seq: u64) {
     use shared::cfp_lite::RuntimeEventBodyV2;
 
@@ -1518,26 +1500,12 @@ fn accept_command(
 ) -> Result<CommandAdmission, RuntimeError> {
     let plan = bridge.capability_runtime.plan(command.clone())?;
     match plan {
-        capability::GatePlan::RejectBeforeAuthority { .. } => {
-            let source_event_id = command.source_event_id;
-            let message = HarnessToPiMsg::GateStatus {
-                source_event_id,
-                execution_id: None,
-                action: command.intent.action().to_owned(),
-                decision: "refuse".into(),
-                code: Some("invalid_command".into()),
-            };
-            if let Ok(json) = serde_json::to_string(&message) {
-                let _ = bridge.pi_tx.send(json);
-            }
-            Ok(CommandAdmission::Rejected)
-        }
+        capability::GatePlan::RejectBeforeAuthority { .. } => Ok(CommandAdmission::Rejected),
         capability::GatePlan::ObserveCompatibility { binding } => {
             let execution_id =
                 stable_execution_id(binding.source_event_id(), binding.intent_hash())
                     .map_err(|_| RuntimeError::InvalidCommand("observe execution identity"))?;
             let work = execution::execution_work(execution_id, binding.to_snapshot())?;
-            send_gate_status(bridge, &binding, None, None);
             Ok(CommandAdmission::Observe { work })
         }
         capability::GatePlan::Persist {
@@ -2704,6 +2672,37 @@ fn schedule_execution(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
     });
 }
 
+fn complete_execution_and_publish(
+    bridge: &mut BridgeState,
+    completion: execution::ExecutionCompletion,
+) -> Result<(bool, bool), execution::ExecutionRuntimeError> {
+    let before_log_seq = bridge
+        .authority_delivery
+        .store()
+        .state()
+        .projection
+        .head_log_seq;
+    let committed = {
+        let BridgeState {
+            execution_runtime,
+            authority_delivery,
+            ..
+        } = bridge;
+        execution_runtime.complete(authority_delivery.store_mut(), completion)?
+    };
+    let projection_failed = if committed {
+        // Keep the commit cursor, its exact new log tail, and the projection in
+        // one bridge-lock critical section. Otherwise a concurrent commit can
+        // be included in both broadcasters and surface duplicate/out-of-order
+        // authority status messages.
+        broadcast_authority_events_since(bridge, before_log_seq);
+        !project_authority_views(bridge)
+    } else {
+        false
+    };
+    Ok((committed, projection_failed))
+}
+
 async fn run_execution_worker(
     bridge: Arc<tokio::sync::Mutex<BridgeState>>,
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
@@ -2720,36 +2719,12 @@ async fn run_execution_worker(
             (execution_succeeded, false)
         } else {
             loop {
-                let (committed, before_log_seq) = {
+                let completion_result = {
                     let mut bridge = bridge.lock().await;
-                    let before_log_seq = bridge
-                        .authority_delivery
-                        .store()
-                        .state()
-                        .projection
-                        .head_log_seq;
-                    let BridgeState {
-                        execution_runtime,
-                        authority_delivery,
-                        ..
-                    } = &mut *bridge;
-                    (
-                        execution_runtime
-                            .complete(authority_delivery.store_mut(), completion.clone()),
-                        before_log_seq,
-                    )
+                    complete_execution_and_publish(&mut bridge, completion.clone())
                 };
-                match committed {
-                    Ok(committed) => {
-                        let projection_failed = if committed {
-                            let mut bridge = bridge.lock().await;
-                            broadcast_authority_events_since(&bridge, before_log_seq);
-                            !project_authority_views(&mut bridge)
-                        } else {
-                            false
-                        };
-                        break (committed, projection_failed);
-                    }
+                match completion_result {
+                    Ok(result) => break result,
                     Err(error) => {
                         eprintln!(
                             "[harness] terminal execution commit failed; retrying without re-execution: {error}"
@@ -4317,6 +4292,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pre_authority_outcomes_emit_no_authoritative_gate_status() {
+        let (_directory, enforce_bridge, _receiver) = enforce_test_bridge().await;
+        let mut enforce_status = enforce_bridge.lock().await.pi_tx.subscribe();
+        let before_generation = enforce_bridge
+            .lock()
+            .await
+            .authority_delivery
+            .store()
+            .state()
+            .generation;
+        let rejected = {
+            let mut bridge = enforce_bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:pre-authority-reject",
+                    "app:reject",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.launch",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        assert!(matches!(rejected, CommandAdmission::Rejected));
+        assert_eq!(
+            enforce_bridge
+                .lock()
+                .await
+                .authority_delivery
+                .store()
+                .state()
+                .generation,
+            before_generation
+        );
+        assert!(
+            enforce_status.try_recv().is_err(),
+            "a rejection without a durable fact cannot emit gate_status"
+        );
+
+        let observe_directory = tempfile::tempdir().unwrap();
+        let observe_store =
+            authority_store::AuthorityStore::open(observe_directory.path()).unwrap();
+        let observe_capability =
+            capability::CapabilityRuntime::from_parts("observe", capability::BUILTIN_MANIFEST_JSON)
+                .unwrap();
+        let observe_ingress = ingress::IngressRuntime::with_capability(
+            "transport:makepad-host:observe-status",
+            false,
+            observe_capability,
+        );
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (observe_bridge, _receiver) = test_bridge_profile(
+            runtime_doc,
+            ingress_doc,
+            observe_ingress,
+            AuthorityDeliveryRuntime::new(observe_store),
+            "observe",
+        );
+        let mut observe_status = observe_bridge.lock().await.pi_tx.subscribe();
+        let before_generation = observe_bridge
+            .lock()
+            .await
+            .authority_delivery
+            .store()
+            .state()
+            .generation;
+        let observed = {
+            let mut bridge = observe_bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:observe-diagnostic",
+                    "app:observe",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.clear",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        assert!(matches!(observed, CommandAdmission::Observe { .. }));
+        assert_eq!(
+            observe_bridge
+                .lock()
+                .await
+                .authority_delivery
+                .store()
+                .state()
+                .generation,
+            before_generation
+        );
+        assert!(
+            observe_status.try_recv().is_err(),
+            "an Observe diagnostic without a durable fact cannot emit gate_status"
+        );
+    }
+
+    #[tokio::test]
     async fn test_enforce_permissions_cannot_dispatch_parked_or_refused_actions() {
         let source = include_str!("main.rs");
         let coordinator = source
@@ -4721,6 +4797,132 @@ mod tests {
         assert_eq!(
             effect.await.unwrap().result,
             Err(execution::ExecutionFailure::new("PiActionRejected"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_terminal_commit_and_concurrent_gate_publish_each_log_tail_once() {
+        let (_directory, bridge, mut execution_rx) = enforce_test_bridge().await;
+        let first = {
+            let mut bridge = bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:status-race-first",
+                    "app:status-race",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.clear",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        dispatch_admission(bridge.clone(), first).await;
+        let work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .expect("the first execution must be scheduled")
+            .unwrap();
+        let execution_id = work_identity(&work).unwrap().0;
+        let (execution_epoch, before_log_seq, mut status_rx) = {
+            let bridge = bridge.lock().await;
+            (
+                bridge.execution_runtime.in_flight().unwrap().1,
+                bridge
+                    .authority_delivery
+                    .store()
+                    .state()
+                    .projection
+                    .head_log_seq,
+                bridge.pi_tx.subscribe(),
+            )
+        };
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let terminal_bridge = bridge.clone();
+        let terminal_barrier = barrier.clone();
+        let terminal_execution_id = execution_id.clone();
+        let terminal = tokio::spawn(async move {
+            terminal_barrier.wait().await;
+            let mut bridge = terminal_bridge.lock().await;
+            let result = complete_execution_and_publish(
+                &mut bridge,
+                execution::ExecutionCompletion {
+                    execution_id: terminal_execution_id,
+                    epoch: execution_epoch,
+                    result: Ok(None),
+                },
+            )
+            .unwrap();
+            assert_eq!(result, (true, false));
+        });
+        let gate_bridge = bridge.clone();
+        let gate_barrier = barrier.clone();
+        let gate = tokio::spawn(async move {
+            gate_barrier.wait().await;
+            let admission = {
+                let mut bridge = gate_bridge.lock().await;
+                accept_command(
+                    &mut bridge,
+                    test_command_intent(
+                        "pi:status-race-gate",
+                        "app:status-race",
+                        capability::PI_LOOPBACK_PRINCIPAL,
+                        "fs.write",
+                        serde_json::json!({}),
+                    ),
+                )
+                .unwrap()
+            };
+            assert!(matches!(admission, CommandAdmission::Refused { .. }));
+        });
+        barrier.wait().await;
+        terminal.await.unwrap();
+        gate.await.unwrap();
+
+        let mut delivered = Vec::new();
+        while let Ok(message) = status_rx.try_recv() {
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            match value["type"].as_str() {
+                Some("gate_status") => delivered.push((
+                    "gate_status".to_owned(),
+                    value["action"].as_str().unwrap().to_owned(),
+                )),
+                Some("execution_status") => delivered.push((
+                    "execution_status".to_owned(),
+                    value["state"].as_str().unwrap().to_owned(),
+                )),
+                _ => {}
+            }
+        }
+        assert_eq!(delivered.len(), 2, "each committed status is sent once");
+
+        let durable_order = {
+            let bridge = bridge.lock().await;
+            bridge
+                .authority_delivery
+                .store()
+                .state()
+                .runtime_events
+                .iter()
+                .filter(|event| event.log_seq > before_log_seq)
+                .filter_map(|event| match &event.body {
+                    shared::cfp_lite::RuntimeEventBodyV2::CapabilityEvaluated(fact)
+                        if fact.source_event_id == "pi:status-race-gate" =>
+                    {
+                        Some(("gate_status".to_owned(), fact.action.clone()))
+                    }
+                    shared::cfp_lite::RuntimeEventBodyV2::ExecutionResultObserved(fact)
+                        if fact.execution_id == execution_id =>
+                    {
+                        Some(("execution_status".to_owned(), "result_observed".to_owned()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            delivered, durable_order,
+            "visible status order must equal the committed RuntimeEvent order"
         );
     }
 
