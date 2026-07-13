@@ -45,10 +45,136 @@ fn accepted(raw: RawIngressItem, principal: Principal) -> AcceptedIngress {
 }
 
 fn rejected(raw: RawIngressItem) -> cfp_lite_core::IngressRejection {
-    match accept_ingress(principal(), raw).unwrap() {
-        IngressAcceptance::Accepted(_) => panic!("expected rejected ingress"),
-        IngressAcceptance::Rejected(rejection) => rejection,
+    let transport_principal = principal();
+    let stream_key = cfp_lite_core::IngressStreamKey {
+        principal_id: transport_principal.id.clone(),
+        producer_id: raw.producer_id.clone(),
+    };
+    let producer_id = raw.producer_id.clone();
+    let producer_sequence = raw.producer_sequence;
+    let ingress_id = raw.ingress_id.clone();
+    let payload_json = raw.payload_json.clone();
+    let transition = plan_ingress(
+        &IngressState::default(),
+        transport_principal.clone(),
+        raw.clone(),
+    )
+    .expect("non-routing validation failures must be terminally bound");
+
+    let rejection = match transition.outcomes.as_slice() {
+        [
+            IngressOutcome::Rejected {
+                stream_key: actual_stream_key,
+                producer_sequence: actual_sequence,
+                ingress_id: actual_ingress_id,
+                ack_cursor_after,
+                code,
+                field,
+            },
+        ] => {
+            assert_eq!(actual_stream_key, &stream_key);
+            assert_eq!(*actual_sequence, producer_sequence);
+            assert_eq!(actual_ingress_id, &ingress_id);
+            assert_eq!(*ack_cursor_after, 1);
+            cfp_lite_core::IngressRejection {
+                code: *code,
+                field: field.clone(),
+            }
+        }
+        outcomes => panic!("expected one exact terminal rejection, got {outcomes:?}"),
+    };
+    assert!(transition.accepted_batch.is_empty());
+    assert_eq!(
+        transition
+            .next_state
+            .ack_cursor(&transport_principal, &raw.producer_id),
+        1
+    );
+
+    let state_bytes = serde_json::to_vec(&transition.next_state).unwrap();
+    let state_json = String::from_utf8(state_bytes.clone()).unwrap();
+    let encoded_payload = serde_json::to_string(&payload_json).unwrap();
+    let escaped_payload = &encoded_payload[1..encoded_payload.len() - 1];
+    assert!(
+        !state_json.contains(escaped_payload),
+        "rejected state persisted raw payload bytes"
+    );
+    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+        fn assert_payload_strings_absent(state_json: &str, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::String(value) if !value.is_empty() => assert!(
+                    !state_json.contains(value),
+                    "rejected state persisted payload content"
+                ),
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        assert_payload_strings_absent(state_json, value);
+                    }
+                }
+                serde_json::Value::Object(values) => {
+                    for value in values.values() {
+                        assert_payload_strings_absent(state_json, value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_payload_strings_absent(&state_json, &payload);
     }
+
+    let replay = plan_ingress(&transition.next_state, transport_principal.clone(), raw)
+        .expect("exact replay of a terminal rejection must be classified");
+    assert_eq!(
+        replay.outcomes,
+        vec![IngressOutcome::Duplicate {
+            stream_key,
+            producer_sequence,
+            ingress_id,
+            ack_cursor_after: 1,
+        }]
+    );
+    assert!(replay.accepted_batch.is_empty());
+    assert_eq!(serde_json::to_vec(&replay.next_state).unwrap(), state_bytes);
+    assert_eq!(
+        replay
+            .next_state
+            .ack_cursor(&transport_principal, &producer_id),
+        1
+    );
+
+    rejection
+}
+
+fn assert_routing_header_error(
+    raw: RawIngressItem,
+    transport_principal: Principal,
+    expected_field: &str,
+) {
+    let mut baseline = raw_item();
+    baseline.producer_id = "baseline-producer".into();
+    baseline.ingress_id = "baseline-ingress".into();
+    let baseline_principal = Principal {
+        id: "transport:baseline".into(),
+    };
+    let baseline_transition = plan_ingress(
+        &IngressState::default(),
+        baseline_principal.clone(),
+        baseline,
+    )
+    .expect("baseline ingress must be accepted");
+    assert_eq!(
+        baseline_transition
+            .next_state
+            .ack_cursor(&baseline_principal, "baseline-producer"),
+        1
+    );
+    let baseline_state = baseline_transition.next_state;
+    let before = serde_json::to_vec(&baseline_state).unwrap();
+
+    let error = plan_ingress(&baseline_state, transport_principal, raw).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::InvalidField);
+    assert_eq!(error.field.as_deref(), Some(expected_field));
+    assert_eq!(serde_json::to_vec(&baseline_state).unwrap(), before);
 }
 
 fn utf8_at_limit(limit: usize) -> String {
@@ -73,6 +199,8 @@ struct RecordingSink {
     fail: bool,
     attempted_sequences: Vec<Vec<u64>>,
     committed_sequences: Vec<Vec<u64>>,
+    attempted_batches: Vec<Vec<AcceptedIngress>>,
+    committed_batches: Vec<Vec<AcceptedIngress>>,
     attempted_batch_bytes: Vec<Vec<u8>>,
     committed_batch_bytes: Vec<Vec<u8>>,
 }
@@ -85,11 +213,13 @@ impl EventSink<&'static str> for RecordingSink {
             .collect::<Vec<_>>();
         let bytes = serde_json::to_vec(batch).unwrap();
         self.attempted_sequences.push(sequences.clone());
+        self.attempted_batches.push(batch.to_vec());
         self.attempted_batch_bytes.push(bytes.clone());
         if self.fail {
             return Err("sink failed");
         }
         self.committed_sequences.push(sequences);
+        self.committed_batches.push(batch.to_vec());
         self.committed_batch_bytes.push(bytes);
         Ok(())
     }
@@ -564,7 +694,46 @@ fn test_ingress_replay_is_deterministic() {
 #[test]
 fn test_ingress_accepts_with_transport_principal() {
     let transport_principal = principal();
-    let accepted = accepted(raw_item(), transport_principal.clone());
+    let raw = raw_item();
+    let expected_batch = vec![accepted(raw.clone(), transport_principal.clone())];
+    let expected_batch_bytes = serde_json::to_vec(&expected_batch).unwrap();
+    let mut processor = IngressProcessor::new(RecordingSink::default());
+
+    let outcomes = processor
+        .process(transport_principal.clone(), raw)
+        .expect("first principal-bound delivery must succeed");
+    assert_eq!(
+        outcomes,
+        vec![IngressOutcome::Accepted {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+        }]
+    );
+    assert_eq!(
+        processor
+            .state()
+            .ack_cursor(&transport_principal, "makepad-host"),
+        1
+    );
+    assert_eq!(processor.sink().attempted_sequences, vec![vec![1]]);
+    assert_eq!(processor.sink().committed_sequences, vec![vec![1]]);
+    assert_eq!(
+        processor.sink().attempted_batches,
+        vec![expected_batch.clone()]
+    );
+    assert_eq!(processor.sink().committed_batches, vec![expected_batch]);
+    assert_eq!(
+        processor.sink().attempted_batch_bytes,
+        vec![expected_batch_bytes.clone()]
+    );
+    assert_eq!(
+        processor.sink().committed_batch_bytes,
+        vec![expected_batch_bytes]
+    );
+
+    let accepted = &processor.sink().committed_batches[0][0];
 
     assert_eq!(accepted.principal(), &transport_principal);
     assert_eq!(accepted.stream_key().principal_id, transport_principal.id);
@@ -696,9 +865,7 @@ fn test_ingress_limits_and_action_grammar() {
             principal(),
         ),
     ] {
-        let error = accept_ingress(transport_principal, raw).unwrap_err();
-        assert_eq!(error.code, ProtocolErrorCode::InvalidField);
-        assert_eq!(error.field.as_deref(), Some(field));
+        assert_routing_header_error(raw, transport_principal, field);
     }
 
     for (field, raw) in [

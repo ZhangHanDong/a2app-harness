@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use syn::buffer::{Cursor, TokenBuffer};
 use syn::ext::IdentExt;
@@ -1119,8 +1120,64 @@ fn production_sources() -> Vec<SourceUnit> {
     sources
 }
 
+fn core_production_dependency_names() -> BTreeSet<String> {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .output()
+        .expect("cargo metadata must be executable");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata must return JSON");
+    let package = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata packages must be an array")
+        .iter()
+        .find(|package| package["name"] == "cfp-lite-core")
+        .expect("cargo metadata must contain the cfp-lite-core package");
+
+    package["dependencies"]
+        .as_array()
+        .expect("package dependencies must be an array")
+        .iter()
+        .filter(|dependency| match dependency.get("kind") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(kind)) => kind == "normal",
+            _ => false,
+        })
+        .map(|dependency| {
+            dependency["name"]
+                .as_str()
+                .expect("dependency name must be a string")
+                .to_owned()
+        })
+        .collect()
+}
+
 #[test]
 fn test_ingress_module_preserves_core_purity() {
+    assert_eq!(
+        core_production_dependency_names(),
+        BTreeSet::from([
+            "blake3".to_owned(),
+            "serde".to_owned(),
+            "serde_json".to_owned(),
+        ]),
+        "cfp-lite-core production dependencies must remain exactly allowlisted"
+    );
+
     let production = production_sources();
     assert!(
         production
