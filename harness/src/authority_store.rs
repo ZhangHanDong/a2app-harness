@@ -11,14 +11,14 @@ use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    ExecutionLedgerEntry, ExecutionOutboxItem, IngressOutcome, IngressState,
-    IngressStateSnapshotV1, IngressTerminalFact, Principal, ProtocolError, RUNTIME_REDUCER_VERSION,
-    RawIngressItem, RuntimeEvent, RuntimeEventBodyV1, RuntimeProjection,
-    RuntimeProjectionSnapshotV1, canonical_json, plan_ingress,
+    ExecutionBook, ExecutionBookSnapshotV1, IngressOutcome, IngressState, IngressStateSnapshotV1,
+    IngressTerminalFact, Principal, ProtocolError, RUNTIME_REDUCER_VERSION, RawIngressItem,
+    RuntimeEvent, RuntimeEventBodyV2, RuntimeProjection, RuntimeProjectionSnapshotV2,
+    canonical_json, plan_ingress,
 };
 use uuid::Uuid;
 
-const AUTHORITY_SCHEMA_VERSION: u32 = 1;
+const AUTHORITY_SCHEMA_VERSION: u32 = 2;
 const AUTHORITY_LOCK_FILE: &str = "authority.lock";
 const AUTHORITY_WAL_FILE: &str = "authority.wal";
 const AUTHORITY_SNAPSHOT_FILE: &str = "authority.snapshot";
@@ -143,17 +143,6 @@ enum PiOutboxOp {
     Remove { delivery_id: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum ExecutionLedgerOp {
-    Upsert(ExecutionLedgerEntry),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum ExecutionOutboxOp {
-    Enqueue(ExecutionOutboxItem),
-    Remove { execution_id: String },
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AuthorityState {
     pub(crate) store_id: String,
@@ -163,9 +152,8 @@ pub(crate) struct AuthorityState {
     pub(crate) event_index: BTreeMap<String, u64>,
     pub(crate) ack_cursors: BTreeMap<String, BTreeMap<String, u64>>,
     pub(crate) pi_outbox: Vec<PiOutboxEntry>,
-    pub(crate) execution_ledger: BTreeMap<String, ExecutionLedgerEntry>,
-    pub(crate) execution_outbox: Vec<ExecutionOutboxItem>,
-    pub(crate) projection: RuntimeProjectionSnapshotV1,
+    pub(crate) execution_book: ExecutionBookSnapshotV1,
+    pub(crate) projection: RuntimeProjectionSnapshotV2,
 }
 
 impl AuthorityState {
@@ -178,8 +166,7 @@ impl AuthorityState {
             event_index: BTreeMap::new(),
             ack_cursors: BTreeMap::new(),
             pi_outbox: Vec::new(),
-            execution_ledger: BTreeMap::new(),
-            execution_outbox: Vec::new(),
+            execution_book: ExecutionBook::new().to_snapshot(),
             projection: RuntimeProjection::default().to_snapshot(),
         }
     }
@@ -190,7 +177,7 @@ impl AuthorityState {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct AuthorityCommitV1 {
+struct AuthorityCommitV2 {
     schema_version: u32,
     reducer_version: u32,
     store_id: String,
@@ -203,10 +190,9 @@ struct AuthorityCommitV1 {
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
     pi_outbox_ops: Vec<PiOutboxOp>,
-    execution_ledger_ops: Vec<ExecutionLedgerOp>,
-    execution_outbox_ops: Vec<ExecutionOutboxOp>,
+    execution_book_after: ExecutionBookSnapshotV1,
     head_log_seq: u64,
-    projection_after: RuntimeProjectionSnapshotV1,
+    projection_after: RuntimeProjectionSnapshotV2,
 }
 
 #[derive(Clone, Debug)]
@@ -215,12 +201,11 @@ struct AuthorityCommitCandidate {
     appended_events: Vec<RuntimeEvent>,
     durable_ack_cursors_after: BTreeMap<String, BTreeMap<String, u64>>,
     pi_outbox_ops: Vec<PiOutboxOp>,
-    execution_ledger_ops: Vec<ExecutionLedgerOp>,
-    execution_outbox_ops: Vec<ExecutionOutboxOp>,
+    execution_book_after: ExecutionBookSnapshotV1,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct AuthoritySnapshotV1 {
+struct AuthoritySnapshotV2 {
     schema_version: u32,
     reducer_version: u32,
     store_id: String,
@@ -234,7 +219,7 @@ struct AuthoritySnapshotV1 {
 
 #[derive(Debug)]
 struct ParsedFrame {
-    commit: AuthorityCommitV1,
+    commit: AuthorityCommitV2,
     commit_hash: String,
     end_offset: u64,
 }
@@ -381,7 +366,7 @@ impl AuthorityStore {
                 #[cfg(test)]
                 semantic_replay_generations: Vec::new(),
             };
-            let commit = AuthorityCommitV1 {
+            let commit = AuthorityCommitV2 {
                 schema_version: AUTHORITY_SCHEMA_VERSION,
                 reducer_version: RUNTIME_REDUCER_VERSION,
                 store_id,
@@ -394,8 +379,7 @@ impl AuthorityStore {
                 appended_events: Vec::new(),
                 durable_ack_cursors_after: BTreeMap::new(),
                 pi_outbox_ops: Vec::new(),
-                execution_ledger_ops: Vec::new(),
-                execution_outbox_ops: Vec::new(),
+                execution_book_after: state.execution_book.clone(),
                 head_log_seq: 0,
                 projection_after: state.projection.clone(),
             };
@@ -584,8 +568,7 @@ impl AuthorityStore {
             ingress_state_after,
             appended_events,
             pi_outbox_ops,
-            execution_ledger_ops: Vec::new(),
-            execution_outbox_ops: Vec::new(),
+            execution_book_after: self.state.execution_book.clone(),
         };
         let appended_event_ids = candidate
             .appended_events
@@ -639,8 +622,7 @@ impl AuthorityStore {
                 pi_outbox_ops: vec![PiOutboxOp::Remove {
                     delivery_id: delivery_id.to_owned(),
                 }],
-                execution_ledger_ops: Vec::new(),
-                execution_outbox_ops: Vec::new(),
+                execution_book_after: self.state.execution_book.clone(),
             },
         )
     }
@@ -667,12 +649,18 @@ impl AuthorityStore {
                 "candidate ack cursors do not match ingress state",
             ));
         }
-        if !candidate.execution_ledger_ops.is_empty() || !candidate.execution_outbox_ops.is_empty()
-        {
+        ExecutionBook::try_from_snapshot(candidate.execution_book_after.clone()).map_err(|_| {
+            AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                Some("candidate.execution_book_after"),
+                "candidate execution-book snapshot is invalid",
+            )
+        })?;
+        if candidate.execution_book_after != self.state.execution_book {
             return Err(AuthorityStoreError::new(
                 AuthorityStoreErrorCode::InvalidCandidate,
-                Some("candidate.execution_ops"),
-                "execution mutations remain inert until S4d",
+                Some("candidate.execution_book_after"),
+                "execution mutations remain inert in the V2 foundation",
             ));
         }
 
@@ -706,18 +694,7 @@ impl AuthorityStore {
                 error.message,
             )
         })?;
-        apply_execution_ops(
-            &mut next,
-            &candidate.execution_ledger_ops,
-            &candidate.execution_outbox_ops,
-        )
-        .map_err(|error| {
-            AuthorityStoreError::new(
-                AuthorityStoreErrorCode::InvalidCandidate,
-                error.field,
-                error.message,
-            )
-        })?;
+        next.execution_book = candidate.execution_book_after.clone();
 
         if next == self.state {
             return Err(AuthorityStoreError::new(
@@ -743,7 +720,7 @@ impl AuthorityStore {
                 )
             })?;
 
-        let commit = AuthorityCommitV1 {
+        let commit = AuthorityCommitV2 {
             schema_version: AUTHORITY_SCHEMA_VERSION,
             reducer_version: RUNTIME_REDUCER_VERSION,
             store_id: self.state.store_id.clone(),
@@ -756,8 +733,7 @@ impl AuthorityStore {
             appended_events: candidate.appended_events,
             durable_ack_cursors_after: candidate.durable_ack_cursors_after,
             pi_outbox_ops: candidate.pi_outbox_ops,
-            execution_ledger_ops: candidate.execution_ledger_ops,
-            execution_outbox_ops: candidate.execution_outbox_ops,
+            execution_book_after: candidate.execution_book_after,
             head_log_seq: next.head_log_seq(),
             projection_after: next.projection.clone(),
         };
@@ -779,7 +755,7 @@ impl AuthorityStore {
 
     fn checkpoint(&mut self, fence: &WriterFence) -> Result<(), AuthorityStoreError> {
         self.validate_fence(fence)?;
-        let mut snapshot = AuthoritySnapshotV1 {
+        let mut snapshot = AuthoritySnapshotV2 {
             schema_version: AUTHORITY_SCHEMA_VERSION,
             reducer_version: RUNTIME_REDUCER_VERSION,
             store_id: self.state.store_id.clone(),
@@ -832,7 +808,7 @@ impl AuthorityStore {
 
     fn append_frame(
         &mut self,
-        commit: &AuthorityCommitV1,
+        commit: &AuthorityCommitV2,
     ) -> Result<(String, u64), AuthorityStoreError> {
         #[cfg(test)]
         if self.take_io_fault(TestIoFault::Encode) {
@@ -1081,7 +1057,7 @@ fn hash_serialized<T: Serialize>(value: &T) -> Result<String, AuthorityStoreErro
         .to_string())
 }
 
-fn snapshot_checksum(snapshot: &AuthoritySnapshotV1) -> Result<String, AuthorityStoreError> {
+fn snapshot_checksum(snapshot: &AuthoritySnapshotV2) -> Result<String, AuthorityStoreError> {
     let mut value = serde_json::to_value(snapshot).map_err(|error| {
         AuthorityStoreError::new(
             AuthorityStoreErrorCode::InvalidCandidate,
@@ -1113,6 +1089,57 @@ fn decode_canonical<T: DeserializeOwned + Serialize>(
         ));
     }
     Ok(decoded)
+}
+
+fn validate_persisted_versions(
+    payload: &[u8],
+    corrupt_code: AuthorityStoreErrorCode,
+    payload_field: &'static str,
+    schema_field: &'static str,
+    reducer_field: &'static str,
+) -> Result<(), AuthorityStoreError> {
+    let value: serde_json::Value = serde_json::from_slice(payload).map_err(|_| {
+        AuthorityStoreError::new(
+            corrupt_code,
+            Some(payload_field),
+            "persisted authority envelope is not valid JSON",
+        )
+    })?;
+    let schema_version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            AuthorityStoreError::new(
+                corrupt_code,
+                Some(schema_field),
+                "persisted authority schema version is missing or invalid",
+            )
+        })?;
+    if schema_version != u64::from(AUTHORITY_SCHEMA_VERSION) {
+        return Err(AuthorityStoreError::new(
+            AuthorityStoreErrorCode::UnsupportedVersion,
+            Some(schema_field),
+            "unsupported authority schema version",
+        ));
+    }
+    let reducer_version = value
+        .get("reducer_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            AuthorityStoreError::new(
+                corrupt_code,
+                Some(reducer_field),
+                "persisted runtime reducer version is missing or invalid",
+            )
+        })?;
+    if reducer_version != u64::from(RUNTIME_REDUCER_VERSION) {
+        return Err(AuthorityStoreError::new(
+            AuthorityStoreErrorCode::UnsupportedVersion,
+            Some(reducer_field),
+            "unsupported runtime reducer version",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_and_repair_wal(wal: &mut File) -> Result<Vec<ParsedFrame>, AuthorityStoreError> {
@@ -1180,7 +1207,14 @@ fn parse_and_repair_wal(wal: &mut File) -> Result<Vec<ParsedFrame>, AuthoritySto
                 "WAL payload checksum mismatch",
             ));
         }
-        let commit: AuthorityCommitV1 = decode_canonical(
+        validate_persisted_versions(
+            payload,
+            AuthorityStoreErrorCode::CorruptWal,
+            "frame.payload",
+            "commit.schema_version",
+            "commit.reducer_version",
+        )?;
+        let commit: AuthorityCommitV2 = decode_canonical(
             payload,
             AuthorityStoreErrorCode::CorruptWal,
             "frame.payload",
@@ -1227,7 +1261,15 @@ fn contains_complete_frame_with_mismatched_length(remaining: &[u8]) -> bool {
             let payload = &remaining[payload_start..checksum_start];
             let checksum = &remaining[checksum_start..marker_start];
             checksum == blake3::hash(payload).as_bytes()
-                && decode_canonical::<AuthorityCommitV1>(
+                && validate_persisted_versions(
+                    payload,
+                    AuthorityStoreErrorCode::CorruptWal,
+                    "frame.payload",
+                    "commit.schema_version",
+                    "commit.reducer_version",
+                )
+                .is_ok()
+                && decode_canonical::<AuthorityCommitV2>(
                     payload,
                     AuthorityStoreErrorCode::CorruptWal,
                     "frame.payload",
@@ -1239,6 +1281,8 @@ fn contains_complete_frame_with_mismatched_length(remaining: &[u8]) -> bool {
 fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreError> {
     let genesis = &frames[0];
     validate_commit_header(&genesis.commit)?;
+    ExecutionBook::try_from_snapshot(genesis.commit.execution_book_after.clone())
+        .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
     validate_exact_genesis(&genesis.commit)?;
     let store_id = genesis.commit.store_id.as_str();
     let mut validated_projection = RuntimeProjection::default();
@@ -1247,6 +1291,7 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
     let mut previous_state_hash = genesis.commit.state_hash_after.clone();
     let mut previous_ingress = genesis.commit.ingress_state_after.clone();
     let mut previous_acks = genesis.commit.durable_ack_cursors_after.clone();
+    let mut previous_execution_book = genesis.commit.execution_book_after.clone();
     let mut previous_projection = genesis.commit.projection_after.clone();
 
     for (index, frame) in frames.iter().enumerate() {
@@ -1281,12 +1326,12 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
                 "ack cursor projection mismatch",
             ));
         }
-        if !frame.commit.execution_ledger_ops.is_empty()
-            || !frame.commit.execution_outbox_ops.is_empty()
-        {
+        ExecutionBook::try_from_snapshot(frame.commit.execution_book_after.clone())
+            .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
+        if index > 0 && frame.commit.execution_book_after != previous_execution_book {
             return Err(corrupt_wal(
-                "commit.execution_ops",
-                "execution mutations remain inert until S4d",
+                "commit.execution_book_after",
+                "execution mutations remain inert in the V2 foundation",
             ));
         }
 
@@ -1322,6 +1367,7 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         previous_state_hash = frame.commit.state_hash_after.clone();
         previous_ingress = frame.commit.ingress_state_after.clone();
         previous_acks = frame.commit.durable_ack_cursors_after.clone();
+        previous_execution_book = frame.commit.execution_book_after.clone();
         previous_projection = frame.commit.projection_after.clone();
     }
     Ok(())
@@ -1375,7 +1421,7 @@ fn valid_persisted_hash(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn validate_exact_genesis(commit: &AuthorityCommitV1) -> Result<(), AuthorityStoreError> {
+fn validate_exact_genesis(commit: &AuthorityCommitV2) -> Result<(), AuthorityStoreError> {
     let expected = AuthorityState::empty(commit.store_id.clone());
     if commit.generation != 0
         || commit.previous_commit_hash != GENESIS_PREVIOUS_HASH
@@ -1385,8 +1431,7 @@ fn validate_exact_genesis(commit: &AuthorityCommitV1) -> Result<(), AuthoritySto
         || !commit.appended_events.is_empty()
         || !commit.durable_ack_cursors_after.is_empty()
         || !commit.pi_outbox_ops.is_empty()
-        || !commit.execution_ledger_ops.is_empty()
-        || !commit.execution_outbox_ops.is_empty()
+        || commit.execution_book_after != expected.execution_book
         || commit.head_log_seq != 0
         || commit.projection_after != expected.projection
     {
@@ -1398,7 +1443,7 @@ fn validate_exact_genesis(commit: &AuthorityCommitV1) -> Result<(), AuthoritySto
     Ok(())
 }
 
-fn validate_commit_header(commit: &AuthorityCommitV1) -> Result<(), AuthorityStoreError> {
+fn validate_commit_header(commit: &AuthorityCommitV2) -> Result<(), AuthorityStoreError> {
     if commit.schema_version != AUTHORITY_SCHEMA_VERSION {
         return Err(AuthorityStoreError::new(
             AuthorityStoreErrorCode::UnsupportedVersion,
@@ -1427,7 +1472,7 @@ fn apply_commit(
     previous: Option<&AuthorityState>,
     base: &AuthorityState,
     base_projection: &RuntimeProjection,
-    commit: &AuthorityCommitV1,
+    commit: &AuthorityCommitV2,
 ) -> Result<(AuthorityState, RuntimeProjection), AuthorityStoreError> {
     let mut next = base.clone();
     next.store_id = commit.store_id.clone();
@@ -1466,11 +1511,15 @@ fn apply_commit(
     next.projection = projection.to_snapshot();
 
     apply_pi_outbox_ops(&mut next, &commit.pi_outbox_ops)?;
-    apply_execution_ops(
-        &mut next,
-        &commit.execution_ledger_ops,
-        &commit.execution_outbox_ops,
-    )?;
+    ExecutionBook::try_from_snapshot(commit.execution_book_after.clone())
+        .map_err(|_| corrupt_wal("commit.execution_book_after", "invalid execution book"))?;
+    if previous.is_some() && commit.execution_book_after != base.execution_book {
+        return Err(corrupt_wal(
+            "commit.execution_book_after",
+            "execution mutations remain inert in the V2 foundation",
+        ));
+    }
+    next.execution_book = commit.execution_book_after.clone();
     if hash_serialized(&next)? != commit.state_hash_after {
         return Err(corrupt_wal(
             "commit.state_hash_after",
@@ -1545,7 +1594,7 @@ fn validate_pi_outbox_entry(
             "Pi outbox runtime event is missing",
         ));
     };
-    let RuntimeEventBodyV1::InteractionProposed(proposed) = &event.body else {
+    let RuntimeEventBodyV2::InteractionProposed(proposed) = &event.body else {
         return Err(corrupt_wal(
             "commit.pi_outbox",
             "Pi outbox may reference only interaction.proposed",
@@ -1611,47 +1660,6 @@ fn validate_pi_outbox_entry(
     Ok(())
 }
 
-fn apply_execution_ops(
-    state: &mut AuthorityState,
-    ledger_ops: &[ExecutionLedgerOp],
-    outbox_ops: &[ExecutionOutboxOp],
-) -> Result<(), AuthorityStoreError> {
-    if !ledger_ops.is_empty() || !outbox_ops.is_empty() {
-        return Err(corrupt_wal(
-            "commit.execution_ops",
-            "execution mutations remain inert until S4d",
-        ));
-    }
-    for operation in ledger_ops {
-        match operation {
-            ExecutionLedgerOp::Upsert(entry) => {
-                state
-                    .execution_ledger
-                    .insert(entry.execution_id.clone(), entry.clone());
-            }
-        }
-    }
-    for operation in outbox_ops {
-        match operation {
-            ExecutionOutboxOp::Enqueue(item) => state.execution_outbox.push(item.clone()),
-            ExecutionOutboxOp::Remove { execution_id } => {
-                let Some(index) = state
-                    .execution_outbox
-                    .iter()
-                    .position(|item| item.execution_id == *execution_id)
-                else {
-                    return Err(corrupt_wal(
-                        "commit.execution_outbox",
-                        "missing execution outbox item",
-                    ));
-                };
-                state.execution_outbox.remove(index);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn ack_cursors_from_ingress(
     snapshot: &IngressStateSnapshotV1,
 ) -> BTreeMap<String, BTreeMap<String, u64>> {
@@ -1680,7 +1688,14 @@ fn load_validated_snapshot(
     }
     let bytes =
         fs::read(&path).map_err(|error| AuthorityStoreError::io("authority.snapshot", error))?;
-    let snapshot: AuthoritySnapshotV1 = decode_canonical(
+    validate_persisted_versions(
+        &bytes,
+        AuthorityStoreErrorCode::CorruptSnapshot,
+        "snapshot.json",
+        "snapshot.schema_version",
+        "snapshot.reducer_version",
+    )?;
+    let snapshot: AuthoritySnapshotV2 = decode_canonical(
         &bytes,
         AuthorityStoreErrorCode::CorruptSnapshot,
         "snapshot.json",
@@ -1689,7 +1704,7 @@ fn load_validated_snapshot(
 }
 
 fn validate_snapshot(
-    snapshot: AuthoritySnapshotV1,
+    snapshot: AuthoritySnapshotV2,
     frames: &[ParsedFrame],
 ) -> Result<ValidatedSnapshot, AuthorityStoreError> {
     if snapshot.schema_version != AUTHORITY_SCHEMA_VERSION
@@ -1727,6 +1742,7 @@ fn validate_snapshot(
         || snapshot.head_commit_hash != frame.commit_hash
         || snapshot.state.ingress_state != frame.commit.ingress_state_after
         || snapshot.state.ack_cursors != frame.commit.durable_ack_cursors_after
+        || snapshot.state.execution_book != frame.commit.execution_book_after
         || snapshot.state.projection != frame.commit.projection_after
         || hash_serialized(&snapshot.state)? != frame.commit.state_hash_after
     {
@@ -1807,12 +1823,12 @@ fn validate_authority_state(
             "snapshot projection mismatch",
         ));
     }
-    if !state.execution_ledger.is_empty() || !state.execution_outbox.is_empty() {
-        return Err(corrupt_snapshot(
-            "snapshot.execution_state",
-            "execution state remains inert until S4d",
-        ));
-    }
+    ExecutionBook::try_from_snapshot(state.execution_book.clone()).map_err(|_| {
+        corrupt_snapshot(
+            "snapshot.execution_book",
+            "snapshot execution book is invalid",
+        )
+    })?;
     let mut delivery_ids = std::collections::BTreeSet::new();
     for entry in &state.pi_outbox {
         if !delivery_ids.insert(entry.delivery_id.as_str()) {
@@ -1938,8 +1954,7 @@ mod tests {
                 event_id: event.event_id.clone(),
                 body,
             })],
-            execution_ledger_ops: Vec::new(),
-            execution_outbox_ops: Vec::new(),
+            execution_book_after: state.execution_book.clone(),
         }
     }
 
@@ -1958,7 +1973,7 @@ mod tests {
         copy
     }
 
-    fn encode_frame(commit: &AuthorityCommitV1) -> Vec<u8> {
+    fn encode_frame(commit: &AuthorityCommitV2) -> Vec<u8> {
         let payload = canonical_json_bytes(commit).unwrap();
         let mut frame = Vec::new();
         frame.extend_from_slice(WAL_MAGIC);
@@ -1969,7 +1984,7 @@ mod tests {
         frame
     }
 
-    fn decoded_commits(bytes: &[u8]) -> Vec<AuthorityCommitV1> {
+    fn decoded_commits(bytes: &[u8]) -> Vec<AuthorityCommitV2> {
         let mut cursor = 0;
         let mut commits = Vec::new();
         while cursor < bytes.len() {
@@ -1988,7 +2003,7 @@ mod tests {
     fn rewrite_wal_commit(
         directory: &Path,
         index: usize,
-        mutate: impl FnOnce(&mut AuthorityCommitV1),
+        mutate: impl FnOnce(&mut AuthorityCommitV2),
     ) {
         let path = directory.join(AUTHORITY_WAL_FILE);
         let mut commits = decoded_commits(&fs::read(&path).unwrap());
@@ -1997,7 +2012,7 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    fn write_snapshot(directory: &Path, snapshot: &AuthoritySnapshotV1) {
+    fn write_snapshot(directory: &Path, snapshot: &AuthoritySnapshotV2) {
         fs::write(
             directory.join(AUTHORITY_SNAPSHOT_FILE),
             canonical_json_bytes(snapshot).unwrap(),
@@ -2005,8 +2020,106 @@ mod tests {
         .unwrap();
     }
 
-    fn recompute_snapshot_checksum(snapshot: &mut AuthoritySnapshotV1) {
+    fn recompute_snapshot_checksum(snapshot: &mut AuthoritySnapshotV2) {
         snapshot.checksum = snapshot_checksum(snapshot).unwrap();
+    }
+
+    fn decode_single_wal_value(directory: &Path) -> serde_json::Value {
+        let bytes = fs::read(directory.join(AUTHORITY_WAL_FILE)).unwrap();
+        assert_eq!(&bytes[..WAL_MAGIC.len()], WAL_MAGIC);
+        let payload_len = u64::from_le_bytes(
+            bytes[WAL_MAGIC.len()..WAL_MAGIC.len() + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let payload_start = WAL_MAGIC.len() + 8;
+        let payload_end = payload_start + payload_len;
+        assert_eq!(payload_end + 32 + WAL_COMMIT_MARKER.len(), bytes.len());
+        serde_json::from_slice(&bytes[payload_start..payload_end]).unwrap()
+    }
+
+    fn write_single_wal_value(directory: &Path, commit: &serde_json::Value) {
+        let payload = canonical_json(commit).into_bytes();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(WAL_MAGIC);
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+        bytes.extend_from_slice(WAL_COMMIT_MARKER);
+        fs::write(directory.join(AUTHORITY_WAL_FILE), bytes).unwrap();
+    }
+
+    #[test]
+    fn test_authority_store_v2_foundation_rejects_legacy_and_invalid_execution_snapshot() {
+        let legacy_directory = tempfile::tempdir().unwrap();
+        drop(AuthorityStore::open(legacy_directory.path()).unwrap());
+        let mut legacy = decode_single_wal_value(legacy_directory.path());
+        assert_eq!(legacy["schema_version"], 2);
+        assert_eq!(legacy["reducer_version"], 2);
+        assert!(legacy.get("execution_book_after").is_some());
+        assert!(legacy.get("execution_ledger_ops").is_none());
+        assert!(legacy.get("execution_outbox_ops").is_none());
+        legacy["schema_version"] = serde_json::json!(1);
+        legacy["reducer_version"] = serde_json::json!(1);
+        write_single_wal_value(legacy_directory.path(), &legacy);
+        let legacy_before = fs::read(legacy_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        let legacy_error = AuthorityStore::open(legacy_directory.path()).unwrap_err();
+        assert_eq!(
+            legacy_error.code(),
+            AuthorityStoreErrorCode::UnsupportedVersion
+        );
+        assert_eq!(
+            fs::read(legacy_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            legacy_before,
+            "opening a legacy store must not rewrite or truncate its WAL"
+        );
+
+        let legacy_reducer_directory = tempfile::tempdir().unwrap();
+        drop(AuthorityStore::open(legacy_reducer_directory.path()).unwrap());
+        let mut legacy_reducer = decode_single_wal_value(legacy_reducer_directory.path());
+        assert_eq!(legacy_reducer["schema_version"], 2);
+        assert_eq!(legacy_reducer["reducer_version"], 2);
+        legacy_reducer["reducer_version"] = serde_json::json!(1);
+        write_single_wal_value(legacy_reducer_directory.path(), &legacy_reducer);
+        let legacy_reducer_before =
+            fs::read(legacy_reducer_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        let legacy_reducer_error =
+            AuthorityStore::open(legacy_reducer_directory.path()).unwrap_err();
+        assert_eq!(
+            legacy_reducer_error.code(),
+            AuthorityStoreErrorCode::UnsupportedVersion
+        );
+        assert_eq!(
+            fs::read(legacy_reducer_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            legacy_reducer_before,
+            "opening a reducer-V1 store must not rewrite or truncate its WAL"
+        );
+
+        let invalid_directory = tempfile::tempdir().unwrap();
+        drop(AuthorityStore::open(invalid_directory.path()).unwrap());
+        let mut invalid = decode_single_wal_value(invalid_directory.path());
+        let raw_value = "raw-invalid-execution-value-must-stay-redacted";
+        invalid["execution_book_after"]["ledger"] = serde_json::json!([{
+            "schema_version": 1,
+            "execution_id": raw_value,
+            "source_event_id": "source:invalid",
+            "intent_hash": "a".repeat(64),
+            "state": "Requested",
+            "executor_kind": "RuntimeMutation",
+            "retry_class": "ReplaySafe",
+            "result_ref": null,
+            "code": null,
+        }]);
+        write_single_wal_value(invalid_directory.path(), &invalid);
+
+        let invalid_error = AuthorityStore::open(invalid_directory.path()).unwrap_err();
+        assert_eq!(invalid_error.code(), AuthorityStoreErrorCode::CorruptWal);
+        assert!(
+            !invalid_error.to_string().contains(raw_value),
+            "execution snapshot failures must not expose raw persisted values"
+        );
     }
 
     #[test]
@@ -2024,7 +2137,7 @@ mod tests {
         let payload_start = WAL_MAGIC.len() + 8;
         let payload_end = payload_start + payload_len;
         let payload = &bytes[payload_start..payload_end];
-        let decoded: AuthorityCommitV1 = serde_json::from_slice(payload).unwrap();
+        let decoded: AuthorityCommitV2 = serde_json::from_slice(payload).unwrap();
         assert_eq!(canonical_json_bytes(&decoded).unwrap(), payload);
         assert_eq!(
             &bytes[payload_end..payload_end + 32],
@@ -2173,7 +2286,7 @@ mod tests {
         let first = next_candidate(store.state(), 1);
         store.commit_candidate(&store.fence(), first).unwrap();
         store.checkpoint(&store.fence()).unwrap();
-        let snapshot_after_one: AuthoritySnapshotV1 = serde_json::from_slice(
+        let snapshot_after_one: AuthoritySnapshotV2 = serde_json::from_slice(
             &fs::read(directory.path().join(AUTHORITY_SNAPSHOT_FILE)).unwrap(),
         )
         .unwrap();
@@ -2212,7 +2325,7 @@ mod tests {
         );
         drop(recovered);
 
-        let wal_mutations: Vec<Box<dyn Fn(&mut AuthorityCommitV1)>> = vec![
+        let wal_mutations: Vec<Box<dyn Fn(&mut AuthorityCommitV2)>> = vec![
             Box::new(|commit| commit.previous_commit_hash = "f".repeat(64)),
             Box::new(|commit| commit.generation += 7),
             Box::new(|commit| commit.head_log_seq += 1),
@@ -2248,7 +2361,7 @@ mod tests {
             assert_eq!(fs::read(&wal_path).unwrap(), bytes);
         }
 
-        let mut snapshot_mutations: Vec<Box<dyn Fn(&mut AuthoritySnapshotV1)>> = vec![
+        let mut snapshot_mutations: Vec<Box<dyn Fn(&mut AuthoritySnapshotV2)>> = vec![
             Box::new(|snapshot| snapshot.reducer_version += 1),
             Box::new(|snapshot| snapshot.generation += 1),
             Box::new(|snapshot| snapshot.head_log_seq += 1),
@@ -2400,8 +2513,7 @@ mod tests {
             appended_events: Vec::new(),
             durable_ack_cursors_after: writer_a.state().ack_cursors.clone(),
             pi_outbox_ops: Vec::new(),
-            execution_ledger_ops: Vec::new(),
-            execution_outbox_ops: Vec::new(),
+            execution_book_after: writer_a.state().execution_book.clone(),
         };
         assert_eq!(
             writer_a
@@ -2413,15 +2525,7 @@ mod tests {
         assert_eq!(fs::read(&wal_path).unwrap(), committed_bytes);
 
         let mut forbidden_execution = next_candidate(writer_a.state(), 2);
-        forbidden_execution
-            .execution_ledger_ops
-            .push(ExecutionLedgerOp::Upsert(ExecutionLedgerEntry {
-                execution_id: "execution-1".into(),
-                source_event_id: "event-2".into(),
-                intent_hash: "a".repeat(64),
-                state: shared::cfp_lite::ExecutionState::Requested,
-                result_ref: None,
-            }));
+        forbidden_execution.execution_book_after.schema_version += 1;
         assert_eq!(
             writer_a
                 .commit_candidate(&writer_a.fence(), forbidden_execution)
@@ -2429,8 +2533,8 @@ mod tests {
                 .code(),
             AuthorityStoreErrorCode::InvalidCandidate
         );
-        assert!(writer_a.state().execution_ledger.is_empty());
-        assert!(writer_a.state().execution_outbox.is_empty());
+        assert!(writer_a.state().execution_book.ledger.is_empty());
+        assert!(writer_a.state().execution_book.outbox.is_empty());
         assert_eq!(fs::read(&wal_path).unwrap(), committed_bytes);
 
         let next = next_candidate(writer_a.state(), 2);
@@ -2605,8 +2709,8 @@ mod tests {
                 .any(|window| window == rejected_secret.as_bytes()),
             "terminal rejection must persist only redacted facts"
         );
-        assert!(store.state().execution_ledger.is_empty());
-        assert!(store.state().execution_outbox.is_empty());
+        assert!(store.state().execution_book.ledger.is_empty());
+        assert!(store.state().execution_book.outbox.is_empty());
 
         let generation = store.state().generation;
         let log_seq = store.state().head_log_seq();
