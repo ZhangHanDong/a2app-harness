@@ -58,6 +58,8 @@ The initial action families are:
 - dangerous filesystem/process actions are registered `Forbidden`; actions outside the registry are refused as unknown.
 - streaming deltas remain an explicitly non-authoritative display transport: they are size-bounded and correlated with an already accepted response stream, but are neither permanent RuntimeEvents nor independent executable actions.
 
+Commands without an app field still receive an explicit scope: `runtime.get_doc` uses the reserved `runtime` scope and `harness.exit` uses `harness`; all other commands use their validated `app_id`. A missing or empty scope is never inferred from RuntimeDoc. Pi messages without a `command_id` receive a connection-local source ID of `pi:<connection_epoch>:<sequence>`; that compatibility identity is persisted before execution but is not promised to survive a reconnect.
+
 The concrete manifest may use exact rules rather than wildcards where payload schema or retry classification differs. `ReadOnly` does not mean “trusted”; it selects an executor proven not to mutate external state. `AutoExecutable` still requires an action-specific schema, principal/app scope, resource bounds and retry classification.
 
 ## Profiles and compatibility

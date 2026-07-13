@@ -48,6 +48,7 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
 - Harness新模块为 `harness/src/capability.rs` 与 `harness/src/execution.rs`；前者唯一拥有manifest/profile/adapters/GateCoordinator，后者唯一拥有executor registry、FIFO/in-flight/completion与recovery policy
 - built-in manifest路径固定为 `harness/capability-manifest-v1.json`，`include_str!`读取；manifest_version固定 `harness-capabilities/1`，hash使用core canonical JSON+BLAKE3小写64hex
 - Pi transport principal固定绑定本地loopback adapter class而非消息字段；Host typed principal继续使用S4b/S4c host channel identity；legacy RuntimeDoc前缀使用低信任 `transport:legacy-runtime-doc`，不宣称用户身份或OS认证
+- 无app字段的`runtime.get_doc`固定Scope为`runtime`，`harness.exit`固定Scope为`harness`；其他命令使用已验证app_id。旧Pi消息缺command_id时source ID精确为`pi:<connection_epoch>:<sequence>`且只承诺连接内稳定
 - source fact与派生event ID使用domain-separated canonical BLAKE3；execution_id固定为 `execution:` + BLAKE3(`cfp-lite/execution-id/v1`, source_event_id, intent_hash)，manifest re-gate不改变它
 - GateDecision persistence区分policy decision与effective decision；shadow的Park/Refuse对应policy decision保持原值、effective decision为CompatibilityDispatch且 `enforced=false`
 - `agent.ask`/`agent.session.init`与interactive debug为AmbiguousExternalEffect；RuntimeDoc set/query、launch/clear/response投影为ReplaySafe。harness.exit使用commit-before-control的ReplaySafe control executor并不得在restart重复退出
