@@ -1494,16 +1494,10 @@ fn persisted_gate_plan(
     plan: GatePlan,
 ) -> Result<(GateBindingV1, GateDisposition), AuthorityStoreError> {
     match plan {
-        GatePlan::ObserveCompatibility { binding } => {
-            let disposition = match binding.effective_decision() {
-                EffectiveDecision::Query => GateDisposition::Query,
-                EffectiveDecision::Dispatch => GateDisposition::Dispatch,
-                EffectiveDecision::CompatibilityDispatch => GateDisposition::DispatchCompatibility,
-                EffectiveDecision::Park => GateDisposition::Park,
-                EffectiveDecision::Refuse => GateDisposition::Refuse,
-            };
-            Ok((binding, disposition))
-        }
+        GatePlan::ObserveCompatibility { .. } => Err(invalid_candidate(
+            "gate.plan",
+            "observe plans must not persist authority facts",
+        )),
         GatePlan::Persist {
             binding,
             disposition,
@@ -2206,19 +2200,30 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
                 "derived authority indexes mismatch",
             ));
         }
-        if index > 0
-            && previous_profile_watermark == Some(GateProfile::Enforce)
-            && (frame.commit.profile_watermark_after != Some(GateProfile::Enforce)
-                || frame
+        if index > 0 {
+            if let Some(previous_watermark) = previous_profile_watermark
+                && frame
+                    .commit
+                    .profile_watermark_after
+                    .is_none_or(|next| profile_rank(next) < profile_rank(previous_watermark))
+            {
+                return Err(corrupt_wal(
+                    "commit.profile_watermark_after",
+                    "profile watermark regressed",
+                ));
+            }
+            if previous_profile_watermark == Some(GateProfile::Enforce)
+                && frame
                     .commit
                     .policy_activation_after
                     .as_ref()
-                    .is_some_and(|activation| activation.profile != GateProfile::Enforce))
-        {
-            return Err(corrupt_wal(
-                "commit.profile_watermark_after",
-                "enforce watermark was downgraded",
-            ));
+                    .is_none_or(|activation| activation.profile != GateProfile::Enforce)
+            {
+                return Err(corrupt_wal(
+                    "commit.policy_activation_after",
+                    "active profile is invalid after enforce watermark",
+                ));
+            }
         }
 
         validated_projection = validated_projection
@@ -2442,18 +2447,28 @@ fn apply_commit(
             "derived authority indexes mismatch",
         ));
     }
-    if previous.is_some()
-        && base.profile_watermark == Some(GateProfile::Enforce)
-        && (commit.profile_watermark_after != Some(GateProfile::Enforce)
-            || commit
+    if previous.is_some() {
+        if let Some(previous_watermark) = base.profile_watermark
+            && commit
+                .profile_watermark_after
+                .is_none_or(|next| profile_rank(next) < profile_rank(previous_watermark))
+        {
+            return Err(corrupt_wal(
+                "commit.profile_watermark_after",
+                "profile watermark regressed",
+            ));
+        }
+        if base.profile_watermark == Some(GateProfile::Enforce)
+            && commit
                 .policy_activation_after
                 .as_ref()
-                .is_some_and(|activation| activation.profile != GateProfile::Enforce))
-    {
-        return Err(corrupt_wal(
-            "commit.profile_watermark_after",
-            "enforce watermark was downgraded",
-        ));
+                .is_none_or(|activation| activation.profile != GateProfile::Enforce)
+        {
+            return Err(corrupt_wal(
+                "commit.policy_activation_after",
+                "active profile is invalid after enforce watermark",
+            ));
+        }
     }
     next.policy_activation = commit.policy_activation_after.clone();
     next.profile_watermark = commit.profile_watermark_after;
@@ -2550,7 +2565,6 @@ fn validate_pi_outbox_entry(
         ));
     };
     match (&entry.execution_id, &entry.source_event_id) {
-        (None, None) => {}
         (Some(execution_id), Some(source_event_id)) => {
             if state.source_execution_index.get(source_event_id) != Some(execution_id) {
                 return Err(corrupt_wal(
@@ -2589,7 +2603,7 @@ fn validate_pi_outbox_entry(
         _ => {
             return Err(corrupt_wal(
                 "commit.pi_outbox.execution_id",
-                "Pi outbox execution and source bindings must be paired",
+                "Pi outbox execution and source bindings are required",
             ));
         }
     }
@@ -2798,6 +2812,78 @@ fn validate_snapshot(
     })
 }
 
+fn validate_active_execution_authority_facts(
+    state: &AuthorityState,
+) -> Result<(), AuthorityStoreError> {
+    for item in &state.execution_book.outbox {
+        let binding = GateBindingV1::try_from_snapshot(item.binding.clone()).map_err(|_| {
+            corrupt_snapshot(
+                "snapshot.execution_facts",
+                "active execution binding is invalid",
+            )
+        })?;
+        let source_event_id = binding.source_event_id();
+        let command = state
+            .projection
+            .commands
+            .get(source_event_id)
+            .ok_or_else(|| {
+                corrupt_snapshot(
+                    "snapshot.execution_facts",
+                    "active execution command facts are missing",
+                )
+            })?;
+        let gate = state.projection.gates.get(source_event_id).ok_or_else(|| {
+            corrupt_snapshot(
+                "snapshot.execution_facts",
+                "active execution gate facts are missing",
+            )
+        })?;
+        let ledger = state
+            .execution_book
+            .ledger
+            .iter()
+            .find(|entry| entry.execution_id == item.execution_id)
+            .ok_or_else(|| {
+                corrupt_snapshot(
+                    "snapshot.execution_facts",
+                    "active execution ledger facts are missing",
+                )
+            })?;
+
+        if command.source_event_id != source_event_id
+            || command.action != binding.intent().action()
+            || command.payload_hash != binding.intent().payload_hash()
+            || command.intent_hash != binding.intent_hash()
+            || command.principal_id != binding.principal().id
+            || command.scope_app_id != binding.scope().app_id
+            || gate.source_event_id != source_event_id
+            || gate.action != binding.intent().action()
+            || gate.intent_hash != binding.intent_hash()
+            || gate.principal_id != binding.principal().id
+            || gate.scope_app_id != binding.scope().app_id
+            || gate.manifest_hash != binding.manifest_hash()
+            || gate.profile != binding.profile()
+            || gate.permission != binding.permission()
+            || gate.policy_decision != binding.policy_decision()
+            || gate.effective_decision != binding.effective_decision()
+            || gate.enforced != binding.enforced()
+            || gate.compatibility_override != binding.compatibility_override()
+            || ledger.execution_id != item.execution_id
+            || ledger.source_event_id != source_event_id
+            || ledger.intent_hash != binding.intent_hash()
+            || Some(ledger.executor_kind) != binding.executor_kind()
+            || Some(ledger.retry_class) != binding.retry_class()
+        {
+            return Err(corrupt_snapshot(
+                "snapshot.execution_facts",
+                "active execution facts do not match authority events",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_authority_state(
     state: &AuthorityState,
 ) -> Result<RuntimeProjection, AuthorityStoreError> {
@@ -2836,6 +2922,7 @@ fn validate_authority_state(
             "snapshot execution book is invalid",
         )
     })?;
+    validate_active_execution_authority_facts(state)?;
     validate_policy_fields(
         state.policy_activation.as_ref(),
         state.profile_watermark,
@@ -3769,6 +3856,118 @@ mod tests {
     }
 
     #[test]
+    fn test_authority_wal_rejects_active_binding_authority_fact_forgery() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let shadow = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &shadow);
+        let auto = command(
+            "forged-active-binding",
+            "app.clear",
+            serde_json::json!({}),
+            "app:forged-binding",
+            crate::capability::PI_LOOPBACK_PRINCIPAL,
+        );
+        store
+            .commit_gated_command(&store.fence(), auto.clone(), shadow.plan(auto).unwrap())
+            .unwrap();
+        assert!(store.state().pi_outbox.is_empty());
+        assert_eq!(store.state().execution_book.outbox.len(), 1);
+
+        let forged_manifest = "f".repeat(64);
+        let mut forged_state = store.state().clone();
+        forged_state.execution_book.outbox[0].binding.manifest_hash = forged_manifest.clone();
+        ExecutionBook::try_from_snapshot(forged_state.execution_book.clone()).unwrap();
+        let forged_hash = hash_serialized(&forged_state).unwrap();
+        let wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let last_commit = decoded_commits(&wal).len() - 1;
+        drop(store);
+        rewrite_wal_commit(directory.path(), last_commit, |commit| {
+            commit.execution_book_after.outbox[0].binding.manifest_hash = forged_manifest;
+            commit.state_hash_after = forged_hash;
+        });
+
+        let error = match AuthorityStore::open(directory.path()) {
+            Ok(_) => panic!("forged active binding authority facts must not reopen"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), AuthorityStoreErrorCode::CorruptWal);
+        assert!(!error.to_string().contains("forged-active-binding"));
+    }
+
+    #[test]
+    fn test_authority_wal_rejects_profile_watermark_regression() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let shadow = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &shadow);
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Observe,
+                    manifest_hash: shadow.manifest_hash().into(),
+                },
+                |_| unreachable!("the watermark fixture has no parked bindings"),
+            )
+            .unwrap();
+        assert_eq!(store.state().profile_watermark, Some(GateProfile::Shadow));
+        assert_eq!(
+            store.state().policy_activation.as_ref().unwrap().profile,
+            GateProfile::Observe
+        );
+
+        let mut forged_state = store.state().clone();
+        forged_state.profile_watermark = Some(GateProfile::Observe);
+        let forged_hash = hash_serialized(&forged_state).unwrap();
+        let wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let last_commit = decoded_commits(&wal).len() - 1;
+        drop(store);
+        rewrite_wal_commit(directory.path(), last_commit, |commit| {
+            commit.profile_watermark_after = Some(GateProfile::Observe);
+            commit.state_hash_after = forged_hash;
+        });
+
+        let error = match AuthorityStore::open(directory.path()) {
+            Ok(_) => panic!("profile watermark regression must not reopen"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), AuthorityStoreErrorCode::CorruptWal);
+    }
+
+    #[test]
+    fn test_authority_candidate_rejects_unbound_pi_enqueue() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let raw = raw_item(1);
+        let principal = Principal {
+            id: "transport:makepad-host:authority-test".into(),
+        };
+        let mut candidate = next_candidate(store.state(), 1);
+        candidate
+            .pi_outbox_ops
+            .push(PiOutboxOp::Enqueue(PiOutboxEntry {
+                delivery_id: raw.ingress_id.clone(),
+                event_id: raw.ingress_id.clone(),
+                execution_id: None,
+                source_event_id: None,
+                body: independently_encoded_body(&raw, &principal),
+            }));
+        let state_before = store.state().clone();
+        let wal_before = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        let error = store
+            .commit_candidate(&store.fence(), candidate)
+            .unwrap_err();
+        assert_eq!(error.code(), AuthorityStoreErrorCode::InvalidCandidate);
+        assert_eq!(store.state(), &state_before);
+        assert_eq!(
+            fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            wal_before
+        );
+    }
+
+    #[test]
     fn test_ingress_command_source_id_is_domain_separated_and_unique() {
         let principal = Principal {
             id: "transport:makepad-host:source-id".into(),
@@ -3796,53 +3995,91 @@ mod tests {
     }
 
     #[test]
-    fn test_observe_compatibility_preserves_effective_disposition() {
+    fn test_observe_plans_are_rejected_before_authority() {
         let observe = CapabilityRuntime::from_parts("observe", BUILTIN_MANIFEST_JSON).unwrap();
-        let cases = [
-            (
-                command(
-                    "observe-read",
-                    "host.debug.widget_dump",
-                    serde_json::json!({"params": "{}"}),
-                    "app:observe",
-                    crate::capability::PI_LOOPBACK_PRINCIPAL,
-                ),
-                EffectiveDecision::Query,
-                GateDisposition::Query,
+        let commands = [
+            command(
+                "observe-read",
+                "host.debug.widget_dump",
+                serde_json::json!({"params": "{}"}),
+                "app:observe",
+                crate::capability::PI_LOOPBACK_PRINCIPAL,
             ),
-            (
-                command(
-                    "observe-auto",
-                    "app.clear",
-                    serde_json::json!({}),
-                    "app:observe",
-                    crate::capability::PI_LOOPBACK_PRINCIPAL,
-                ),
-                EffectiveDecision::Dispatch,
-                GateDisposition::Dispatch,
+            command(
+                "observe-auto",
+                "app.clear",
+                serde_json::json!({}),
+                "app:observe",
+                crate::capability::PI_LOOPBACK_PRINCIPAL,
             ),
-            (
-                command(
-                    "observe-park",
-                    "agent.ask",
-                    serde_json::json!({"message": "observe"}),
-                    "app:observe",
-                    "transport:makepad-host:observe",
-                ),
-                EffectiveDecision::CompatibilityDispatch,
-                GateDisposition::DispatchCompatibility,
+            command(
+                "observe-park",
+                "agent.ask",
+                serde_json::json!({"message": "observe"}),
+                "app:observe",
+                "transport:makepad-host:observe",
             ),
         ];
-
-        for (command, expected_effective, expected_disposition) in cases {
-            let plan = observe.plan(command).unwrap();
-            let (binding, disposition) = persisted_gate_plan(plan).unwrap();
-            assert_eq!(binding.effective_decision(), expected_effective);
-            assert_eq!(disposition, expected_disposition);
-            validate_disposition(&binding, disposition).unwrap();
+        for command in commands {
+            let error = persisted_gate_plan(observe.plan(command).unwrap()).unwrap_err();
+            assert_eq!(error.code(), AuthorityStoreErrorCode::InvalidCandidate);
         }
-    }
 
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        activate_test_policy(&mut store, &observe);
+        let state_before = store.state().clone();
+        let wal_before = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        let direct = command(
+            "observe-direct",
+            "app.clear",
+            serde_json::json!({}),
+            "app:observe",
+            crate::capability::PI_LOOPBACK_PRINCIPAL,
+        );
+        let error = store
+            .commit_gated_command(
+                &store.fence(),
+                direct.clone(),
+                observe.plan(direct).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), AuthorityStoreErrorCode::InvalidCandidate);
+
+        let error = store
+            .commit_gated_ingress(
+                &store.fence(),
+                Principal {
+                    id: "transport:makepad-host:observe".into(),
+                },
+                raw_item(1),
+                |accepted| {
+                    observe
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .map_err(|error| {
+                            AuthorityStoreError::new(
+                                AuthorityStoreErrorCode::InvalidCandidate,
+                                Some("gate.plan"),
+                                error.to_string(),
+                            )
+                        })
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), AuthorityStoreErrorCode::InvalidCandidate);
+        assert_eq!(store.state(), &state_before);
+        assert_eq!(
+            fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            wal_before
+        );
+        assert!(store.state().projection.commands.is_empty());
+        assert!(store.state().projection.gates.is_empty());
+        assert!(store.state().projection.executions.is_empty());
+        assert!(store.state().execution_book.ledger.is_empty());
+        assert!(store.state().execution_book.outbox.is_empty());
+        assert!(store.state().pi_outbox.is_empty());
+    }
     #[test]
     fn test_authority_store_v2_foundation_rejects_legacy_and_invalid_execution_snapshot() {
         let legacy_directory = tempfile::tempdir().unwrap();
