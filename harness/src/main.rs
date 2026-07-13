@@ -1449,9 +1449,15 @@ fn broadcast_authority_events_since(bridge: &BridgeState, after_log_seq: u64) {
                     code: fact.code.clone(),
                 })
             }
-            RuntimeEventBodyV2::InteractionProposed(_) | RuntimeEventBodyV2::CommandReceived(_) => {
-                None
-            }
+            RuntimeEventBodyV2::InteractionProposed(_)
+            | RuntimeEventBodyV2::CommandReceived(_)
+            | RuntimeEventBodyV2::ReviewProposed(_)
+            | RuntimeEventBodyV2::ReviewApproved(_)
+            | RuntimeEventBodyV2::ReviewRejected(_)
+            | RuntimeEventBodyV2::ReviewDeferred(_)
+            | RuntimeEventBodyV2::ReviewWithdrawn(_)
+            | RuntimeEventBodyV2::ReviewExpired(_)
+            | RuntimeEventBodyV2::ReviewDecisionIgnored(_) => None,
         };
         if let Some(message) = message
             && let Ok(json) = serde_json::to_string(&message)

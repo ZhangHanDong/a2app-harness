@@ -4407,7 +4407,7 @@ mod tests {
         drop(AuthorityStore::open(legacy_directory.path()).unwrap());
         let mut legacy = decode_single_wal_value(legacy_directory.path());
         assert_eq!(legacy["schema_version"], 2);
-        assert_eq!(legacy["reducer_version"], 2);
+        assert_eq!(legacy["reducer_version"], RUNTIME_REDUCER_VERSION);
         assert!(legacy.get("execution_book_after").is_some());
         assert!(legacy.get("execution_ledger_ops").is_none());
         assert!(legacy.get("execution_outbox_ops").is_none());
@@ -4431,7 +4431,7 @@ mod tests {
         drop(AuthorityStore::open(legacy_reducer_directory.path()).unwrap());
         let mut legacy_reducer = decode_single_wal_value(legacy_reducer_directory.path());
         assert_eq!(legacy_reducer["schema_version"], 2);
-        assert_eq!(legacy_reducer["reducer_version"], 2);
+        assert_eq!(legacy_reducer["reducer_version"], RUNTIME_REDUCER_VERSION);
         legacy_reducer["reducer_version"] = serde_json::json!(1);
         write_single_wal_value(legacy_reducer_directory.path(), &legacy_reducer);
         let legacy_reducer_before =

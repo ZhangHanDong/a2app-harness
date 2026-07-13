@@ -1,10 +1,12 @@
 use cfp_lite_core::{
-    ClaimedActor, EffectiveDecision, ExecutionBook, ExecutionIntent, ExecutionOutcome,
-    ExecutionState, ExecutionTransition, ExecutorKind, GateBindingV1, GateProfile, IngressState,
-    IngressTerminalFact, PermissionLevel, PolicyDecision, Principal, RUNTIME_EVENT_SCHEMA_VERSION,
-    RUNTIME_PROJECTION_SCHEMA_VERSION, RUNTIME_REDUCER_VERSION, RawIngressItem, RetryClass,
-    RuntimeEvent, RuntimeEventBodyV2, RuntimeEventErrorCode, RuntimeProjection,
-    RuntimeProjectionSnapshotV2, Scope, canonical_json, plan_ingress,
+    BoundReviewDecisionV1, BoundReviewProposalV1, ClaimedActor, EffectiveDecision, ExecutionBook,
+    ExecutionIntent, ExecutionOutcome, ExecutionState, ExecutionTransition, ExecutorKind,
+    GateBindingV1, GateProfile, IngressState, IngressTerminalFact, PermissionLevel,
+    PersistentReviewChain, PersistentReviewEvent, PersistentReviewOutcome, PolicyDecision,
+    Principal, REVIEW_LIFETIME_MS, RUNTIME_EVENT_SCHEMA_VERSION, RUNTIME_PROJECTION_SCHEMA_VERSION,
+    RUNTIME_REDUCER_VERSION, RawIngressItem, RetryClass, ReviewStatus, RuntimeEvent,
+    RuntimeEventBodyV2, RuntimeEventErrorCode, RuntimeProjection, RuntimeProjectionSnapshotV2,
+    Scope, canonical_json, plan_ingress,
 };
 
 fn canonical_hash(value: &serde_json::Value) -> String {
@@ -739,9 +741,9 @@ fn test_runtime_terminal_refs_reject_raw_untrusted_values_without_leaking() {
 
 #[test]
 fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
-    assert_eq!(RUNTIME_EVENT_SCHEMA_VERSION, 2);
-    assert_eq!(RUNTIME_PROJECTION_SCHEMA_VERSION, 2);
-    assert_eq!(RUNTIME_REDUCER_VERSION, 2);
+    assert_eq!(RUNTIME_EVENT_SCHEMA_VERSION, 3);
+    assert_eq!(RUNTIME_PROJECTION_SCHEMA_VERSION, 3);
+    assert_eq!(RUNTIME_REDUCER_VERSION, 3);
 
     let mut history = Vec::new();
     let main = executable_binding("source:main", RetryClass::ReplaySafe);
@@ -939,7 +941,7 @@ fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
         .unwrap(),
     );
 
-    let projection = RuntimeProjection::rebuild(&history).expect("valid V2 history must rebuild");
+    let projection = RuntimeProjection::rebuild(&history).expect("valid V3 history must rebuild");
     let replayed = RuntimeProjection::rebuild(&history).expect("replay must be deterministic");
     assert_eq!(projection, replayed);
     assert_eq!(projection.head_log_seq(), 16);
@@ -1227,7 +1229,7 @@ fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
 
 #[test]
 fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
-    assert_eq!(RUNTIME_REDUCER_VERSION, 2u32);
+    assert_eq!(RUNTIME_REDUCER_VERSION, 3u32);
     let event_1 = proposed_event(1, "event-1", "request-1", "app:a");
     let mut event_2 = rejected_event(2, "event-2", Some("event-1"));
     let mut event_3 = proposed_event(3, "event-3", "request-3", "app:b");
@@ -1281,7 +1283,7 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     assert_eq!(
         serde_json::to_value(&event_1).unwrap(),
         serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "log_seq": 1,
             "event_id": "event-1",
             "parent_event_id": null,
@@ -1306,39 +1308,43 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
 
     let empty = RuntimeProjection::default();
     let empty_hash = canonical_hash(&serde_json::json!({
-        "schema_version": 2,
-        "reducer_version": 2,
+        "schema_version": 3,
+        "reducer_version": 3,
         "head_log_seq": 0,
         "event_order": [],
         "source_event_ids": [],
         "execution_order": [],
+        "review_order": [],
         "requests": {},
         "apps": {},
         "commands": {},
         "gates": {},
         "executions": {},
+        "reviews": {},
     }));
     assert_eq!(
         serde_json::to_value(&empty).unwrap(),
         serde_json::json!({
-            "schema_version": 2,
-            "reducer_version": 2,
+            "schema_version": 3,
+            "reducer_version": 3,
             "head_log_seq": 0,
             "event_order": [],
             "source_event_ids": [],
             "execution_order": [],
+            "review_order": [],
             "requests": {},
             "apps": {},
             "commands": {},
             "gates": {},
             "executions": {},
+            "reviews": {},
             "projection_hash": empty_hash,
         })
     );
     assert_eq!(
         serde_json::to_string(&empty).unwrap(),
         format!(
-            "{{\"schema_version\":2,\"reducer_version\":2,\"head_log_seq\":0,\"event_order\":[],\"source_event_ids\":[],\"execution_order\":[],\"requests\":{{}},\"apps\":{{}},\"commands\":{{}},\"gates\":{{}},\"executions\":{{}},\"projection_hash\":\"{}\"}}",
+            "{{\"schema_version\":3,\"reducer_version\":3,\"head_log_seq\":0,\"event_order\":[],\"source_event_ids\":[],\"execution_order\":[],\"review_order\":[],\"requests\":{{}},\"apps\":{{}},\"commands\":{{}},\"gates\":{{}},\"executions\":{{}},\"reviews\":{{}},\"projection_hash\":\"{}\"}}",
             empty.projection_hash()
         )
     );
@@ -1525,4 +1531,411 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     let event_bytes = String::from_utf8(serde_json::to_vec(&history).unwrap()).unwrap();
     assert!(!event_bytes.contains("payload-secret"));
     assert!(!event_bytes.contains("claimed-secret"));
+}
+
+#[test]
+fn test_review_runtime_events_rebuild_projection_and_redact_payloads() {
+    let binding = gate_binding(
+        "source:review-approved",
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        Some(ExecutorKind::PiAgent),
+        Some(RetryClass::AmbiguousExternalEffect),
+    );
+    let reviewer = Principal {
+        id: "transport:makepad-host-review".into(),
+    };
+    let proposal = BoundReviewProposalV1::try_new(
+        binding.clone(),
+        reviewer.clone(),
+        1_000,
+        1_000 + REVIEW_LIFETIME_MS,
+    )
+    .unwrap();
+    let (pending, outcome) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose { proposal })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed { review_id, .. } = outcome else {
+        panic!("expected proposal")
+    };
+    let defer_decision = BoundReviewDecisionV1::try_new(
+        &review_id,
+        binding.intent_hash(),
+        binding.manifest_hash(),
+        reviewer.clone(),
+        binding.scope().clone(),
+        1_001,
+    )
+    .unwrap();
+    let (deferred, _) = pending
+        .apply(PersistentReviewEvent::Defer {
+            decision: defer_decision.clone(),
+        })
+        .unwrap();
+    let approve_decision = BoundReviewDecisionV1::try_new(
+        &review_id,
+        binding.intent_hash(),
+        binding.manifest_hash(),
+        reviewer.clone(),
+        binding.scope().clone(),
+        1_002,
+    )
+    .unwrap();
+    let (approved, approved_outcome) = deferred
+        .apply(PersistentReviewEvent::Approve {
+            decision: approve_decision.clone(),
+        })
+        .unwrap();
+    let PersistentReviewOutcome::Approved {
+        binding: approved_park,
+        ..
+    } = approved_outcome
+    else {
+        panic!("expected approval")
+    };
+    let reviewed_binding = approved_park.authorize_review(&review_id).unwrap();
+    let (requested_book, requested) = ExecutionBook::new()
+        .apply(ExecutionTransition::Request {
+            binding: reviewed_binding,
+        })
+        .unwrap();
+    let execution_id = requested_book.to_snapshot().ledger[0].execution_id.clone();
+
+    let command = RuntimeEvent::command_received(1, &binding, None).unwrap();
+    let gate = RuntimeEvent::capability_evaluated(
+        2,
+        "event:review-approved:gate",
+        &binding,
+        Some(command.event_id.clone()),
+    )
+    .unwrap();
+    let proposed = RuntimeEvent::review_proposed(
+        3,
+        "event:review-approved:proposed",
+        &pending.records()[0],
+        Some(gate.event_id.clone()),
+    )
+    .unwrap();
+    let deferred_event = RuntimeEvent::review_deferred(
+        4,
+        "event:review-approved:deferred",
+        "response:defer",
+        &deferred.records()[0],
+        &defer_decision,
+        Some(proposed.event_id.clone()),
+    )
+    .unwrap();
+    let approved_event = RuntimeEvent::review_approved(
+        5,
+        "event:review-approved:approved",
+        "response:approve",
+        &approved.records()[0],
+        &approve_decision,
+        &execution_id,
+        Some(deferred_event.event_id.clone()),
+    )
+    .unwrap();
+    let requested_event = RuntimeEvent::execution_requested(
+        6,
+        "event:review-approved:requested",
+        &requested_book,
+        &requested,
+        Some(approved_event.event_id.clone()),
+    )
+    .unwrap();
+    let history = vec![
+        command,
+        gate,
+        proposed,
+        deferred_event,
+        approved_event.clone(),
+        requested_event,
+    ];
+
+    let projection = RuntimeProjection::rebuild(&history).unwrap();
+    let replayed = RuntimeProjection::rebuild(&history).unwrap();
+    assert_eq!(projection, replayed);
+    assert_eq!(projection.review_order(), [review_id.clone()]);
+    let projected = &projection.reviews()[&review_id];
+    assert_eq!(projected.status, ReviewStatus::Approved);
+    assert_eq!(
+        projected.execution_id.as_deref(),
+        Some(execution_id.as_str())
+    );
+    assert_eq!(projected.source_event_id, binding.source_event_id());
+    assert_eq!(projected.intent_hash, binding.intent_hash());
+    assert_eq!(projected.manifest_hash, binding.manifest_hash());
+    assert_eq!(
+        RuntimeProjection::verify_snapshot(&history, &projection.to_snapshot()).unwrap(),
+        projection
+    );
+
+    let mut orphan_proposal = history[2].clone();
+    orphan_proposal.log_seq = 1;
+    orphan_proposal.parent_event_id = None;
+    let error = RuntimeProjection::rebuild(&[orphan_proposal]).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+    assert_eq!(error.field.as_deref(), Some("body.source_event_id"));
+
+    let mut wrong_binding = history.clone();
+    let RuntimeEventBodyV2::ReviewProposed(fact) = &mut wrong_binding[2].body else {
+        panic!("fixture must contain a proposed review fact")
+    };
+    fact.manifest_hash = "f".repeat(64);
+    let error = RuntimeProjection::rebuild(&wrong_binding).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+
+    let mut duplicate_proposal = history[2].clone();
+    duplicate_proposal.log_seq = 4;
+    duplicate_proposal.event_id = "event:review-approved:proposed-again".into();
+    duplicate_proposal.parent_event_id = Some(history[2].event_id.clone());
+    let error = RuntimeProjection::rebuild(&[
+        history[0].clone(),
+        history[1].clone(),
+        history[2].clone(),
+        duplicate_proposal,
+    ])
+    .unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+    assert_eq!(error.field.as_deref(), Some("body.review_id"));
+
+    let mut decision_before_proposal = approved_event.clone();
+    decision_before_proposal.log_seq = 3;
+    decision_before_proposal.parent_event_id = Some(history[1].event_id.clone());
+    let error = RuntimeProjection::rebuild(&[
+        history[0].clone(),
+        history[1].clone(),
+        decision_before_proposal,
+    ])
+    .unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+    assert_eq!(error.field.as_deref(), Some("body.review_id"));
+
+    let error = RuntimeProjection::rebuild(&history[..5]).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidExecutionBinding);
+    assert_eq!(error.field.as_deref(), Some("review.execution_id"));
+
+    let mut wrong_execution = history.clone();
+    let RuntimeEventBodyV2::ReviewApproved(fact) = &mut wrong_execution[4].body else {
+        panic!("fixture must contain an approved review fact")
+    };
+    fact.execution_id = Some(format!("execution:{}", "f".repeat(64)));
+    let error = RuntimeProjection::rebuild(&wrong_execution).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidExecutionBinding);
+
+    let reject_binding = gate_binding_with_manifest(
+        "source:review-rejected",
+        "b".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        Some(ExecutorKind::RuntimeMutation),
+        Some(RetryClass::ReplaySafe),
+    );
+    let reject_proposal = BoundReviewProposalV1::try_new(
+        reject_binding.clone(),
+        reviewer.clone(),
+        2_000,
+        2_000 + REVIEW_LIFETIME_MS,
+    )
+    .unwrap();
+    let (reject_pending, reject_proposed_outcome) = PersistentReviewChain::new()
+        .apply(PersistentReviewEvent::Propose {
+            proposal: reject_proposal,
+        })
+        .unwrap();
+    let PersistentReviewOutcome::Proposed {
+        review_id: reject_review_id,
+        ..
+    } = reject_proposed_outcome
+    else {
+        panic!("expected reject proposal")
+    };
+    let reject_decision = BoundReviewDecisionV1::try_new(
+        &reject_review_id,
+        reject_binding.intent_hash(),
+        reject_binding.manifest_hash(),
+        reviewer.clone(),
+        reject_binding.scope().clone(),
+        2_001,
+    )
+    .unwrap();
+    let (rejected, _) = reject_pending
+        .apply(PersistentReviewEvent::Reject {
+            decision: reject_decision.clone(),
+        })
+        .unwrap();
+    let reject_command = RuntimeEvent::command_received(1, &reject_binding, None).unwrap();
+    let reject_gate = RuntimeEvent::capability_evaluated(
+        2,
+        "event:review-rejected:gate",
+        &reject_binding,
+        Some(reject_command.event_id.clone()),
+    )
+    .unwrap();
+    let reject_proposed = RuntimeEvent::review_proposed(
+        3,
+        "event:review-rejected:proposed",
+        &reject_pending.records()[0],
+        Some(reject_gate.event_id.clone()),
+    )
+    .unwrap();
+    let reject_event = RuntimeEvent::review_rejected(
+        4,
+        "event:review-rejected:rejected",
+        "response:reject",
+        &rejected.records()[0],
+        &reject_decision,
+        Some(reject_proposed.event_id.clone()),
+    )
+    .unwrap();
+    let ignored = RuntimeEvent::review_decision_ignored(
+        5,
+        "event:review-rejected:ignored",
+        "response:late-approve",
+        &rejected.records()[0],
+        &reject_decision,
+        "terminal_conflict",
+        Some(reject_event.event_id.clone()),
+    )
+    .unwrap();
+    let rejected_history = vec![
+        reject_command,
+        reject_gate,
+        reject_proposed,
+        reject_event,
+        ignored,
+    ];
+    let rejected_projection = RuntimeProjection::rebuild(&rejected_history).unwrap();
+    assert_eq!(
+        rejected_projection.reviews()[&reject_review_id].status,
+        ReviewStatus::Rejected
+    );
+    assert_eq!(
+        rejected_projection.reviews()[&reject_review_id].ignored_decision_count,
+        1
+    );
+
+    let mut forged_link = rejected_history.clone();
+    let RuntimeEventBodyV2::ReviewRejected(fact) = &mut forged_link[3].body else {
+        panic!("fixture must contain a rejected review fact")
+    };
+    fact.execution_id = Some(execution_id.clone());
+    let error = RuntimeProjection::rebuild(&forged_link).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidExecutionBinding);
+    assert_eq!(error.field.as_deref(), Some("body.execution_id"));
+
+    for (system_status, observed_at_ms) in [
+        (ReviewStatus::Withdrawn, 3_001),
+        (ReviewStatus::Expired, 3_000 + REVIEW_LIFETIME_MS),
+    ] {
+        let system_binding = gate_binding_with_manifest(
+            &format!("source:review-{system_status:?}"),
+            "c".repeat(64),
+            GateProfile::Enforce,
+            Some(PermissionLevel::RequiresConfirmation),
+            PolicyDecision::Park,
+            EffectiveDecision::Park,
+            true,
+            false,
+            Some(ExecutorKind::Control),
+            Some(RetryClass::ReplaySafe),
+        );
+        let proposal = BoundReviewProposalV1::try_new(
+            system_binding.clone(),
+            reviewer.clone(),
+            3_000,
+            3_000 + REVIEW_LIFETIME_MS,
+        )
+        .unwrap();
+        let (pending, proposed_outcome) = PersistentReviewChain::new()
+            .apply(PersistentReviewEvent::Propose { proposal })
+            .unwrap();
+        let PersistentReviewOutcome::Proposed { review_id, .. } = proposed_outcome else {
+            panic!("expected system proposal")
+        };
+        let system_event = match system_status {
+            ReviewStatus::Withdrawn => PersistentReviewEvent::Withdraw {
+                review_id: review_id.clone(),
+                intent_hash: system_binding.intent_hash().into(),
+                manifest_hash: system_binding.manifest_hash().into(),
+                observed_at_ms,
+            },
+            ReviewStatus::Expired => PersistentReviewEvent::Expire {
+                review_id: review_id.clone(),
+                intent_hash: system_binding.intent_hash().into(),
+                manifest_hash: system_binding.manifest_hash().into(),
+                observed_at_ms,
+            },
+            _ => panic!("fixture status must be system terminal"),
+        };
+        let (terminal, _) = pending.apply(system_event).unwrap();
+        let command = RuntimeEvent::command_received(1, &system_binding, None).unwrap();
+        let gate = RuntimeEvent::capability_evaluated(
+            2,
+            format!("event:{review_id}:gate"),
+            &system_binding,
+            Some(command.event_id.clone()),
+        )
+        .unwrap();
+        let proposed = RuntimeEvent::review_proposed(
+            3,
+            format!("event:{review_id}:proposed"),
+            &pending.records()[0],
+            Some(gate.event_id.clone()),
+        )
+        .unwrap();
+        let terminal_event = match system_status {
+            ReviewStatus::Withdrawn => RuntimeEvent::review_withdrawn(
+                4,
+                format!("event:{review_id}:withdrawn"),
+                &terminal.records()[0],
+                observed_at_ms,
+                Some(proposed.event_id.clone()),
+            ),
+            ReviewStatus::Expired => RuntimeEvent::review_expired(
+                4,
+                format!("event:{review_id}:expired"),
+                &terminal.records()[0],
+                observed_at_ms,
+                Some(proposed.event_id.clone()),
+            ),
+            _ => panic!("fixture status must be system terminal"),
+        }
+        .unwrap();
+        let system_projection =
+            RuntimeProjection::rebuild(&[command, gate, proposed, terminal_event]).unwrap();
+        assert_eq!(
+            system_projection.reviews()[&review_id].status,
+            system_status
+        );
+        assert!(
+            system_projection.reviews()[&review_id]
+                .execution_id
+                .is_none()
+        );
+    }
+
+    let serialized = serde_json::to_string(&[
+        serde_json::to_value(&history).unwrap(),
+        serde_json::to_value(&rejected_history).unwrap(),
+    ])
+    .unwrap();
+    for secret in [
+        "payload-secret",
+        "SYSTEM PROMPT SECRET",
+        "RoundedView{SECRET}",
+        "DEBUG PARAMS SECRET",
+        "MODEL OUTPUT SECRET",
+        "sk-secret",
+    ] {
+        assert!(!serialized.contains(secret), "review event leaked {secret}");
+    }
 }

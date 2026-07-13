@@ -1159,18 +1159,19 @@ fn test_runtime_event_module_preserves_pure_hash_only_authority_boundary() {
     ] {
         assert!(
             !event_source.contains(forbidden),
-            "the V2 event authority boundary contains forbidden data/runtime vocabulary {forbidden}"
+            "the V3 event authority boundary contains forbidden data/runtime vocabulary {forbidden}"
         );
     }
     assert!(
-        event_source.contains("pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 2;")
-            && event_source.contains("pub const RUNTIME_PROJECTION_SCHEMA_VERSION: u32 = 2;")
-            && event_source.contains("pub const RUNTIME_REDUCER_VERSION: u32 = 2;")
+        event_source.contains("pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 3;")
+            && event_source.contains("pub const RUNTIME_PROJECTION_SCHEMA_VERSION: u32 = 3;")
+            && event_source.contains("pub const RUNTIME_REDUCER_VERSION: u32 = 3;")
             && event_source.contains("pub enum RuntimeEventBodyV2")
             && event_source.contains("pub struct RuntimeEvent")
             && event_source.contains("pub struct RuntimeProjection")
             && event_source.contains("pub struct RuntimeGateProjection")
             && event_source.contains("pub struct RuntimeExecutionProjection")
+            && event_source.contains("pub struct RuntimeReviewProjection")
             && !event_source.contains("pub struct ExecutionLedgerEntry")
             && !event_source.contains("pub struct ExecutionOutboxItem"),
         "the event module must expose only versioned facts and hash-only projections"

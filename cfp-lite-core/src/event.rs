@@ -3,16 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AcceptedIngress, EffectiveDecision, ExecutionBook, ExecutionOutcome, ExecutionState,
-    GateBindingV1, GateProfile, PermissionLevel, PolicyDecision, ProtocolErrorCode,
-    RejectedIngressFact, RetryClass, canonical_json, envelope::valid_action_grammar,
-    stable_execution_id, validate_execution_state_transition, validate_redacted_error_ref,
-    validate_redacted_result_ref,
+    AcceptedIngress, BoundReviewDecisionV1, EffectiveDecision, ExecutionBook, ExecutionOutcome,
+    ExecutionState, GateBindingV1, GateProfile, PermissionLevel, PersistentReviewRecord,
+    PolicyDecision, ProtocolErrorCode, REVIEW_LIFETIME_MS, RejectedIngressFact, RetryClass,
+    ReviewStatus, canonical_json, envelope::valid_action_grammar, stable_execution_id,
+    validate_execution_state_transition, validate_redacted_error_ref, validate_redacted_result_ref,
 };
 
-pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 2;
-pub const RUNTIME_PROJECTION_SCHEMA_VERSION: u32 = 2;
-pub const RUNTIME_REDUCER_VERSION: u32 = 2;
+pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 3;
+pub const RUNTIME_PROJECTION_SCHEMA_VERSION: u32 = 3;
+pub const RUNTIME_REDUCER_VERSION: u32 = 3;
 
 const ID_LIMIT: usize = 128;
 const ACTION_LIMIT: usize = 128;
@@ -26,6 +26,13 @@ const EXECUTION_DISPATCH_STARTED: &str = "execution.dispatch_started";
 const EXECUTION_RESULT_OBSERVED: &str = "execution.result_observed";
 const EXECUTION_FAILED: &str = "execution.failed";
 const EXECUTION_RECONCILE_REQUIRED: &str = "execution.reconcile_required";
+const REVIEW_PROPOSED: &str = "review.proposed";
+const REVIEW_APPROVED: &str = "review.approved";
+const REVIEW_REJECTED: &str = "review.rejected";
+const REVIEW_DEFERRED: &str = "review.deferred";
+const REVIEW_WITHDRAWN: &str = "review.withdrawn";
+const REVIEW_EXPIRED: &str = "review.expired";
+const REVIEW_DECISION_IGNORED: &str = "review.decision_ignored";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeEventErrorCode {
@@ -122,6 +129,24 @@ pub struct ExecutionResultFactV1 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReviewFactV1 {
+    pub review_id: String,
+    pub source_event_id: String,
+    pub response_id: Option<String>,
+    pub action: String,
+    pub intent_hash: String,
+    pub principal_id: String,
+    pub scope_app_id: String,
+    pub manifest_hash: String,
+    pub proposed_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub observed_at_ms: Option<u64>,
+    pub status: ReviewStatus,
+    pub execution_id: Option<String>,
+    pub code: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "fact")]
 pub enum RuntimeEventBodyV2 {
     InteractionProposed(InteractionProposedV1),
@@ -133,7 +158,18 @@ pub enum RuntimeEventBodyV2 {
     ExecutionResultObserved(ExecutionResultFactV1),
     ExecutionFailed(ExecutionResultFactV1),
     ExecutionReconcileRequired(ExecutionResultFactV1),
+    ReviewProposed(ReviewFactV1),
+    ReviewApproved(ReviewFactV1),
+    ReviewRejected(ReviewFactV1),
+    ReviewDeferred(ReviewFactV1),
+    ReviewWithdrawn(ReviewFactV1),
+    ReviewExpired(ReviewFactV1),
+    ReviewDecisionIgnored(ReviewFactV1),
 }
+
+/// Current schema name. The V2 alias remains the persisted API spelling used
+/// by S4d consumers while they move to the schema-v3 variants.
+pub type RuntimeEventBodyV3 = RuntimeEventBodyV2;
 
 /// Versioned persistence representation for one authoritative runtime fact.
 ///
@@ -261,6 +297,222 @@ impl RuntimeEvent {
                 enforced: binding.enforced(),
                 compatibility_override: binding.compatibility_override(),
             }),
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
+    pub fn review_proposed(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_PROPOSED,
+            record,
+            None,
+            None,
+            None,
+            None,
+            None,
+            parent_event_id,
+        )
+    }
+
+    pub fn review_approved(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        response_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        decision: &BoundReviewDecisionV1,
+        execution_id: &str,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        require_review_decision_binding(record, decision)?;
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_APPROVED,
+            record,
+            Some(response_id.into()),
+            Some(decision),
+            Some(decision.observed_at_ms()),
+            Some(execution_id.to_owned()),
+            None,
+            parent_event_id,
+        )
+    }
+
+    pub fn review_rejected(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        response_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        decision: &BoundReviewDecisionV1,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        require_review_decision_binding(record, decision)?;
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_REJECTED,
+            record,
+            Some(response_id.into()),
+            Some(decision),
+            Some(decision.observed_at_ms()),
+            None,
+            None,
+            parent_event_id,
+        )
+    }
+
+    pub fn review_deferred(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        response_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        decision: &BoundReviewDecisionV1,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        require_review_decision_binding(record, decision)?;
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_DEFERRED,
+            record,
+            Some(response_id.into()),
+            Some(decision),
+            Some(decision.observed_at_ms()),
+            None,
+            None,
+            parent_event_id,
+        )
+    }
+
+    pub fn review_withdrawn(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        observed_at_ms: u64,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_WITHDRAWN,
+            record,
+            None,
+            None,
+            Some(observed_at_ms),
+            None,
+            None,
+            parent_event_id,
+        )
+    }
+
+    pub fn review_expired(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        observed_at_ms: u64,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_EXPIRED,
+            record,
+            None,
+            None,
+            Some(observed_at_ms),
+            None,
+            None,
+            parent_event_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_decision_ignored(
+        log_seq: u64,
+        event_id: impl Into<String>,
+        response_id: impl Into<String>,
+        record: &PersistentReviewRecord,
+        decision: &BoundReviewDecisionV1,
+        code: impl Into<String>,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        Self::review_fact_event(
+            log_seq,
+            event_id.into(),
+            REVIEW_DECISION_IGNORED,
+            record,
+            Some(response_id.into()),
+            Some(decision),
+            Some(decision.observed_at_ms()),
+            None,
+            Some(code.into()),
+            parent_event_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn review_fact_event(
+        log_seq: u64,
+        event_id: String,
+        event_type: &str,
+        record: &PersistentReviewRecord,
+        response_id: Option<String>,
+        decision: Option<&BoundReviewDecisionV1>,
+        observed_at_ms: Option<u64>,
+        execution_id: Option<String>,
+        code: Option<String>,
+        parent_event_id: Option<String>,
+    ) -> Result<Self, RuntimeEventError> {
+        let proposal = record.proposal();
+        let binding = proposal.binding();
+        let fact = ReviewFactV1 {
+            review_id: record.review_id().to_owned(),
+            source_event_id: binding.source_event_id().to_owned(),
+            response_id,
+            action: binding.intent().action().to_owned(),
+            intent_hash: binding.intent_hash().to_owned(),
+            principal_id: decision
+                .map(|decision| decision.reviewer().id.clone())
+                .unwrap_or_else(|| proposal.expected_reviewer().id.clone()),
+            scope_app_id: binding.scope().app_id.clone(),
+            manifest_hash: binding.manifest_hash().to_owned(),
+            proposed_at_ms: proposal.proposed_at_ms(),
+            expires_at_ms: proposal.expires_at_ms(),
+            observed_at_ms,
+            status: record.status(),
+            execution_id,
+            code,
+        };
+        let body = match event_type {
+            REVIEW_PROPOSED => RuntimeEventBodyV2::ReviewProposed(fact),
+            REVIEW_APPROVED => RuntimeEventBodyV2::ReviewApproved(fact),
+            REVIEW_REJECTED => RuntimeEventBodyV2::ReviewRejected(fact),
+            REVIEW_DEFERRED => RuntimeEventBodyV2::ReviewDeferred(fact),
+            REVIEW_WITHDRAWN => RuntimeEventBodyV2::ReviewWithdrawn(fact),
+            REVIEW_EXPIRED => RuntimeEventBodyV2::ReviewExpired(fact),
+            REVIEW_DECISION_IGNORED => RuntimeEventBodyV2::ReviewDecisionIgnored(fact),
+            _ => {
+                return Err(event_error(
+                    RuntimeEventErrorCode::InvalidField,
+                    "event_type",
+                ));
+            }
+        };
+        let event = Self {
+            schema_version: RUNTIME_EVENT_SCHEMA_VERSION,
+            log_seq,
+            event_id,
+            parent_event_id,
+            event_type: event_type.to_owned(),
+            body,
         };
         event.validate()?;
         Ok(event)
@@ -501,6 +753,34 @@ impl RuntimeEvent {
             RuntimeEventBodyV2::ExecutionReconcileRequired(body) => {
                 require_event_type(&self.event_type, EXECUTION_RECONCILE_REQUIRED)?;
                 validate_execution_result_fact(body, ExecutionState::ReconcileRequired)?;
+            }
+            RuntimeEventBodyV2::ReviewProposed(body) => {
+                require_event_type(&self.event_type, REVIEW_PROPOSED)?;
+                validate_review_fact(body, ReviewFactKind::Proposed)?;
+            }
+            RuntimeEventBodyV2::ReviewApproved(body) => {
+                require_event_type(&self.event_type, REVIEW_APPROVED)?;
+                validate_review_fact(body, ReviewFactKind::Approved)?;
+            }
+            RuntimeEventBodyV2::ReviewRejected(body) => {
+                require_event_type(&self.event_type, REVIEW_REJECTED)?;
+                validate_review_fact(body, ReviewFactKind::Rejected)?;
+            }
+            RuntimeEventBodyV2::ReviewDeferred(body) => {
+                require_event_type(&self.event_type, REVIEW_DEFERRED)?;
+                validate_review_fact(body, ReviewFactKind::Deferred)?;
+            }
+            RuntimeEventBodyV2::ReviewWithdrawn(body) => {
+                require_event_type(&self.event_type, REVIEW_WITHDRAWN)?;
+                validate_review_fact(body, ReviewFactKind::Withdrawn)?;
+            }
+            RuntimeEventBodyV2::ReviewExpired(body) => {
+                require_event_type(&self.event_type, REVIEW_EXPIRED)?;
+                validate_review_fact(body, ReviewFactKind::Expired)?;
+            }
+            RuntimeEventBodyV2::ReviewDecisionIgnored(body) => {
+                require_event_type(&self.event_type, REVIEW_DECISION_IGNORED)?;
+                validate_review_fact(body, ReviewFactKind::DecisionIgnored)?;
             }
         }
         Ok(())
@@ -871,6 +1151,143 @@ fn validate_execution_identity(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ReviewFactKind {
+    Proposed,
+    Approved,
+    Rejected,
+    Deferred,
+    Withdrawn,
+    Expired,
+    DecisionIgnored,
+}
+
+fn validate_review_fact(
+    body: &ReviewFactV1,
+    kind: ReviewFactKind,
+) -> Result<(), RuntimeEventError> {
+    validate_review_id("body.review_id", &body.review_id)?;
+    validate_bounded("body.source_event_id", &body.source_event_id, ID_LIMIT)?;
+    validate_optional_bounded("body.response_id", body.response_id.as_deref(), ID_LIMIT)?;
+    validate_action("body.action", &body.action)?;
+    validate_hash("body.intent_hash", &body.intent_hash)?;
+    validate_bounded("body.principal_id", &body.principal_id, ID_LIMIT)?;
+    validate_bounded("body.scope_app_id", &body.scope_app_id, ID_LIMIT)?;
+    validate_hash("body.manifest_hash", &body.manifest_hash)?;
+    if body.proposed_at_ms.checked_add(REVIEW_LIFETIME_MS) != Some(body.expires_at_ms) {
+        return Err(event_error(
+            RuntimeEventErrorCode::InvalidField,
+            "body.expires_at_ms",
+        ));
+    }
+    if let Some(code) = body.code.as_deref() {
+        validate_action("body.code", code)?;
+    }
+
+    let shape_is_valid = match kind {
+        ReviewFactKind::Proposed => {
+            body.status == ReviewStatus::Pending
+                && body.response_id.is_none()
+                && body.observed_at_ms.is_none()
+                && body.execution_id.is_none()
+                && body.code.is_none()
+        }
+        ReviewFactKind::Approved => {
+            body.status == ReviewStatus::Approved
+                && body.response_id.is_some()
+                && body
+                    .observed_at_ms
+                    .is_some_and(|time| time < body.expires_at_ms)
+                && body.execution_id.is_some()
+                && body.code.is_none()
+        }
+        ReviewFactKind::Rejected => {
+            body.status == ReviewStatus::Rejected
+                && body.response_id.is_some()
+                && body
+                    .observed_at_ms
+                    .is_some_and(|time| time < body.expires_at_ms)
+                && body.execution_id.is_none()
+                && body.code.is_none()
+        }
+        ReviewFactKind::Deferred => {
+            body.status == ReviewStatus::Deferred
+                && body.response_id.is_some()
+                && body
+                    .observed_at_ms
+                    .is_some_and(|time| time < body.expires_at_ms)
+                && body.execution_id.is_none()
+                && body.code.is_none()
+        }
+        ReviewFactKind::Withdrawn => {
+            body.status == ReviewStatus::Withdrawn
+                && body.response_id.is_none()
+                && body
+                    .observed_at_ms
+                    .is_some_and(|time| time >= body.proposed_at_ms)
+                && body.execution_id.is_none()
+                && body.code.is_none()
+        }
+        ReviewFactKind::Expired => {
+            body.status == ReviewStatus::Expired
+                && body.response_id.is_none()
+                && body
+                    .observed_at_ms
+                    .is_some_and(|time| time >= body.expires_at_ms)
+                && body.execution_id.is_none()
+                && body.code.is_none()
+        }
+        ReviewFactKind::DecisionIgnored => {
+            body.response_id.is_some()
+                && body.observed_at_ms.is_some()
+                && body.execution_id.is_none()
+                && body.code.is_some()
+        }
+    };
+    if !shape_is_valid {
+        let field = if body.execution_id.is_some() && !matches!(kind, ReviewFactKind::Approved) {
+            "body.execution_id"
+        } else {
+            "body.status"
+        };
+        return Err(event_error(
+            RuntimeEventErrorCode::InvalidExecutionBinding,
+            field,
+        ));
+    }
+    if let Some(execution_id) = body.execution_id.as_deref() {
+        validate_execution_identity(execution_id, &body.source_event_id, &body.intent_hash)?;
+    }
+    Ok(())
+}
+
+fn validate_review_id(field: &str, value: &str) -> Result<(), RuntimeEventError> {
+    let Some(hash) = value.strip_prefix("review:") else {
+        return Err(event_error(RuntimeEventErrorCode::InvalidField, field));
+    };
+    validate_hash(field, hash)
+}
+
+fn require_review_decision_binding(
+    record: &PersistentReviewRecord,
+    decision: &BoundReviewDecisionV1,
+) -> Result<(), RuntimeEventError> {
+    let proposal = record.proposal();
+    let binding = proposal.binding();
+    if decision.review_id() != record.review_id()
+        || decision.intent_hash() != binding.intent_hash()
+        || decision.manifest_hash() != binding.manifest_hash()
+        || decision.reviewer() != proposal.expected_reviewer()
+        || decision.scope() != binding.scope()
+    {
+        return Err(event_error(
+            RuntimeEventErrorCode::InvalidSourceBinding,
+            "body.review_id",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ProjectedInteractionState {
     Proposed,
@@ -927,6 +1344,25 @@ pub struct RuntimeExecutionProjection {
     pub code: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeReviewProjection {
+    pub review_id: String,
+    pub source_event_id: String,
+    pub action: String,
+    pub intent_hash: String,
+    pub principal_id: String,
+    pub scope_app_id: String,
+    pub manifest_hash: String,
+    pub proposed_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub status: ReviewStatus,
+    pub execution_id: Option<String>,
+    pub latest_response_id: Option<String>,
+    pub latest_observed_at_ms: Option<u64>,
+    pub latest_code: Option<String>,
+    pub ignored_decision_count: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeProjection {
     schema_version: u32,
@@ -935,11 +1371,13 @@ pub struct RuntimeProjection {
     event_order: Vec<String>,
     source_event_ids: Vec<String>,
     execution_order: Vec<String>,
+    review_order: Vec<String>,
     requests: BTreeMap<String, BTreeMap<String, RuntimeRequestProjection>>,
     apps: BTreeMap<String, RuntimeAppProjection>,
     commands: BTreeMap<String, RuntimeCommandProjection>,
     gates: BTreeMap<String, RuntimeGateProjection>,
     executions: BTreeMap<String, RuntimeExecutionProjection>,
+    reviews: BTreeMap<String, RuntimeReviewProjection>,
     projection_hash: String,
 }
 
@@ -951,13 +1389,17 @@ pub struct RuntimeProjectionSnapshotV2 {
     pub event_order: Vec<String>,
     pub source_event_ids: Vec<String>,
     pub execution_order: Vec<String>,
+    pub review_order: Vec<String>,
     pub requests: BTreeMap<String, BTreeMap<String, RuntimeRequestProjection>>,
     pub apps: BTreeMap<String, RuntimeAppProjection>,
     pub commands: BTreeMap<String, RuntimeCommandProjection>,
     pub gates: BTreeMap<String, RuntimeGateProjection>,
     pub executions: BTreeMap<String, RuntimeExecutionProjection>,
+    pub reviews: BTreeMap<String, RuntimeReviewProjection>,
     pub projection_hash: String,
 }
+
+pub type RuntimeProjectionSnapshotV3 = RuntimeProjectionSnapshotV2;
 
 impl Default for RuntimeProjection {
     fn default() -> Self {
@@ -968,11 +1410,13 @@ impl Default for RuntimeProjection {
             event_order: Vec::new(),
             source_event_ids: Vec::new(),
             execution_order: Vec::new(),
+            review_order: Vec::new(),
             requests: BTreeMap::new(),
             apps: BTreeMap::new(),
             commands: BTreeMap::new(),
             gates: BTreeMap::new(),
             executions: BTreeMap::new(),
+            reviews: BTreeMap::new(),
             projection_hash: String::new(),
         };
         snapshot.projection_hash = projection_hash(&snapshot);
@@ -989,9 +1433,29 @@ impl RuntimeProjection {
         validate_projection_snapshot(&self.to_snapshot())?;
         let mut next = self.clone();
         let mut known_ids = next.event_order.iter().cloned().collect::<BTreeSet<_>>();
+        let mut expected_review_execution: Option<(String, String, String)> = None;
 
         for event in batch {
             event.validate()?;
+            if let Some((execution_id, source_event_id, intent_hash)) =
+                expected_review_execution.take()
+            {
+                let RuntimeEventBodyV2::ExecutionRequested(fact) = &event.body else {
+                    return Err(event_error(
+                        RuntimeEventErrorCode::InvalidExecutionBinding,
+                        "review.execution_id",
+                    ));
+                };
+                if fact.execution_id != execution_id
+                    || fact.source_event_id != source_event_id
+                    || fact.intent_hash != intent_hash
+                {
+                    return Err(event_error(
+                        RuntimeEventErrorCode::InvalidExecutionBinding,
+                        "review.execution_id",
+                    ));
+                }
+            }
             let expected = next
                 .head_log_seq
                 .checked_add(1)
@@ -1020,9 +1484,27 @@ impl RuntimeProjection {
             }
 
             next.apply_event(event)?;
+            if let RuntimeEventBodyV2::ReviewApproved(fact) = &event.body {
+                expected_review_execution = Some((
+                    fact.execution_id.clone().ok_or_else(|| {
+                        event_error(
+                            RuntimeEventErrorCode::InvalidExecutionBinding,
+                            "review.execution_id",
+                        )
+                    })?,
+                    fact.source_event_id.clone(),
+                    fact.intent_hash.clone(),
+                ));
+            }
             next.head_log_seq = event.log_seq;
             next.event_order.push(event.event_id.clone());
             known_ids.insert(event.event_id.clone());
+        }
+        if expected_review_execution.is_some() {
+            return Err(event_error(
+                RuntimeEventErrorCode::InvalidExecutionBinding,
+                "review.execution_id",
+            ));
         }
         let snapshot = next.to_snapshot();
         next.projection_hash = projection_hash(&snapshot);
@@ -1071,6 +1553,13 @@ impl RuntimeProjection {
             | RuntimeEventBodyV2::ExecutionReconcileRequired(body) => {
                 self.apply_execution_result(body)
             }
+            RuntimeEventBodyV2::ReviewProposed(body) => self.apply_review_proposed(body),
+            RuntimeEventBodyV2::ReviewApproved(body)
+            | RuntimeEventBodyV2::ReviewRejected(body)
+            | RuntimeEventBodyV2::ReviewDeferred(body)
+            | RuntimeEventBodyV2::ReviewWithdrawn(body)
+            | RuntimeEventBodyV2::ReviewExpired(body) => self.apply_review_transition(body),
+            RuntimeEventBodyV2::ReviewDecisionIgnored(body) => self.apply_review_ignored(body),
             RuntimeEventBodyV2::InteractionProposed(_)
             | RuntimeEventBodyV2::InteractionRejected(_) => Ok(()),
         }
@@ -1156,6 +1645,127 @@ impl RuntimeProjection {
                 compatibility_override: body.compatibility_override,
             },
         );
+        Ok(())
+    }
+
+    fn apply_review_proposed(&mut self, body: &ReviewFactV1) -> Result<(), RuntimeEventError> {
+        if self.reviews.contains_key(&body.review_id) {
+            return Err(event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.review_id",
+            ));
+        }
+        let command = self.commands.get(&body.source_event_id).ok_or_else(|| {
+            event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.source_event_id",
+            )
+        })?;
+        let gate = self.gates.get(&body.source_event_id).ok_or_else(|| {
+            event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.source_event_id",
+            )
+        })?;
+        if body.action != command.action
+            || body.action != gate.action
+            || body.intent_hash != command.intent_hash
+            || body.intent_hash != gate.intent_hash
+            || body.scope_app_id != command.scope_app_id
+            || body.scope_app_id != gate.scope_app_id
+            || body.manifest_hash != gate.manifest_hash
+            || gate.effective_decision != EffectiveDecision::Park
+            || !gate.enforced
+        {
+            return Err(event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.source_event_id",
+            ));
+        }
+        self.review_order.push(body.review_id.clone());
+        self.reviews.insert(
+            body.review_id.clone(),
+            RuntimeReviewProjection {
+                review_id: body.review_id.clone(),
+                source_event_id: body.source_event_id.clone(),
+                action: body.action.clone(),
+                intent_hash: body.intent_hash.clone(),
+                principal_id: body.principal_id.clone(),
+                scope_app_id: body.scope_app_id.clone(),
+                manifest_hash: body.manifest_hash.clone(),
+                proposed_at_ms: body.proposed_at_ms,
+                expires_at_ms: body.expires_at_ms,
+                status: ReviewStatus::Pending,
+                execution_id: None,
+                latest_response_id: None,
+                latest_observed_at_ms: None,
+                latest_code: None,
+                ignored_decision_count: 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn apply_review_transition(&mut self, body: &ReviewFactV1) -> Result<(), RuntimeEventError> {
+        let review = self.reviews.get_mut(&body.review_id).ok_or_else(|| {
+            event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.review_id",
+            )
+        })?;
+        require_projected_review_identity(review, body)?;
+        let legal = match (review.status, body.status) {
+            (ReviewStatus::Pending, ReviewStatus::Deferred)
+            | (
+                ReviewStatus::Pending | ReviewStatus::Deferred,
+                ReviewStatus::Approved
+                | ReviewStatus::Rejected
+                | ReviewStatus::Withdrawn
+                | ReviewStatus::Expired,
+            ) => true,
+            _ => false,
+        };
+        if !legal {
+            return Err(event_error(
+                RuntimeEventErrorCode::InvalidStateTransition,
+                "body.status",
+            ));
+        }
+        review.status = body.status;
+        review.execution_id = body.execution_id.clone();
+        review.latest_response_id = body.response_id.clone();
+        review.latest_observed_at_ms = body.observed_at_ms;
+        review.latest_code = None;
+        Ok(())
+    }
+
+    fn apply_review_ignored(&mut self, body: &ReviewFactV1) -> Result<(), RuntimeEventError> {
+        let review = self.reviews.get_mut(&body.review_id).ok_or_else(|| {
+            event_error(
+                RuntimeEventErrorCode::InvalidSourceBinding,
+                "body.review_id",
+            )
+        })?;
+        require_projected_review_identity(review, body)?;
+        if review.status != body.status {
+            return Err(event_error(
+                RuntimeEventErrorCode::InvalidStateTransition,
+                "body.status",
+            ));
+        }
+        review.latest_response_id = body.response_id.clone();
+        review.latest_observed_at_ms = body.observed_at_ms;
+        review.latest_code = body.code.clone();
+        review.ignored_decision_count =
+            review
+                .ignored_decision_count
+                .checked_add(1)
+                .ok_or_else(|| {
+                    event_error(
+                        RuntimeEventErrorCode::InvalidProjection,
+                        "review.ignored_decision_count",
+                    )
+                })?;
         Ok(())
     }
 
@@ -1262,7 +1872,13 @@ impl RuntimeProjection {
                 "body.intent_hash",
             ));
         }
-        if !is_executable(gate.effective_decision) {
+        let review_authorized = self.reviews.values().any(|review| {
+            review.source_event_id == source_event_id
+                && review.intent_hash == intent_hash
+                && review.status == ReviewStatus::Approved
+                && review.execution_id.as_deref() == Some(execution_id)
+        });
+        if !is_executable(gate.effective_decision) && !review_authorized {
             return Err(event_error(
                 RuntimeEventErrorCode::InvalidSourceBinding,
                 "body.source_event_id",
@@ -1309,7 +1925,7 @@ impl RuntimeProjection {
     /// Verifies untrusted projection bytes against the complete validated event history.
     ///
     /// A projection hash is only a deterministic checksum. Authoritative state is
-    /// always replayed from the V2 log and compared field-for-field.
+    /// always replayed from the V3 log and compared field-for-field.
     pub fn verify_snapshot(
         history: &[RuntimeEvent],
         snapshot: &RuntimeProjectionSnapshotV2,
@@ -1333,11 +1949,13 @@ impl RuntimeProjection {
             event_order: self.event_order.clone(),
             source_event_ids: self.source_event_ids.clone(),
             execution_order: self.execution_order.clone(),
+            review_order: self.review_order.clone(),
             requests: self.requests.clone(),
             apps: self.apps.clone(),
             commands: self.commands.clone(),
             gates: self.gates.clone(),
             executions: self.executions.clone(),
+            reviews: self.reviews.clone(),
             projection_hash: self.projection_hash.clone(),
         }
     }
@@ -1352,6 +1970,10 @@ impl RuntimeProjection {
 
     pub fn source_event_ids(&self) -> &[String] {
         &self.source_event_ids
+    }
+
+    pub fn review_order(&self) -> &[String] {
+        &self.review_order
     }
 
     pub fn requests(&self) -> &BTreeMap<String, BTreeMap<String, RuntimeRequestProjection>> {
@@ -1370,6 +1992,10 @@ impl RuntimeProjection {
         &self.executions
     }
 
+    pub fn reviews(&self) -> &BTreeMap<String, RuntimeReviewProjection> {
+        &self.reviews
+    }
+
     pub fn projection_hash(&self) -> &str {
         &self.projection_hash
     }
@@ -1382,11 +2008,13 @@ impl RuntimeProjection {
             event_order: snapshot.event_order,
             source_event_ids: snapshot.source_event_ids,
             execution_order: snapshot.execution_order,
+            review_order: snapshot.review_order,
             requests: snapshot.requests,
             apps: snapshot.apps,
             commands: snapshot.commands,
             gates: snapshot.gates,
             executions: snapshot.executions,
+            reviews: snapshot.reviews,
             projection_hash: snapshot.projection_hash,
         }
     }
@@ -1404,6 +2032,28 @@ fn require_projected_execution_identity(
         return Err(event_error(
             RuntimeEventErrorCode::InvalidExecutionBinding,
             "body.execution_id",
+        ));
+    }
+    Ok(())
+}
+
+fn require_projected_review_identity(
+    projection: &RuntimeReviewProjection,
+    fact: &ReviewFactV1,
+) -> Result<(), RuntimeEventError> {
+    if projection.review_id != fact.review_id
+        || projection.source_event_id != fact.source_event_id
+        || projection.action != fact.action
+        || projection.intent_hash != fact.intent_hash
+        || projection.principal_id != fact.principal_id
+        || projection.scope_app_id != fact.scope_app_id
+        || projection.manifest_hash != fact.manifest_hash
+        || projection.proposed_at_ms != fact.proposed_at_ms
+        || projection.expires_at_ms != fact.expires_at_ms
+    {
+        return Err(event_error(
+            RuntimeEventErrorCode::InvalidSourceBinding,
+            "body.review_id",
         ));
     }
     Ok(())
@@ -1461,6 +2111,7 @@ fn validate_projection_snapshot(
 
     validate_interaction_projection(snapshot, &known_ids)?;
     validate_source_projection(snapshot, &known_ids)?;
+    validate_review_projection(snapshot)?;
     validate_execution_projection(snapshot)?;
 
     if snapshot.projection_hash != projection_hash(snapshot) {
@@ -1581,10 +2232,16 @@ fn validate_execution_projection(
         let Some(gate) = snapshot.gates.get(&execution.source_event_id) else {
             return Err(invalid_projection("projection.executions"));
         };
+        let review_authorized = snapshot.reviews.values().any(|review| {
+            review.source_event_id == execution.source_event_id
+                && review.intent_hash == execution.intent_hash
+                && review.status == ReviewStatus::Approved
+                && review.execution_id.as_deref() == Some(execution_id.as_str())
+        });
         if execution_id != &execution.execution_id
             || execution.intent_hash != command.intent_hash
             || execution.intent_hash != gate.intent_hash
-            || !is_executable(gate.effective_decision)
+            || (!is_executable(gate.effective_decision) && !review_authorized)
             || (gate.effective_decision == EffectiveDecision::Query
                 && execution.retry_class != RetryClass::ReplaySafe)
             || validate_runtime_execution_projection(execution).is_err()
@@ -1608,6 +2265,76 @@ fn validate_execution_projection(
     }) != Some(started)
     {
         return Err(invalid_projection("projection.execution_order"));
+    }
+    Ok(())
+}
+
+fn validate_review_projection(
+    snapshot: &RuntimeProjectionSnapshotV2,
+) -> Result<(), RuntimeEventError> {
+    let review_ids = snapshot
+        .review_order
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if review_ids.len() != snapshot.review_order.len()
+        || review_ids != snapshot.reviews.keys().cloned().collect()
+    {
+        return Err(invalid_projection("projection.review_order"));
+    }
+    for (review_id, review) in &snapshot.reviews {
+        let Some(command) = snapshot.commands.get(&review.source_event_id) else {
+            return Err(invalid_projection("projection.reviews"));
+        };
+        let Some(gate) = snapshot.gates.get(&review.source_event_id) else {
+            return Err(invalid_projection("projection.reviews"));
+        };
+        if review_id != &review.review_id
+            || validate_review_id("projection.reviews.review_id", review_id).is_err()
+            || review.action != command.action
+            || review.intent_hash != command.intent_hash
+            || review.scope_app_id != command.scope_app_id
+            || review.proposed_at_ms.checked_add(REVIEW_LIFETIME_MS) != Some(review.expires_at_ms)
+            || (matches!(
+                review.status,
+                ReviewStatus::Pending | ReviewStatus::Deferred
+            ) && (gate.effective_decision != EffectiveDecision::Park
+                || review.manifest_hash != gate.manifest_hash))
+        {
+            return Err(invalid_projection("projection.reviews"));
+        }
+        validate_bounded(
+            "projection.reviews.principal_id",
+            &review.principal_id,
+            ID_LIMIT,
+        )?;
+        validate_optional_bounded(
+            "projection.reviews.response_id",
+            review.latest_response_id.as_deref(),
+            ID_LIMIT,
+        )?;
+        if let Some(code) = review.latest_code.as_deref() {
+            validate_action("projection.reviews.code", code)?;
+        }
+        match review.status {
+            ReviewStatus::Approved => {
+                let Some(execution_id) = review.execution_id.as_deref() else {
+                    return Err(invalid_projection("projection.reviews.execution_id"));
+                };
+                let Some(execution) = snapshot.executions.get(execution_id) else {
+                    return Err(invalid_projection("projection.reviews.execution_id"));
+                };
+                if execution.source_event_id != review.source_event_id
+                    || execution.intent_hash != review.intent_hash
+                {
+                    return Err(invalid_projection("projection.reviews.execution_id"));
+                }
+            }
+            _ if review.execution_id.is_some() => {
+                return Err(invalid_projection("projection.reviews.execution_id"));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
