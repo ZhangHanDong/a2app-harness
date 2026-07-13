@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use shared::{AgentDoc, IngressDoc};
 use tokio::runtime::Runtime;
 
+mod ingress;
+
 // ── Ports ────────────────────────────────────────────────────────────────
 
 /// JSON WebSocket — pi extension ↔ harness (simple JSON messages, no CRDT)
@@ -354,8 +356,30 @@ async fn background_main(headless: bool) {
         doc: doc_handle.clone(),
         pi_tx: tokio::sync::broadcast::channel(16).0,
         pending_interaction: pending_interaction.clone(),
+        ingress_runtime: ingress::IngressRuntime::new(host_identity.transport_principal_id.clone()),
+        typed_pi_tx: None,
     };
     let bridge = std::sync::Arc::new(tokio::sync::Mutex::new(bridge_state));
+
+    let bridge_for_ingress = bridge.clone();
+    let ingress_doc_for_changes = ingress_doc_handle.clone();
+    tokio::spawn(async move {
+        let mut ingress_changes = ingress_doc_for_changes.changes();
+        while ingress_changes.next().await.is_some() {
+            let mut bridge = bridge_for_ingress.lock().await;
+            match bridge
+                .ingress_runtime
+                .process_document(&ingress_doc_for_changes)
+            {
+                Ok(()) => {
+                    bridge.flush_typed_outbound();
+                }
+                Err(error) => {
+                    eprintln!("[harness] ingress change rejected: {error}");
+                }
+            }
+        }
+    });
 
     let bridge_for_ws = bridge.clone();
     let doc_id_for_http = doc_id.clone();
@@ -589,6 +613,38 @@ struct BridgeState {
     /// bridge loop clears user_response tracking on next iteration so the
     /// resulting user_response is forwarded even if the value hasn't changed.
     pending_interaction: Arc<AtomicBool>,
+    /// Process-lifetime typed-ingress reducer and in-memory outbound queue.
+    ingress_runtime: ingress::IngressRuntime,
+    /// The current Pi WebSocket forwarding task. This is intentionally
+    /// separate from the bounded legacy broadcast channel above.
+    typed_pi_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+impl BridgeState {
+    fn register_typed_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<String>) {
+        self.typed_pi_tx = Some(sender);
+        self.flush_typed_outbound();
+    }
+
+    fn unregister_typed_sender(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<String>) {
+        if self
+            .typed_pi_tx
+            .as_ref()
+            .is_some_and(|current| current.same_channel(sender))
+        {
+            self.typed_pi_tx = None;
+        }
+    }
+
+    fn flush_typed_outbound(&mut self) {
+        let sender = self.typed_pi_tx.clone();
+        if matches!(
+            self.ingress_runtime.flush(sender.as_ref()),
+            ingress::FlushResult::ClosedReceiver
+        ) {
+            self.typed_pi_tx = None;
+        }
+    }
 }
 
 // ── Handle pi WebSocket connection ───────────────────────────────────────
@@ -617,6 +673,8 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     // Send welcome
     send_to_pi(HarnessToPiMsg::Welcome);
     eprintln!("[harness] pi connected");
+
+    bridge.lock().await.register_typed_sender(fwd_tx.clone());
 
     // Subscribe to the broadcast channel for doc changes
     let mut pi_rx = bridge.lock().await.pi_tx.subscribe();
@@ -834,6 +892,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     }
 
     eprintln!("[harness] pi disconnected");
+    bridge.lock().await.unregister_typed_sender(&fwd_tx);
     fwd_handle.abort();
 }
 
