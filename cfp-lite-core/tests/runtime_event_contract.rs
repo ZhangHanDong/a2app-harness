@@ -85,6 +85,33 @@ fn gate_binding(
     executor_kind: Option<ExecutorKind>,
     retry_class: Option<RetryClass>,
 ) -> GateBindingV1 {
+    gate_binding_with_manifest(
+        source_event_id,
+        "a".repeat(64),
+        profile,
+        permission,
+        policy_decision,
+        effective_decision,
+        enforced,
+        compatibility_override,
+        executor_kind,
+        retry_class,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_binding_with_manifest(
+    source_event_id: &str,
+    manifest_hash: String,
+    profile: GateProfile,
+    permission: Option<PermissionLevel>,
+    policy_decision: PolicyDecision,
+    effective_decision: EffectiveDecision,
+    enforced: bool,
+    compatibility_override: bool,
+    executor_kind: Option<ExecutorKind>,
+    retry_class: Option<RetryClass>,
+) -> GateBindingV1 {
     let intent = ExecutionIntent::try_new(
         "agent.ask",
         serde_json::json!({
@@ -107,7 +134,7 @@ fn gate_binding(
         Scope {
             app_id: "app:chat".into(),
         },
-        "a".repeat(64),
+        manifest_hash,
         profile,
         permission,
         policy_decision,
@@ -222,6 +249,295 @@ fn assert_untrusted_terminal_snapshot_rejected(
     assert_eq!(error.code, RuntimeEventErrorCode::InvalidProjection);
     assert_eq!(error.field.as_deref(), Some("projection.executions"));
     assert_eq!(serde_json::to_vec(projection).unwrap(), before);
+}
+
+#[test]
+fn test_runtime_event_parked_gate_can_be_superseded_by_new_manifest() {
+    let source_event_id = "source:regate";
+    let parked_a = gate_binding_with_manifest(
+        source_event_id,
+        "a".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    );
+    let parked_b = gate_binding_with_manifest(
+        source_event_id,
+        "b".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    );
+    let executable = gate_binding_with_manifest(
+        source_event_id,
+        "c".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::AutoExecutable),
+        PolicyDecision::AutoExecutable,
+        EffectiveDecision::Dispatch,
+        true,
+        false,
+        Some(ExecutorKind::RuntimeMutation),
+        Some(RetryClass::ReplaySafe),
+    );
+    let (requested_book, requested) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: executable.clone(),
+        },
+    );
+    let execution_id = requested_book.to_snapshot().ledger[0].execution_id.clone();
+    let history = vec![
+        RuntimeEvent::command_received(1, &parked_a, None).unwrap(),
+        RuntimeEvent::capability_evaluated(
+            2,
+            "event:regate:park-a",
+            &parked_a,
+            Some(source_event_id.into()),
+        )
+        .unwrap(),
+        RuntimeEvent::capability_evaluated(
+            3,
+            "event:regate:park-b",
+            &parked_b,
+            Some("event:regate:park-a".into()),
+        )
+        .unwrap(),
+        RuntimeEvent::capability_evaluated(
+            4,
+            "event:regate:auto",
+            &executable,
+            Some("event:regate:park-b".into()),
+        )
+        .unwrap(),
+        RuntimeEvent::execution_requested(
+            5,
+            "event:regate:requested",
+            &requested_book,
+            &requested,
+            Some("event:regate:auto".into()),
+        )
+        .unwrap(),
+    ];
+
+    let projection = RuntimeProjection::rebuild(&history)
+        .expect("a parked gate must accept a new-manifest executable evaluation");
+    assert_eq!(
+        projection.gates()[source_event_id].manifest_hash,
+        "c".repeat(64)
+    );
+    assert_eq!(
+        projection.gates()[source_event_id].effective_decision,
+        EffectiveDecision::Dispatch
+    );
+    assert_eq!(projection.executions().len(), 1);
+    assert_eq!(
+        projection.executions()[&execution_id].state,
+        ExecutionState::Requested
+    );
+    assert_eq!(projection.to_snapshot().execution_order, [execution_id]);
+    assert_eq!(
+        RuntimeProjection::verify_snapshot(&history, &projection.to_snapshot()).unwrap(),
+        projection
+    );
+
+    let duplicate_request = RuntimeEvent::execution_requested(
+        6,
+        "event:regate:requested-again",
+        &requested_book,
+        &requested,
+        Some("event:regate:requested".into()),
+    )
+    .unwrap();
+    let before = serde_json::to_vec(&projection).unwrap();
+    let error = projection.apply(&[duplicate_request]).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidExecutionBinding);
+    assert_eq!(error.field.as_deref(), Some("body.execution_id"));
+    assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+}
+
+#[test]
+fn test_runtime_event_gate_supersession_rejects_duplicates_and_non_park_gates() {
+    let parked = gate_binding_with_manifest(
+        "source:same-manifest",
+        "a".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    );
+    let projection = RuntimeProjection::rebuild(&[
+        RuntimeEvent::command_received(1, &parked, None).unwrap(),
+        RuntimeEvent::capability_evaluated(
+            2,
+            "event:same-manifest:gate",
+            &parked,
+            Some("source:same-manifest".into()),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let duplicate = RuntimeEvent::capability_evaluated(
+        3,
+        "event:same-manifest:duplicate",
+        &parked,
+        Some("event:same-manifest:gate".into()),
+    )
+    .unwrap();
+    let before = serde_json::to_vec(&projection).unwrap();
+    let error = projection.apply(&[duplicate]).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+    assert_eq!(error.field.as_deref(), Some("body.source_event_id"));
+    assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+
+    let immutable_gate_pairs = [
+        (
+            gate_binding_with_manifest(
+                "source:immutable-query",
+                "a".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::ReadOnly),
+                PolicyDecision::ReadOnly,
+                EffectiveDecision::Query,
+                true,
+                false,
+                Some(ExecutorKind::RuntimeQuery),
+                Some(RetryClass::ReplaySafe),
+            ),
+            gate_binding_with_manifest(
+                "source:immutable-query",
+                "b".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::ReadOnly),
+                PolicyDecision::ReadOnly,
+                EffectiveDecision::Query,
+                true,
+                false,
+                Some(ExecutorKind::RuntimeQuery),
+                Some(RetryClass::ReplaySafe),
+            ),
+        ),
+        (
+            gate_binding_with_manifest(
+                "source:immutable-dispatch",
+                "a".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::AutoExecutable),
+                PolicyDecision::AutoExecutable,
+                EffectiveDecision::Dispatch,
+                true,
+                false,
+                Some(ExecutorKind::RuntimeMutation),
+                Some(RetryClass::ReplaySafe),
+            ),
+            gate_binding_with_manifest(
+                "source:immutable-dispatch",
+                "b".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::AutoExecutable),
+                PolicyDecision::AutoExecutable,
+                EffectiveDecision::Dispatch,
+                true,
+                false,
+                Some(ExecutorKind::RuntimeMutation),
+                Some(RetryClass::ReplaySafe),
+            ),
+        ),
+        (
+            gate_binding_with_manifest(
+                "source:immutable-compatibility",
+                "a".repeat(64),
+                GateProfile::Shadow,
+                Some(PermissionLevel::RequiresConfirmation),
+                PolicyDecision::Park,
+                EffectiveDecision::CompatibilityDispatch,
+                false,
+                true,
+                Some(ExecutorKind::Control),
+                Some(RetryClass::ReplaySafe),
+            ),
+            gate_binding_with_manifest(
+                "source:immutable-compatibility",
+                "b".repeat(64),
+                GateProfile::Shadow,
+                Some(PermissionLevel::RequiresConfirmation),
+                PolicyDecision::Park,
+                EffectiveDecision::CompatibilityDispatch,
+                false,
+                true,
+                Some(ExecutorKind::Control),
+                Some(RetryClass::ReplaySafe),
+            ),
+        ),
+        (
+            gate_binding_with_manifest(
+                "source:immutable-refuse",
+                "a".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::Forbidden),
+                PolicyDecision::RefuseForbidden,
+                EffectiveDecision::Refuse,
+                true,
+                false,
+                None,
+                None,
+            ),
+            gate_binding_with_manifest(
+                "source:immutable-refuse",
+                "b".repeat(64),
+                GateProfile::Enforce,
+                Some(PermissionLevel::Forbidden),
+                PolicyDecision::RefuseForbidden,
+                EffectiveDecision::Refuse,
+                true,
+                false,
+                None,
+                None,
+            ),
+        ),
+    ];
+
+    for (existing, replacement) in immutable_gate_pairs {
+        let source_event_id = existing.source_event_id();
+        let gate_event_id = format!("event:{source_event_id}:gate");
+        let projection = RuntimeProjection::rebuild(&[
+            RuntimeEvent::command_received(1, &existing, None).unwrap(),
+            RuntimeEvent::capability_evaluated(
+                2,
+                gate_event_id.clone(),
+                &existing,
+                Some(source_event_id.into()),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let candidate = RuntimeEvent::capability_evaluated(
+            3,
+            format!("event:{source_event_id}:replacement"),
+            &replacement,
+            Some(gate_event_id),
+        )
+        .unwrap();
+        let before = serde_json::to_vec(&projection).unwrap();
+        let error = projection.apply(&[candidate]).unwrap_err();
+        assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+        assert_eq!(error.field.as_deref(), Some("body.source_event_id"));
+        assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+    }
 }
 
 #[test]

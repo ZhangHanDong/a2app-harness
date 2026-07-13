@@ -1129,7 +1129,10 @@ impl RuntimeProjection {
                 "body.scope_app_id",
             ));
         }
-        if self.gates.contains_key(&body.source_event_id) {
+        if let Some(existing) = self.gates.get(&body.source_event_id)
+            && (existing.effective_decision != EffectiveDecision::Park
+                || existing.manifest_hash == body.manifest_hash)
+        {
             return Err(event_error(
                 RuntimeEventErrorCode::InvalidSourceBinding,
                 "body.source_event_id",
