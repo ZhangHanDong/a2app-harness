@@ -361,25 +361,10 @@ async fn background_main(headless: bool) {
     };
     let bridge = std::sync::Arc::new(tokio::sync::Mutex::new(bridge_state));
 
-    let bridge_for_ingress = bridge.clone();
-    let ingress_doc_for_changes = ingress_doc_handle.clone();
-    tokio::spawn(async move {
-        let mut ingress_changes = ingress_doc_for_changes.changes();
-        while ingress_changes.next().await.is_some() {
-            let mut bridge = bridge_for_ingress.lock().await;
-            match bridge
-                .ingress_runtime
-                .process_document(&ingress_doc_for_changes)
-            {
-                Ok(()) => {
-                    bridge.flush_typed_outbound();
-                }
-                Err(error) => {
-                    eprintln!("[harness] ingress change rejected: {error}");
-                }
-            }
-        }
-    });
+    tokio::spawn(run_ingress_change_loop(
+        ingress_doc_handle.clone(),
+        bridge.clone(),
+    ));
 
     let bridge_for_ws = bridge.clone();
     let doc_id_for_http = doc_id.clone();
@@ -643,6 +628,29 @@ impl BridgeState {
             ingress::FlushResult::ClosedReceiver
         ) {
             self.typed_pi_tx = None;
+        }
+    }
+}
+
+async fn run_ingress_change_loop(
+    ingress_document: DocHandle,
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+) {
+    // samod's change stream only reports future changes. Register it before
+    // reading the current snapshot so preexisting items are processed now and
+    // changes racing with that read are already queued for the next iteration.
+    let mut ingress_changes = ingress_document.changes();
+    loop {
+        {
+            let mut bridge = bridge.lock().await;
+            match bridge.ingress_runtime.process_document(&ingress_document) {
+                Ok(()) => bridge.flush_typed_outbound(),
+                Err(error) => eprintln!("[harness] ingress change rejected: {error}"),
+            }
+        }
+
+        if ingress_changes.next().await.is_none() {
+            break;
         }
     }
 }
@@ -984,5 +992,76 @@ mod tests {
             .is_err(),
             "runtime and ingress document IDs must remain distinct"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ingress_change_loop_processes_preexisting_snapshot() {
+        let principal_id = "transport:makepad-host:startup";
+        let producer_id = "makepad-host:startup";
+        let mut prepopulated = automerge::Automerge::new();
+        {
+            let mut tx = prepopulated.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                &IngressDoc {
+                    schema_version: 1,
+                    notify_items: vec![shared::NotifyInboxItem {
+                        protocol: "cfp-lite/0.1".into(),
+                        producer_id: producer_id.into(),
+                        producer_sequence: 1,
+                        ingress_id: format!("{producer_id}:1"),
+                        request_id: format!("{producer_id}:1"),
+                        app_id: "app:startup".into(),
+                        claimed_actor: None,
+                        action: "agent.ask".into(),
+                        payload_json: r#"{"message":"already present"}"#.into(),
+                        created_at: "1700000000000".into(),
+                    }],
+                    acks: Vec::new(),
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(prepopulated).await.unwrap();
+        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
+            doc: runtime_doc,
+            pi_tx: tokio::sync::broadcast::channel(16).0,
+            pending_interaction: Arc::new(AtomicBool::new(false)),
+            ingress_runtime: ingress::IngressRuntime::new(principal_id),
+            typed_pi_tx: Some(typed_tx),
+        }));
+
+        let loop_task = tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
+        let message = tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
+            .await
+            .expect("preexisting ingress must not wait for a later CRDT change")
+            .expect("typed sender must remain open");
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(message["type"], "interaction.proposed");
+        assert_eq!(message["event_id"], format!("{producer_id}:1"));
+        assert_eq!(message["transport_principal_id"], principal_id);
+
+        let acks = ingress_doc.with_document(|document| {
+            autosurgeon::hydrate_prop::<_, Vec<shared::IngressAck>, _, _>(
+                document,
+                &automerge::ROOT,
+                "acks",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            acks,
+            vec![shared::IngressAck {
+                transport_principal_id: principal_id.into(),
+                producer_id: producer_id.into(),
+                through_sequence: 1,
+            }]
+        );
+        loop_task.abort();
     }
 }
