@@ -1858,6 +1858,12 @@ fn validate_policy_fields(
                 "watermark cannot be below the active profile",
             ));
         }
+        if watermark == GateProfile::Enforce && activation.profile != GateProfile::Enforce {
+            return Err(invalid_candidate(
+                "policy_activation",
+                "an enforce watermark requires an enforce active profile",
+            ));
+        }
         for snapshot in parked {
             let binding = GateBindingV1::try_from_snapshot(snapshot.clone()).map_err(|_| {
                 invalid_candidate("parked_bindings", "parked binding snapshot is invalid")
@@ -3930,6 +3936,36 @@ mod tests {
 
         let error = match AuthorityStore::open(directory.path()) {
             Ok(_) => panic!("profile watermark regression must not reopen"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), AuthorityStoreErrorCode::CorruptWal);
+    }
+
+    #[test]
+    fn test_authority_wal_rejects_enforce_watermark_with_shadow_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let shadow = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON).unwrap();
+        activate_test_policy(&mut store, &shadow);
+        assert_eq!(store.state().profile_watermark, Some(GateProfile::Shadow));
+        assert_eq!(
+            store.state().policy_activation.as_ref().unwrap().profile,
+            GateProfile::Shadow
+        );
+
+        let mut forged_state = store.state().clone();
+        forged_state.profile_watermark = Some(GateProfile::Enforce);
+        let forged_hash = hash_serialized(&forged_state).unwrap();
+        let wal = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let last_commit = decoded_commits(&wal).len() - 1;
+        drop(store);
+        rewrite_wal_commit(directory.path(), last_commit, |commit| {
+            commit.profile_watermark_after = Some(GateProfile::Enforce);
+            commit.state_hash_after = forged_hash;
+        });
+
+        let error = match AuthorityStore::open(directory.path()) {
+            Ok(_) => panic!("enforce watermark with Shadow activation must not reopen"),
             Err(error) => error,
         };
         assert_eq!(error.code(), AuthorityStoreErrorCode::CorruptWal);
