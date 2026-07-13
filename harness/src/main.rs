@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
     ExecutionIntent, ExecutionState, ExecutorKind, GateBindingV1, Principal, stable_execution_id,
 };
-use shared::{AgentDoc, IngressDoc};
+use shared::{AgentDoc, IngressDoc, ReviewDoc};
 
 mod authority_store;
 mod capability;
 mod execution;
 mod ingress;
+mod review;
 
 // ── Ports ────────────────────────────────────────────────────────────────
 
@@ -187,6 +188,7 @@ enum HarnessToPiMsg {
 struct HostChannelIdentity {
     host_channel_id: uuid::Uuid,
     producer_id: String,
+    review_producer_id: String,
     transport_principal_id: String,
 }
 
@@ -194,6 +196,7 @@ impl HostChannelIdentity {
     fn from_uuid(host_channel_id: uuid::Uuid) -> Self {
         Self {
             producer_id: format!("makepad-host:{host_channel_id}"),
+            review_producer_id: format!("makepad-host-review:{host_channel_id}"),
             transport_principal_id: format!("transport:makepad-host:{host_channel_id}"),
             host_channel_id,
         }
@@ -205,7 +208,9 @@ struct HostSpawnConfig {
     binary_path: PathBuf,
     runtime_doc_id: String,
     ingress_doc_id: String,
+    review_doc_id: String,
     producer_id: String,
+    review_producer_id: String,
     ws_url: String,
     ready_marker: String,
     transport_principal_id: String,
@@ -216,21 +221,28 @@ impl HostSpawnConfig {
         binary_path: impl Into<PathBuf>,
         runtime_doc_id: impl Into<String>,
         ingress_doc_id: impl Into<String>,
+        review_doc_id: impl Into<String>,
         ws_url: impl Into<String>,
         ready_marker: impl Into<String>,
         identity: &HostChannelIdentity,
     ) -> Result<Self, &'static str> {
         let runtime_doc_id = runtime_doc_id.into();
         let ingress_doc_id = ingress_doc_id.into();
-        if runtime_doc_id == ingress_doc_id {
-            return Err("runtime and ingress document IDs must be distinct");
+        let review_doc_id = review_doc_id.into();
+        if runtime_doc_id == ingress_doc_id
+            || runtime_doc_id == review_doc_id
+            || ingress_doc_id == review_doc_id
+        {
+            return Err("runtime, ingress, and review document IDs must be distinct");
         }
 
         Ok(Self {
             binary_path: binary_path.into(),
             runtime_doc_id,
             ingress_doc_id,
+            review_doc_id,
             producer_id: identity.producer_id.clone(),
+            review_producer_id: identity.review_producer_id.clone(),
             ws_url: ws_url.into(),
             ready_marker: ready_marker.into(),
             transport_principal_id: identity.transport_principal_id.clone(),
@@ -246,6 +258,8 @@ impl HostSpawnConfig {
             ("MAKEPAD_HOST_DOC_ID", &self.runtime_doc_id),
             ("MAKEPAD_HOST_INGRESS_DOC_ID", &self.ingress_doc_id),
             ("MAKEPAD_HOST_PRODUCER_ID", &self.producer_id),
+            ("MAKEPAD_HOST_REVIEW_DOC_ID", &self.review_doc_id),
+            ("MAKEPAD_HOST_REVIEW_PRODUCER_ID", &self.review_producer_id),
             ("MAKEPAD_HOST_WS_URL", &self.ws_url),
             ("MAKEPAD_HOST_READY_MARKER", &self.ready_marker),
         ]
@@ -290,6 +304,14 @@ fn fresh_ingress_document() -> automerge::Automerge {
     document
 }
 
+fn fresh_review_document() -> automerge::Automerge {
+    let mut document = automerge::Automerge::new();
+    let mut tx = document.transaction();
+    autosurgeon::reconcile(&mut tx, &ReviewDoc::default()).expect("reconcile default review doc");
+    tx.commit();
+    document
+}
+
 async fn create_runtime_and_ingress_documents(repo: &samod::Repo) -> (DocHandle, DocHandle) {
     let runtime_doc = repo
         .create(fresh_agent_document())
@@ -305,6 +327,19 @@ async fn create_runtime_and_ingress_documents(repo: &samod::Repo) -> (DocHandle,
         "runtime and ingress documents must have distinct IDs"
     );
     (runtime_doc, ingress_doc)
+}
+
+async fn create_runtime_ingress_and_review_documents(
+    repo: &samod::Repo,
+) -> (DocHandle, DocHandle, DocHandle) {
+    let (runtime_doc, ingress_doc) = create_runtime_and_ingress_documents(repo).await;
+    let review_doc = repo
+        .create(fresh_review_document())
+        .await
+        .expect("create review document");
+    assert_ne!(runtime_doc.document_id(), review_doc.document_id());
+    assert_ne!(ingress_doc.document_id(), review_doc.document_id());
+    (runtime_doc, ingress_doc, review_doc)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -513,6 +548,86 @@ fn project_gate_execution_views(
     project_gate_execution_views_with(document, store, reconcile_gate_execution_views)
 }
 
+fn review_status_name(status: shared::cfp_lite::ReviewStatus) -> &'static str {
+    use shared::cfp_lite::ReviewStatus;
+
+    match status {
+        ReviewStatus::Pending => "pending",
+        ReviewStatus::Approved => "approved",
+        ReviewStatus::Rejected => "rejected",
+        ReviewStatus::Deferred => "deferred",
+        ReviewStatus::Withdrawn => "withdrawn",
+        ReviewStatus::Expired => "expired",
+    }
+}
+
+fn review_views_from_projection(
+    projection: &shared::cfp_lite::RuntimeProjectionSnapshotV2,
+) -> Result<Vec<shared::ReviewView>, AuthorityProjectionError> {
+    let start = projection
+        .review_order
+        .len()
+        .saturating_sub(shared::REVIEW_VIEW_LIMIT);
+    projection.review_order[start..]
+        .iter()
+        .map(|review_id| {
+            let review = projection.reviews.get(review_id).ok_or_else(|| {
+                AuthorityProjectionError::InvalidAuthorityState(format!(
+                    "missing ordered review {review_id}"
+                ))
+            })?;
+            Ok(shared::ReviewView {
+                review_id: review.review_id.clone(),
+                source_event_id: review.source_event_id.clone(),
+                app_id: review.scope_app_id.clone(),
+                action: review.action.clone(),
+                intent_hash: review.intent_hash.clone(),
+                reviewer_principal_id: review
+                    .latest_response_id
+                    .as_ref()
+                    .map(|_| review.principal_id.clone()),
+                manifest_hash: review.manifest_hash.clone(),
+                status: review_status_name(review.status).into(),
+                expires_at_ms: review.expires_at_ms,
+                code: review.latest_code.clone(),
+            })
+        })
+        .collect()
+}
+
+fn reconcile_review_views(
+    document: &mut automerge::Automerge,
+    views: &Vec<shared::ReviewView>,
+) -> Result<(), AuthorityProjectionError> {
+    let mut tx = document.transaction();
+    autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, "review_views", views)
+        .map_err(|error| AuthorityProjectionError::Reconcile(error.to_string()))?;
+    tx.commit();
+    Ok(())
+}
+
+fn project_review_views_with<F>(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+    reconcile: F,
+) -> Result<(), AuthorityProjectionError>
+where
+    F: FnOnce(
+        &mut automerge::Automerge,
+        &Vec<shared::ReviewView>,
+    ) -> Result<(), AuthorityProjectionError>,
+{
+    let views = review_views_from_projection(&store.state().projection)?;
+    document.with_document(|document| reconcile(document, &views))
+}
+
+fn project_review_views(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+) -> Result<(), AuthorityProjectionError> {
+    project_review_views_with(document, store, reconcile_review_views)
+}
+
 // ── Startup ──────────────────────────────────────────────────────────────
 
 fn main() {
@@ -545,6 +660,7 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
     // Authority and capability recovery is complete before creating CRDTs,
     // binding listeners, starting serve tasks, or spawning the Host.
     let mut authority_store = authority_store::AuthorityStore::open_from_env()?;
+    authority_store.commit_due_review_expiries(&authority_store.fence(), unix_epoch_millis())?;
     let capability_runtime = capability::CapabilityRuntime::from_env_and_builtin()?;
     let activation = authority_store::PolicyActivation {
         profile: capability_runtime.profile(),
@@ -563,9 +679,11 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
     let mut execution_runtime = execution::ExecutionRuntime::recover(&mut authority_store)?;
 
     let repo = samod::Repo::build_tokio().load().await;
-    let (doc_handle, ingress_doc_handle) = create_runtime_and_ingress_documents(&repo).await;
+    let (doc_handle, ingress_doc_handle, review_doc_handle) =
+        create_runtime_ingress_and_review_documents(&repo).await;
     let doc_id = doc_handle.document_id().to_string();
     let ingress_doc_id = ingress_doc_handle.document_id().to_string();
+    let review_doc_id = review_doc_handle.document_id().to_string();
     let host_identity = HostChannelIdentity::from_uuid(uuid::Uuid::new_v4());
     let mut authority_delivery = AuthorityDeliveryRuntime::new(authority_store);
     let mut ingress_runtime = ingress::IngressRuntime::with_capability(
@@ -573,6 +691,7 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
         headless,
         capability_runtime.clone(),
     );
+    let review_runtime = review::ReviewRuntime::new(authority_store::LOCAL_REVIEW_PRINCIPAL_ID);
     ingress_runtime.process_document(authority_delivery.store_mut(), &ingress_doc_handle)?;
     let (execution_sender, execution_receiver) = tokio::sync::mpsc::unbounded_channel();
     execution_runtime.register_sender(authority_delivery.store_mut(), execution_sender.clone())?;
@@ -580,9 +699,11 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
     let bridge_state = BridgeState {
         doc: doc_handle.clone(),
         ingress_doc: ingress_doc_handle.clone(),
+        review_doc: review_doc_handle.clone(),
         pi_tx: tokio::sync::broadcast::channel(16).0,
         pending_interaction: pending_interaction.clone(),
         ingress_runtime,
+        review_runtime,
         authority_delivery,
         capability_runtime,
         execution_runtime,
@@ -603,6 +724,7 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
     };
     eprintln!("[harness] runtime doc ID: {doc_id}");
     eprintln!("[harness] ingress doc ID: {ingress_doc_id}");
+    eprintln!("[harness] review doc ID: {review_doc_id}");
     eprintln!(
         "[harness] host channel: {} principal: {}",
         host_identity.host_channel_id, host_identity.transport_principal_id
@@ -660,6 +782,16 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
                     async move { body }
                 }
             }),
+        )
+        .route(
+            "/review_doc_id",
+            get({
+                let review_doc_id = review_doc_id.clone();
+                move || {
+                    let body = review_doc_id.clone();
+                    async move { body }
+                }
+            }),
         );
     let json_app = Router::new().merge(ws_routes).merge(info_routes);
     tokio::spawn(async move {
@@ -702,11 +834,12 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
             makepad_bin,
             &doc_id,
             &ingress_doc_id,
+            &review_doc_id,
             format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync"),
             &ready_marker,
             &host_identity,
         )
-        .expect("runtime and ingress document IDs must differ");
+        .expect("runtime, ingress, and review document IDs must differ");
         eprintln!(
             "[harness] spawning makepad-host: {}",
             spawn_config.binary_path().display()
@@ -760,6 +893,11 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
         ingress_doc_handle.clone(),
         bridge.clone(),
     ));
+    tokio::spawn(run_review_change_loop(
+        review_doc_handle.clone(),
+        bridge.clone(),
+    ));
+    tokio::spawn(run_review_expiry_loop(bridge.clone()));
     schedule_execution(bridge.clone());
 
     // Bridge loop: RuntimeDoc changes → typed adapters/correlated executors.
@@ -1319,6 +1457,7 @@ impl AuthorityDeliveryRuntime {
 struct BridgeState {
     doc: DocHandle,
     ingress_doc: DocHandle,
+    review_doc: DocHandle,
     /// Broadcast channel for pushing messages from the bridge loop
     /// to the connected pi WebSocket.
     pi_tx: tokio::sync::broadcast::Sender<String>,
@@ -1328,6 +1467,7 @@ struct BridgeState {
     pending_interaction: Arc<AtomicBool>,
     /// Process-lifetime typed-ingress reducer; durable outbound state lives in AuthorityStore.
     ingress_runtime: ingress::IngressRuntime,
+    review_runtime: review::ReviewRuntime,
     /// Harness-only durable state plus the process-local typed-delivery marker.
     authority_delivery: AuthorityDeliveryRuntime,
     capability_runtime: capability::CapabilityRuntime,
@@ -2788,9 +2928,13 @@ async fn run_execution_worker(
 fn project_authority_views(bridge: &mut BridgeState) -> bool {
     let head_result = project_authority_head(&bridge.doc, bridge.authority_delivery.store());
     let gate_result = project_gate_execution_views(&bridge.doc, bridge.authority_delivery.store());
+    let review_view_result = project_review_views(&bridge.doc, bridge.authority_delivery.store());
     let ack_result = bridge
         .ingress_runtime
         .project_authority_state(bridge.authority_delivery.store(), &bridge.ingress_doc);
+    let review_ack_result = bridge
+        .review_runtime
+        .project_authority_state(bridge.authority_delivery.store(), &bridge.review_doc);
     if let Err(error) = &head_result {
         eprintln!("[harness] rebuildable authority-head projection failed: {error}");
     }
@@ -2800,7 +2944,17 @@ fn project_authority_views(bridge: &mut BridgeState) -> bool {
     if let Err(error) = &gate_result {
         eprintln!("[harness] rebuildable gate/execution projection failed: {error}");
     }
-    head_result.is_ok() && ack_result.is_ok() && gate_result.is_ok()
+    if let Err(error) = &review_view_result {
+        eprintln!("[harness] rebuildable review-view projection failed: {error}");
+    }
+    if let Err(error) = &review_ack_result {
+        eprintln!("[harness] rebuildable review-ack projection failed: {error}");
+    }
+    head_result.is_ok()
+        && ack_result.is_ok()
+        && gate_result.is_ok()
+        && review_view_result.is_ok()
+        && review_ack_result.is_ok()
 }
 
 const PROJECTION_RETRY_ATTEMPTS: usize = 8;
@@ -2958,6 +3112,91 @@ async fn run_ingress_change_loop(
 
         if ingress_changes.next().await.is_none() {
             break;
+        }
+    }
+}
+
+async fn run_review_change_loop(
+    review_document: DocHandle,
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+) {
+    // Register first: samod reports only future changes, so this ordering
+    // covers both preexisting responses and responses racing the snapshot.
+    let mut review_changes = review_document.changes();
+    loop {
+        let projection_failed;
+        {
+            let mut bridge = bridge.lock().await;
+            let before_log_seq = bridge
+                .authority_delivery
+                .store()
+                .state()
+                .projection
+                .head_log_seq;
+            let BridgeState {
+                review_runtime,
+                authority_delivery,
+                ..
+            } = &mut *bridge;
+            if let Err(error) = review_runtime.process_document(
+                authority_delivery.store_mut(),
+                &review_document,
+                unix_epoch_millis(),
+            ) {
+                eprintln!(
+                    "[harness] review change rejected after preserving durable partial progress: {error}"
+                );
+            }
+            broadcast_authority_events_since(&bridge, before_log_seq);
+            projection_failed = !project_authority_views(&mut bridge);
+        }
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
+        }
+        schedule_execution(bridge.clone());
+
+        if review_changes.next().await.is_none() {
+            break;
+        }
+    }
+}
+
+async fn run_review_expiry_loop(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let (committed, projection_failed) = {
+            let mut bridge = bridge.lock().await;
+            let before_log_seq = bridge
+                .authority_delivery
+                .store()
+                .state()
+                .projection
+                .head_log_seq;
+            let fence = bridge.authority_delivery.store().fence();
+            let committed = match bridge
+                .authority_delivery
+                .store_mut()
+                .commit_due_review_expiries(&fence, unix_epoch_millis())
+            {
+                Ok(committed) => committed,
+                Err(error) => {
+                    eprintln!("[harness] review expiry commit failed: {error}");
+                    false
+                }
+            };
+            if committed {
+                broadcast_authority_events_since(&bridge, before_log_seq);
+            }
+            let projection_failed = committed && !project_authority_views(&mut bridge);
+            (committed, projection_failed)
+        };
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
+        }
+        if committed {
+            schedule_execution(bridge.clone());
         }
     }
 }
@@ -3378,11 +3617,13 @@ mod tests {
             .unwrap();
         let bridge = BridgeState {
             runtime_doc_incarnation: doc.document_id().to_string(),
+            review_doc: doc.clone(),
             doc,
             ingress_doc,
             pi_tx: tokio::sync::broadcast::channel(16).0,
             pending_interaction: Arc::new(AtomicBool::new(false)),
             ingress_runtime,
+            review_runtime: review::ReviewRuntime::new(authority_store::LOCAL_REVIEW_PRINCIPAL_ID),
             authority_delivery,
             capability_runtime,
             execution_runtime,
@@ -3462,6 +3703,7 @@ mod tests {
     fn without_authority_projection(mut agent: AgentDoc) -> AgentDoc {
         agent.authority_head = None;
         agent.gate_execution_views.clear();
+        agent.review_views.clear();
         agent
     }
 
@@ -3719,8 +3961,18 @@ mod tests {
             .1;
         assert!(
             background.find("AuthorityStore::open_from_env()").unwrap()
+                < background.find("commit_due_review_expiries").unwrap(),
+            "review expiry recovery must follow AuthorityStore recovery"
+        );
+        assert!(
+            background.find("commit_due_review_expiries").unwrap()
+                < background.find("activate_policy_with_review").unwrap(),
+            "due review expiry must precede manifest activation/re-gate"
+        );
+        assert!(
+            background.find("activate_policy_with_review").unwrap()
                 < background.find("Repo::build_tokio()").unwrap(),
-            "AuthorityStore recovery must precede every CRDT/network startup operation"
+            "authority recovery/expiry/regate must precede every CRDT/network startup operation"
         );
         let detached_background = ["std::thread::", "spawn(move ||"].concat();
         let fatal_exit = ["std::process::", "exit(1)"].concat();
@@ -3737,6 +3989,10 @@ mod tests {
             "makepad-host:123e4567-e89b-42d3-a456-426614174000"
         );
         assert_eq!(
+            identity.review_producer_id,
+            "makepad-host-review:123e4567-e89b-42d3-a456-426614174000"
+        );
+        assert_eq!(
             identity.transport_principal_id,
             "transport:makepad-host:123e4567-e89b-42d3-a456-426614174000"
         );
@@ -3745,6 +4001,7 @@ mod tests {
             "/workspace/target/debug/makepad-host",
             "runtime-doc-fixed",
             "ingress-doc-fixed",
+            "review-doc-fixed",
             "ws://127.0.0.1:2342/sync",
             "/tmp/makepad-host-ready-fixed.marker",
             &identity,
@@ -3763,6 +4020,11 @@ mod tests {
                 (
                     "MAKEPAD_HOST_PRODUCER_ID",
                     "makepad-host:123e4567-e89b-42d3-a456-426614174000"
+                ),
+                ("MAKEPAD_HOST_REVIEW_DOC_ID", "review-doc-fixed"),
+                (
+                    "MAKEPAD_HOST_REVIEW_PRODUCER_ID",
+                    "makepad-host-review:123e4567-e89b-42d3-a456-426614174000"
                 ),
                 ("MAKEPAD_HOST_WS_URL", "ws://127.0.0.1:2342/sync"),
                 (
@@ -3794,6 +4056,7 @@ mod tests {
                 "/workspace/target/debug/makepad-host",
                 "same-doc",
                 "same-doc",
+                "review-doc-fixed",
                 "ws://127.0.0.1:2342/sync",
                 "/tmp/makepad-host-ready-fixed.marker",
                 &identity,

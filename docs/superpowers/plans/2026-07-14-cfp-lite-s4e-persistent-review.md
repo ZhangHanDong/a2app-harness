@@ -366,11 +366,11 @@ git commit -m "feat(harness): persist review authority transactions"
 - Consumes: AuthorityStore Task 4 APIs and shared ReviewDoc/ReviewView.
 - Produces: review adapter/runtime, three-document startup, Host spawn env, change loop, expiry loop, and projection retry.
 
-- [ ] **Step 1: Write failing review ingress/ack test**
+- [x] **Step 1: Write failing review ingress/ack test**
 
 Add `test_review_ingress_dedupes_rejects_forgery_and_advances_ack` with initial snapshot items 2, malformed 1, duplicate 1, forged reviewer, unknown action, and legal 3. Register changes before processing snapshot, inject a racing item, and assert exact principal/ack/event/execution counts.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run:
 
@@ -380,23 +380,23 @@ cargo test -p harness test_review_ingress_dedupes_rejects_forgery_and_advances_a
 
 Expected: compile failure because `harness::review` and the review loop do not exist.
 
-- [ ] **Step 3: Implement the review adapter and loop**
+- [x] **Step 3: Implement the review adapter and loop**
 
 In `harness/src/review.rs`, define exact action/payload parsing, principal binding, a distinct review producer stream, and ack projection. Do not implement transition rules; call AuthorityStore.
 
 In `main.rs`, create `fresh_review_document`, add ReviewDoc and review producer identity to `HostSpawnConfig`, BridgeState, and startup config. Start `run_review_change_loop` only after all three documents and both listeners are ready. The loop must call `review_document.changes()` before hydrating the initial snapshot.
 
-- [ ] **Step 4: Write failing startup/projection test**
+- [x] **Step 4: Write failing startup/projection test**
 
 Add `test_review_startup_three_doc_contract_and_projection_rebuild`. Assert three distinct IDs, exact env names `MAKEPAD_HOST_REVIEW_DOC_ID` and `MAKEPAD_HOST_REVIEW_PRODUCER_ID`, recovered latest-64 views, and retry after injected reconcile failure without WAL change.
 
-- [ ] **Step 5: Implement startup expiry and projection**
+- [x] **Step 5: Implement startup expiry and projection**
 
 Before samod repo creation, compute `unix_epoch_millis()` in Harness and call the AuthorityStore due-expiry API. Add a Tokio interval that scans at one-second cadence but commits only when a review is due. Projection helpers must derive only from `store.state().projection` and use the existing single retry flag.
 
 Extend source-order tests so AuthorityStore open → due expiry → policy activation all occur before repo/listener/Host spawn.
 
-- [ ] **Step 6: Write and pass Pi/legacy bypass test**
+- [x] **Step 6: Write and pass Pi/legacy bypass test**
 
 Add `test_pi_legacy_and_gate_shaped_inputs_cannot_approve_review` before any adapter changes. Feed approved strings, unknown JSON keys, forged review/execution IDs, Host normal ingress, and debug payloads. Assert AuthorityStore generation/review/ledger/RuntimeDoc business fields stay byte-identical. No Pi protocol variant is added.
 
@@ -407,7 +407,7 @@ cargo test -p harness test_review -- --nocapture
 cargo test -p harness test_pi_legacy_and_gate_shaped_inputs_cannot_approve_review -- --nocapture
 ```
 
-- [ ] **Step 7: Commit Task 5**
+- [x] **Step 7: Commit Task 5**
 
 ```bash
 git add harness/src/review.rs harness/src/main.rs
