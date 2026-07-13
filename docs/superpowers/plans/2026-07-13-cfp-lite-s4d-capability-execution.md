@@ -556,6 +556,7 @@ git commit -m "feat(harness): atomically persist capability decisions"
 - Modify: `shared/src/lib.rs`
 - Create: `shared/tests/execution_projection_contract.rs`
 - Modify: `shared/tests/authority_head_contract.rs`
+- Modify: `shared/tests/ingress_doc_contract.rs` (AgentDoc compatibility fixture default for the new projection field only)
 - Modify: `harness/src/main.rs` (projection helper and test only)
 
 **Interfaces:**
@@ -612,7 +613,7 @@ Use `reconcile_prop` only for `gate_execution_views`; do not hydrate/reconcile t
 cargo test -p shared
 cargo test -p harness test_gate_execution_projection_round_trip_and_boundary -- --nocapture
 cargo check --workspace
-rustfmt --edition 2024 --check shared/src/lib.rs shared/tests/execution_projection_contract.rs shared/tests/authority_head_contract.rs harness/src/main.rs
+rustfmt --edition 2024 --check shared/src/lib.rs shared/tests/execution_projection_contract.rs shared/tests/authority_head_contract.rs shared/tests/ingress_doc_contract.rs harness/src/main.rs
 git diff --check
 ```
 
@@ -621,7 +622,7 @@ Expected: all PASS; legacy AgentDoc defaults/round trips remain unchanged except
 - [ ] **Step 5: Commit Task 5**
 
 ```bash
-git add shared/src/lib.rs shared/tests/execution_projection_contract.rs shared/tests/authority_head_contract.rs harness/src/main.rs
+git add shared/src/lib.rs shared/tests/execution_projection_contract.rs shared/tests/authority_head_contract.rs shared/tests/ingress_doc_contract.rs harness/src/main.rs
 git commit -m "feat(shared): project gate execution status"
 ```
 
@@ -974,7 +975,7 @@ cargo test --workspace
 cargo check --workspace
 agent-spec parse specs/cfp-lite-s4d-capability-execution.spec
 agent-spec lint specs/cfp-lite-s4d-capability-execution.spec --min-score 0.7
-rustfmt --edition 2024 --check cfp-lite-core/src/lib.rs cfp-lite-core/src/intent.rs cfp-lite-core/src/manifest.rs cfp-lite-core/src/gate.rs cfp-lite-core/src/event.rs cfp-lite-core/src/execution.rs cfp-lite-core/tests/intent_contract.rs cfp-lite-core/tests/manifest_contract.rs cfp-lite-core/tests/gate_contract.rs cfp-lite-core/tests/runtime_event_contract.rs cfp-lite-core/tests/execution_contract.rs cfp-lite-core/tests/source_discipline.rs cfp-lite-core/tests/dependency_discipline.rs harness/src/main.rs harness/src/ingress.rs harness/src/authority_store.rs harness/src/capability.rs harness/src/execution.rs harness/tests/integration_smoke.rs shared/src/lib.rs shared/tests/authority_head_contract.rs shared/tests/execution_projection_contract.rs makepad-host/tests/fork_notify_smoke.rs
+rustfmt --edition 2024 --check cfp-lite-core/src/lib.rs cfp-lite-core/src/intent.rs cfp-lite-core/src/manifest.rs cfp-lite-core/src/gate.rs cfp-lite-core/src/event.rs cfp-lite-core/src/execution.rs cfp-lite-core/tests/intent_contract.rs cfp-lite-core/tests/manifest_contract.rs cfp-lite-core/tests/gate_contract.rs cfp-lite-core/tests/runtime_event_contract.rs cfp-lite-core/tests/execution_contract.rs cfp-lite-core/tests/source_discipline.rs cfp-lite-core/tests/dependency_discipline.rs harness/src/main.rs harness/src/ingress.rs harness/src/authority_store.rs harness/src/capability.rs harness/src/execution.rs harness/tests/integration_smoke.rs shared/src/lib.rs shared/tests/authority_head_contract.rs shared/tests/ingress_doc_contract.rs shared/tests/execution_projection_contract.rs makepad-host/tests/fork_notify_smoke.rs
 git diff --check
 git status --short
 ```
@@ -1011,6 +1012,7 @@ candidate_paths=(
   harness/tests/integration_smoke.rs
   shared/src/lib.rs
   shared/tests/authority_head_contract.rs
+  shared/tests/ingress_doc_contract.rs
   shared/tests/execution_projection_contract.rs
   makepad-host/tests/fork_notify_smoke.rs
   .pi/extensions/makepad/doc-bridge.ts
@@ -1023,9 +1025,9 @@ candidate_paths=(
   .github/workflows/ci.yml
 )
 change_args=()
-for path in "${candidate_paths[@]}"; do
-  if ! git diff --quiet "$S4D_PLAN_COMMIT"..HEAD -- "$path"; then
-    change_args+=(--change "$path")
+for candidate in "${candidate_paths[@]}"; do
+  if ! git diff --quiet "$S4D_PLAN_COMMIT"..HEAD -- "$candidate"; then
+    change_args+=(--change "$candidate")
   fi
 done
 test "${#change_args[@]}" -gt 0

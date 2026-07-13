@@ -82,6 +82,7 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
 - harness/tests/integration_smoke.rs
 - shared/src/lib.rs
 - shared/tests/authority_head_contract.rs
+- shared/tests/ingress_doc_contract.rs
 - shared/tests/execution_projection_contract.rs
 - makepad-host/tests/fork_notify_smoke.rs
 - .pi/extensions/makepad/doc-bridge.ts
