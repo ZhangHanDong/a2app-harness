@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "../src/ingress.rs"]
 mod ingress;
+#[path = "../src/review.rs"]
+mod review;
 
 const FORK_URL: &str = "https://github.com/ZhangHanDong/makepad.git";
 const FORK_REV: &str = "06e2d4ce860bde839f4798c8332a28e42a375104";
@@ -631,6 +633,218 @@ fn test_agent_notify_maps_to_ingress_item() {
 }
 
 #[test]
+fn test_s4e_host_review_card_and_response_boundary() {
+    use autosurgeon::{hydrate, reconcile};
+    use review::{
+        HostReviewError, HostReviewSequencer, ReviewCardState, ReviewDecision,
+        append_review_decision,
+    };
+    use shared::{ReviewDoc, ReviewResponseInboxItem, ReviewView};
+
+    fn view(status: &str) -> ReviewView {
+        ReviewView {
+            review_id: "review:0123456789abcdef0123456789abcdef".to_owned(),
+            source_event_id: "host:review-source".to_owned(),
+            app_id: "app:review-card".to_owned(),
+            action: "agent.ask".to_owned(),
+            intent_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_owned(),
+            reviewer_principal_id: None,
+            manifest_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .to_owned(),
+            status: status.to_owned(),
+            expires_at_ms: 1_784_000_123_456,
+            code: None,
+        }
+    }
+
+    let pending = view("pending");
+    let pending_card = ReviewCardState::from_views(std::slice::from_ref(&pending));
+    assert!(pending_card.visible);
+    assert!(pending_card.actions_visible);
+    assert_eq!(pending_card.action, "agent.ask");
+    assert_eq!(pending_card.app_id, "app:review-card");
+    assert_eq!(pending_card.status, "pending");
+    assert_eq!(pending_card.expires_at_ms, 1_784_000_123_456);
+    assert_eq!(pending_card.review_id, "review:0123456789…");
+    assert_eq!(pending_card.intent_hash, "aaaaaaaaaaaa…");
+    assert_eq!(pending_card.manifest_hash, "bbbbbbbbbbbb…");
+    assert_eq!(pending_card.active_view.as_ref(), Some(&pending));
+
+    let deferred = view("deferred");
+    let deferred_card = ReviewCardState::from_views(&[view("withdrawn"), deferred.clone()]);
+    assert!(deferred_card.visible);
+    assert!(deferred_card.actions_visible);
+    assert_eq!(deferred_card.status, "deferred");
+    assert_eq!(deferred_card.active_view.as_ref(), Some(&deferred));
+
+    for terminal in ["approved", "rejected", "withdrawn", "expired"] {
+        let card = ReviewCardState::from_views(&[view(terminal)]);
+        assert!(!card.visible, "terminal {terminal} must collapse the card");
+        assert!(!card.actions_visible);
+        assert!(card.active_view.is_none());
+    }
+    assert_eq!(ReviewCardState::from_views(&[]), ReviewCardState::default());
+
+    let mut initial = automerge::Automerge::new();
+    {
+        let mut tx = initial.transaction();
+        reconcile(&mut tx, &ReviewDoc::default()).expect("seed review document");
+        tx.commit();
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("create review test runtime");
+    let repo = runtime.block_on(async { samod::Repo::build_tokio().load().await });
+    let document = runtime
+        .block_on(repo.create(initial))
+        .expect("create review document");
+    let mut sequencer = HostReviewSequencer::new("makepad-host-review:fixed");
+    let approve = append_review_decision(
+        &mut sequencer,
+        Some(&document),
+        ReviewDecision::Approve,
+        &pending,
+        "1784000000100",
+    )
+    .expect("append approve");
+    let reject = append_review_decision(
+        &mut sequencer,
+        Some(&document),
+        ReviewDecision::Reject,
+        &pending,
+        "1784000000101",
+    )
+    .expect("append reject");
+    let defer = append_review_decision(
+        &mut sequencer,
+        Some(&document),
+        ReviewDecision::Defer,
+        &deferred,
+        "1784000000102",
+    )
+    .expect("append defer");
+
+    let expected_payload = concat!(
+        r#"{"intent_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","manifest_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","review_id":"review:0123456789abcdef0123456789abcdef"}"#
+    );
+    assert_eq!(
+        approve,
+        ReviewResponseInboxItem {
+            protocol: "cfp-lite/0.1".to_owned(),
+            producer_id: "makepad-host-review:fixed".to_owned(),
+            producer_sequence: 1,
+            response_id: "makepad-host-review:fixed:1".to_owned(),
+            app_id: "app:review-card".to_owned(),
+            claimed_reviewer: None,
+            action: "review.approve".to_owned(),
+            payload_json: expected_payload.to_owned(),
+            created_at: "1784000000100".to_owned(),
+        }
+    );
+    assert_eq!(reject.producer_sequence, 2);
+    assert_eq!(reject.response_id, "makepad-host-review:fixed:2");
+    assert_eq!(reject.action, "review.reject");
+    assert_eq!(reject.payload_json, expected_payload);
+    assert_eq!(defer.producer_sequence, 3);
+    assert_eq!(defer.response_id, "makepad-host-review:fixed:3");
+    assert_eq!(defer.action, "review.defer");
+    assert_eq!(defer.payload_json, expected_payload);
+    assert_eq!(sequencer.next_sequence(), 4);
+
+    let hydrated: ReviewDoc = document
+        .with_document(|document| hydrate(document))
+        .expect("hydrate review document");
+    assert_eq!(hydrated.response_items, vec![approve, reject, defer]);
+    assert!(hydrated.acks.is_empty());
+
+    let sequence_before_failure = sequencer.next_sequence();
+    let failure = sequencer.append_with(
+        ReviewDecision::Approve,
+        &pending,
+        "1784000000103",
+        |_item| Err(HostReviewError::Reconcile("injected".to_owned())),
+    );
+    assert!(failure.is_err());
+    assert_eq!(sequencer.next_sequence(), sequence_before_failure);
+    let missing_document = append_review_decision(
+        &mut sequencer,
+        None,
+        ReviewDecision::Approve,
+        &pending,
+        "1784000000104",
+    );
+    assert_eq!(
+        missing_document,
+        Err(HostReviewError::MissingReviewDocument)
+    );
+    assert_eq!(sequencer.next_sequence(), sequence_before_failure);
+
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("makepad-host must have a workspace parent");
+    let review_source = fs::read_to_string(workspace.join("makepad-host/src/review.rs"))
+        .expect("read Host review adapter");
+    let app_source = fs::read_to_string(workspace.join("makepad-host/src/app.rs"))
+        .expect("read Host app source");
+    let main_source = fs::read_to_string(workspace.join("makepad-host/src/main.rs"))
+        .expect("read Host main source");
+    for marker in [
+        "review_card",
+        "review_action",
+        "review_app",
+        "review_status",
+        "review_expiry",
+        "review_ids",
+        "review_approve",
+        "review_reject",
+        "review_defer",
+        "ReviewCardState::from_views",
+        "append_review_decision",
+    ] {
+        assert!(
+            app_source.contains(marker),
+            "Host review UI missing {marker}"
+        );
+    }
+    for marker in [
+        "pub static REVIEW_DOC: OnceLock<DocHandle>",
+        "MAKEPAD_HOST_REVIEW_DOC_ID",
+        "MAKEPAD_HOST_REVIEW_PRODUCER_ID",
+        "REVIEW_DOC.set(review_doc_handle)",
+    ] {
+        assert!(
+            main_source.contains(marker),
+            "Host review wiring missing {marker}"
+        );
+    }
+    let review_store = main_source
+        .find("REVIEW_DOC.set(review_doc_handle)")
+        .expect("Host stores review doc");
+    let ready_marker = main_source
+        .find("MAKEPAD_HOST_READY_MARKER")
+        .expect("Host writes ready marker");
+    assert!(review_store < ready_marker);
+
+    let host_review_product = [review_source, app_source, main_source].join("\n");
+    for forbidden in [
+        "AuthorityStore",
+        "PersistentReviewChain",
+        "ReviewChain::apply",
+        "CapabilityRuntime",
+        "BUILTIN_MANIFEST_JSON",
+        "RuntimeEventBodyV2",
+        "append_runtime_event",
+        "ExecutionRuntime",
+        "schedule_execution",
+        "commit_candidate",
+    ] {
+        assert!(
+            !host_review_product.contains(forbidden),
+            "Host review path must not own authority capability {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn test_splash_action_notify_surface_is_available() {
     let action = SplashAction::Notify {
         event_id: "surface.event".to_owned(),
@@ -846,7 +1060,7 @@ fn test_s4d_authority_boundary_and_ci_gates() {
         ),
         (
             "makepad-host/src/app.rs",
-            "f150ee88595ae04bb29ba2497d08ca4be3364784",
+            "1406f818d682fbba4c8adeb19c533d63689775d9",
         ),
         (
             "makepad-host/src/ingress.rs",
@@ -854,7 +1068,7 @@ fn test_s4d_authority_boundary_and_ci_gates() {
         ),
         (
             "makepad-host/src/main.rs",
-            "d4e734d5f72071616f5bbd50d567d1a1b94634b9",
+            "bb750c379e3a34d30445ef7b1930c4af34713b07",
         ),
         (
             ".pi/extensions/makepad/tools.ts",
@@ -905,9 +1119,6 @@ fn test_s4d_authority_boundary_and_ci_gates() {
     ]
     .join("\n");
     for forbidden in [
-        "ReviewChain",
-        "ReviewProjection",
-        "ReviewDecision",
         "CfpUri",
         "ExecutionProof",
         "Commitment",
@@ -917,7 +1128,7 @@ fn test_s4d_authority_boundary_and_ci_gates() {
     ] {
         assert!(
             !s4d_product.contains(forbidden),
-            "S4d must not implement review decisions or CFP conformance `{forbidden}`"
+            "S4d plus the S4e review extension must not claim CFP conformance `{forbidden}`"
         );
     }
 

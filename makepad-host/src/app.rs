@@ -3,7 +3,11 @@ use std::cell::Cell;
 use makepad_widgets::*;
 
 use crate::ingress::{HostIngressSequencer, consume_host_action, unix_epoch_millis};
-use crate::{HOST_PRODUCER_ID, INGRESS_DOC, SHARED_DOC};
+use crate::review::{
+    HostReviewSequencer, ReviewCardState, ReviewDecision,
+    append_review_decision as append_review_response_decision,
+};
+use crate::{HOST_PRODUCER_ID, HOST_REVIEW_PRODUCER_ID, INGRESS_DOC, REVIEW_DOC, SHARED_DOC};
 
 app_main!(MakepadHostApp);
 
@@ -41,6 +45,54 @@ script_mod! {
                         draw_text.text_style.font_size: 10
                     }
 
+                    review_card := RoundedView {
+                        width: Fill height: Fit visible: false
+                        flow: Down spacing: 6
+                        draw_bg.color: #2a3040
+                        draw_bg.border_radius: 8.0
+                        new_batch: true
+
+                        review_action := Label {
+                            margin: Inset{top: 10 left: 12 right: 12}
+                            text: "Action:"
+                            draw_text.color: #xffffff
+                            draw_text.text_style.font_size: 13
+                        }
+                        review_app := Label {
+                            margin: Inset{left: 12 right: 12}
+                            text: "App:"
+                            draw_text.color: #xccddff
+                            draw_text.text_style.font_size: 10
+                        }
+                        review_status := Label {
+                            margin: Inset{left: 12 right: 12}
+                            text: "Status:"
+                            draw_text.color: #xffd27a
+                            draw_text.text_style.font_size: 10
+                        }
+                        review_expiry := Label {
+                            margin: Inset{left: 12 right: 12}
+                            text: "Expires:"
+                            draw_text.color: #xaab4c8
+                            draw_text.text_style.font_size: 9
+                        }
+                        review_ids := Label {
+                            margin: Inset{left: 12 right: 12}
+                            text: "IDs:"
+                            draw_text.color: #x8793aa
+                            draw_text.text_style.font_size: 9
+                        }
+                        review_actions := View {
+                            width: Fill height: Fit
+                            flow: Right spacing: 8
+                            margin: Inset{left: 12 right: 12 bottom: 10}
+                            review_actions_spacer := View{width: Fill height: 1}
+                            review_defer := ButtonFlatter{text: "Defer"}
+                            review_reject := ButtonFlat{text: "Reject"}
+                            review_approve := Button{text: "Approve"}
+                        }
+                    }
+
                     splash_holder := RoundedView {
                         width: Fill height: Fit padding: 12
                         draw_bg.color: #1f232e
@@ -66,6 +118,7 @@ struct PendingUiUpdate {
     source_body: Option<String>,
     status: Option<String>,
     error_msg: Option<String>,
+    review_card: Option<ReviewCardState>,
     should_exit: bool,
 }
 
@@ -86,7 +139,11 @@ pub struct MakepadHostApp {
     #[rust]
     last_error_msg: String,
     #[rust]
+    review_card_state: ReviewCardState,
+    #[rust]
     ingress_sequencer: HostIngressSequencer,
+    #[rust]
+    review_sequencer: HostReviewSequencer,
 }
 
 impl MakepadHostApp {
@@ -97,8 +154,8 @@ impl MakepadHostApp {
             None => return,
         };
 
-        let (app_id, splash_body, should_exit, error_msg, _debug_cmd, _debug_resp) = doc_handle
-            .with_document(|doc| {
+        let (app_id, splash_body, should_exit, error_msg, review_views, _debug_cmd, _debug_resp) =
+            doc_handle.with_document(|doc| {
                 use autosurgeon::hydrate;
                 let agent: shared::AgentDoc = hydrate(doc).unwrap_or_default();
                 let id = agent
@@ -116,6 +173,7 @@ impl MakepadHostApp {
                     body,
                     agent.should_exit,
                     agent.error_message.clone(),
+                    agent.review_views.clone(),
                     agent.debug_command.clone(),
                     agent.debug_response.clone(),
                 )
@@ -126,12 +184,16 @@ impl MakepadHostApp {
             std::process::exit(0);
         }
 
+        let review_card = ReviewCardState::from_views(&review_views);
+        let review_changed = review_card != self.review_card_state;
+
         // Store deferred UI updates (applied on next Draw event)
         let mut update = PendingUiUpdate {
             splash_body: None,
             source_body: None,
             status: None,
             error_msg: None,
+            review_card: review_changed.then(|| review_card.clone()),
             should_exit: false,
         };
 
@@ -153,6 +215,7 @@ impl MakepadHostApp {
             update.status = Some("Waiting for app launch…".to_string());
             self.last_app_id.clear();
             self.last_splash_body.clear();
+            self.review_card_state = review_card;
             self.pending_update = Some(update);
             return;
         }
@@ -165,6 +228,7 @@ impl MakepadHostApp {
         if splash_body == self.last_splash_body
             && app_id == self.last_app_id
             && error_text == self.last_error_msg
+            && !review_changed
         {
             return; // Nothing changed — skip update
         }
@@ -172,6 +236,9 @@ impl MakepadHostApp {
         // Something changed — update tracking values
         self.last_error_msg = error_text.clone();
         update.error_msg = Some(error_text);
+        if review_changed {
+            self.review_card_state = review_card;
+        }
 
         if splash_body != self.last_splash_body || app_id != self.last_app_id {
             // Defer splash rendering to the next Draw event
@@ -384,6 +451,59 @@ impl MakepadHostApp {
         if let Some(status) = &update.status {
             self.ui.label(cx, ids!(status_line)).set_text(cx, status);
         }
+        if let Some(review_card) = &update.review_card {
+            self.apply_review_card(cx, review_card);
+        }
+    }
+
+    fn apply_review_card(&mut self, cx: &mut Cx, state: &ReviewCardState) {
+        self.ui
+            .view(cx, ids!(review_card))
+            .set_visible(cx, state.visible);
+        for button_id in [id!(review_approve), id!(review_reject), id!(review_defer)] {
+            self.ui
+                .button(cx, &[button_id])
+                .set_visible(cx, state.actions_visible);
+        }
+        if !state.visible {
+            return;
+        }
+
+        self.ui
+            .label(cx, ids!(review_action))
+            .set_text(cx, &format!("Action: {}", state.action));
+        self.ui
+            .label(cx, ids!(review_app))
+            .set_text(cx, &format!("App: {}", state.app_id));
+        self.ui
+            .label(cx, ids!(review_status))
+            .set_text(cx, &format!("Status: {}", state.status));
+        self.ui
+            .label(cx, ids!(review_expiry))
+            .set_text(cx, &format!("Expires (ms): {}", state.expires_at_ms));
+        self.ui.label(cx, ids!(review_ids)).set_text(
+            cx,
+            &format!(
+                "IDs: {} · intent {} · manifest {}",
+                state.review_id, state.intent_hash, state.manifest_hash
+            ),
+        );
+    }
+
+    fn append_review_decision(&mut self, decision: ReviewDecision) {
+        let Some(view) = self.review_card_state.active_view.clone() else {
+            return;
+        };
+        let created_at = unix_epoch_millis();
+        if let Err(error) = append_review_response_decision(
+            &mut self.review_sequencer,
+            REVIEW_DOC.get(),
+            decision,
+            &view,
+            &created_at,
+        ) {
+            eprintln!("[app] typed review response append failed: {error}");
+        }
     }
 
     /// Dispatch a pending click by sending MouseDown + MouseUp events.
@@ -467,7 +587,17 @@ impl MakepadHostApp {
 }
 
 impl MatchEvent for MakepadHostApp {
-    fn handle_actions(&mut self, _cx: &mut Cx, actions: &Actions) {
+    fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.ui.button(cx, ids!(review_approve)).clicked(actions) {
+            self.append_review_decision(ReviewDecision::Approve);
+        }
+        if self.ui.button(cx, ids!(review_reject)).clicked(actions) {
+            self.append_review_decision(ReviewDecision::Reject);
+        }
+        if self.ui.button(cx, ids!(review_defer)).clicked(actions) {
+            self.append_review_decision(ReviewDecision::Defer);
+        }
+
         for action in actions {
             let splash_action: SplashAction = action.cast();
             let created_at = unix_epoch_millis();
@@ -526,6 +656,9 @@ impl AppMain for MakepadHostApp {
         app.pending_type_text = None;
         app.ingress_sequencer =
             HostIngressSequencer::new(HOST_PRODUCER_ID.get().cloned().unwrap_or_default());
+        app.review_card_state = ReviewCardState::default();
+        app.review_sequencer =
+            HostReviewSequencer::new(HOST_REVIEW_PRODUCER_ID.get().cloned().unwrap_or_default());
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {

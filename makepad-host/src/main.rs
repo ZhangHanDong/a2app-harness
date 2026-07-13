@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 mod agent_splash;
 mod app;
 mod ingress;
+mod review;
 
 /// Shared doc handle — set once by the background async thread,
 /// read/written by the Makepad main thread (for send_response)
@@ -22,8 +23,15 @@ pub static SHARED_DOC: OnceLock<DocHandle> = OnceLock::new();
 /// Harness remains the sole legitimate writer of the ack projection.
 pub static INGRESS_DOC: OnceLock<DocHandle> = OnceLock::new();
 
+/// Typed review response document. The Host appends reviewer decisions while
+/// the Harness remains the sole writer of acknowledgement cursors.
+pub static REVIEW_DOC: OnceLock<DocHandle> = OnceLock::new();
+
 /// Spawn-scoped producer identity supplied by the Harness.
 pub static HOST_PRODUCER_ID: OnceLock<String> = OnceLock::new();
+
+/// Spawn-scoped producer identity for the distinct review response stream.
+pub static HOST_REVIEW_PRODUCER_ID: OnceLock<String> = OnceLock::new();
 
 /// Streaming channel: background thread sends deltas, UI thread receives them.
 /// This bypasses CRDT polling and delivers each delta as a separate event,
@@ -40,6 +48,9 @@ const CONNECT_RETRY_MS: u64 = 500;
 fn main() {
     HOST_PRODUCER_ID
         .set(std::env::var("MAKEPAD_HOST_PRODUCER_ID").unwrap_or_default())
+        .ok();
+    HOST_REVIEW_PRODUCER_ID
+        .set(std::env::var("MAKEPAD_HOST_REVIEW_PRODUCER_ID").unwrap_or_default())
         .ok();
 
     // Install a panic hook to capture backtraces for the CRDT doc.
@@ -101,6 +112,8 @@ async fn background_main() {
     });
     let ingress_doc_id_str =
         std::env::var("MAKEPAD_HOST_INGRESS_DOC_ID").unwrap_or_else(|_| String::new());
+    let review_doc_id_str =
+        std::env::var("MAKEPAD_HOST_REVIEW_DOC_ID").unwrap_or_else(|_| String::new());
 
     let ws_url = std::env::var("MAKEPAD_HOST_WS_URL")
         .unwrap_or_else(|_| format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync"));
@@ -163,13 +176,32 @@ async fn background_main() {
         }
     };
 
-    // Publish both handles before the ready marker. A notify action must never
-    // fall back to the legacy AgentDoc while ingress is unavailable.
+    let review_doc_handle = if !review_doc_id_str.is_empty() {
+        let parsed_id: samod::DocumentId = review_doc_id_str.parse().expect("parse review doc ID");
+        loop {
+            match repo.find(parsed_id.clone()).await {
+                Ok(Some(handle)) => break handle,
+                Ok(None) | Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(CONNECT_RETRY_MS)).await;
+                }
+            }
+        }
+    } else {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+    };
+
+    // Publish all three handles before the ready marker. Neither normal Host
+    // actions nor review decisions may fall back to the RuntimeDoc.
     if SHARED_DOC.set(doc_handle.clone()).is_err() {
         // SHARED_DOC already set — ignoring duplicate
     }
     if INGRESS_DOC.set(ingress_doc_handle).is_err() {
         // INGRESS_DOC already set — ignoring duplicate
+    }
+    if REVIEW_DOC.set(review_doc_handle).is_err() {
+        // REVIEW_DOC already set — ignoring duplicate
     }
 
     // shared doc acquired
@@ -197,6 +229,7 @@ async fn background_main() {
     let mut last_debug_cmd: Option<String> = None;
     let mut last_pi_response: Option<String> = None;
     let mut last_streaming_text: Option<String> = None;
+    let mut last_review_views = Vec::new();
 
     // Use a poll-based approach: check the doc every 500ms AND listen for changes.
     // This ensures we don't miss remote changes that the change listener might skip.
@@ -219,8 +252,8 @@ async fn background_main() {
             }
         };
 
-        let (current_id, current_cmd, pi_resp, streaming, should_exit) =
-            doc_handle.with_document(|doc| {
+        let (current_id, current_cmd, pi_resp, streaming, review_views, should_exit) = doc_handle
+            .with_document(|doc| {
                 use autosurgeon::hydrate;
                 let agent: AgentDoc = hydrate(doc).unwrap_or_default();
                 (
@@ -228,6 +261,7 @@ async fn background_main() {
                     agent.debug_command.as_ref().map(|c| c.command.clone()),
                     agent.pi_response.clone(),
                     agent.streaming_text.clone(),
+                    agent.review_views.clone(),
                     agent.should_exit,
                 )
             });
@@ -238,7 +272,8 @@ async fn background_main() {
             || (current_id.is_some() && current_id != last_pending_id)
             || (current_cmd.is_some() && current_cmd != last_debug_cmd)
             || (pi_resp.is_some() && pi_resp != last_pi_response)
-            || (streaming.is_some() && streaming != last_streaming_text);
+            || (streaming.is_some() && streaming != last_streaming_text)
+            || review_views != last_review_views;
 
         // Always update trackers so we don't re-signal for stale values
         if current_id != last_pending_id {
@@ -260,6 +295,9 @@ async fn background_main() {
                 }
             }
             last_streaming_text = streaming;
+        }
+        if review_views != last_review_views {
+            last_review_views = review_views;
         }
 
         if should_signal {

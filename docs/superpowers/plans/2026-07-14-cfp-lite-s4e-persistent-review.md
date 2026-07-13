@@ -428,11 +428,11 @@ git commit -m "feat(harness): bridge review ingress and projection"
 - Consumes: shared ReviewDoc/ReviewView and Harness env IDs.
 - Produces: `HostReviewSequencer`, `ReviewCardState`, ReviewDoc connection, three button actions, and a source authority boundary test.
 
-- [ ] **Step 1: Write failing Host review module/card test**
+- [x] **Step 1: Write failing Host review module/card test**
 
 Add `test_s4e_host_review_card_and_response_boundary`. Test pure mapping for Pending, Deferred, and terminal views; stable sequence/response ID; exact action and canonical payload; terminal button visibility; and source scans forbidding AuthorityStore, ReviewChain apply, manifest parsing, RuntimeEvent append, or execution dispatch.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run:
 
@@ -442,19 +442,19 @@ cargo test -p makepad-host test_s4e_host_review_card_and_response_boundary -- --
 
 Expected: compile failure because `makepad-host/src/review.rs` and UI IDs do not exist.
 
-- [ ] **Step 3: Implement the pure Host adapter**
+- [x] **Step 3: Implement the pure Host adapter**
 
 Create `ReviewCardState::from_views(&[ReviewView])` and `HostReviewSequencer::append(decision, view, document)`. Use BTreeMap/`serde_json::to_string` for exact payload keys, checked sequence increment, and a spawn-scoped response ID. No reducer or authority code enters this module.
 
-- [ ] **Step 4: Connect the third samod document**
+- [x] **Step 4: Connect the third samod document**
 
 In `main.rs`, load `MAKEPAD_HOST_REVIEW_DOC_ID`, find the document on the existing samod connection, publish `REVIEW_DOC` before the ready marker, and include RuntimeDoc review-view changes in the Signal-to-UI comparison. Do not add a network connection or repo.
 
-- [ ] **Step 5: Render the confirmation card and actions**
+- [x] **Step 5: Render the confirmation card and actions**
 
 Add one compact card above `splash_holder` with named action/app/expiry/status labels and Approve/Reject/Defer buttons. `sync_from_doc` derives card state only from `AgentDoc.review_views`. Button handlers call the review sequencer and do not mutate RuntimeDoc status locally. Terminal/no-review state hides or collapses the card.
 
-- [ ] **Step 6: Verify Host GREEN and unchanged ingress**
+- [x] **Step 6: Verify Host GREEN and unchanged ingress**
 
 Run:
 
@@ -466,7 +466,7 @@ cargo check -p makepad-host
 
 Expected: review test and all previous Host boundary/notify tests pass; no new warning from review code.
 
-- [ ] **Step 7: Commit Task 6**
+- [x] **Step 7: Commit Task 6**
 
 ```bash
 git add makepad-host/src/review.rs makepad-host/src/main.rs makepad-host/src/app.rs makepad-host/tests/fork_notify_smoke.rs
