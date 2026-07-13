@@ -8,6 +8,71 @@ pub const JSON_WS_PORT: u16 = 2341;
 /// samod WebSocket port — harness ↔ makepad-host (CRDT sync between Rust processes)
 pub const SAMOD_WS_PORT: u16 = 2342;
 
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct IngressDoc {
+    pub schema_version: u64,
+    pub notify_items: Vec<NotifyInboxItem>,
+    pub acks: Vec<IngressAck>,
+}
+
+impl Default for IngressDoc {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            notify_items: Vec::new(),
+            acks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct NotifyInboxItem {
+    pub protocol: String,
+    pub producer_id: String,
+    pub producer_sequence: u64,
+    pub ingress_id: String,
+    pub request_id: String,
+    pub app_id: String,
+    pub claimed_actor: Option<WireClaimedActor>,
+    pub action: String,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct WireClaimedActor {
+    pub kind: String,
+    pub id: String,
+}
+
+impl From<NotifyInboxItem> for cfp_lite::RawIngressItem {
+    fn from(item: NotifyInboxItem) -> Self {
+        Self {
+            protocol: item.protocol,
+            producer_id: item.producer_id,
+            producer_sequence: item.producer_sequence,
+            ingress_id: item.ingress_id,
+            request_id: item.request_id,
+            app_id: item.app_id,
+            claimed_actor: item.claimed_actor.map(|actor| cfp_lite::ClaimedActor {
+                kind: actor.kind,
+                id: actor.id,
+            }),
+            action: item.action,
+            payload_json: item.payload_json,
+            created_at: item.created_at,
+        }
+    }
+}
+
+/// Harness output projection. It must never be used as authorization input.
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct IngressAck {
+    pub transport_principal_id: String,
+    pub producer_id: String,
+    pub through_sequence: u64,
+}
+
 #[derive(Debug, Clone, Default, Reconcile, Hydrate, PartialEq)]
 pub struct AgentDoc {
     /// The single app that the pi extension wants launched.
