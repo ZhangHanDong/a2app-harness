@@ -17,6 +17,34 @@ fn lock_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")
 }
 
+fn ci_workflow_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml")
+}
+
+#[test]
+fn test_s3_ci_contract_gate_is_present() {
+    let workflow = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
+    let run_commands = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run:"))
+        .map(str::trim)
+        .collect::<BTreeSet<_>>();
+
+    for command in [
+        "agent-spec parse specs/cfp-lite-core-s1.spec",
+        "agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-core-s2-gate-review.spec",
+        "agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec",
+        "agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7",
+    ] {
+        assert!(
+            run_commands.contains(command),
+            "CI workflow is missing exact contract command: {command}"
+        );
+    }
+}
+
 #[test]
 fn test_makepad_fork_dependency_is_pinned() {
     let manifest_text = fs::read_to_string(manifest_path()).expect("read makepad-host manifest");

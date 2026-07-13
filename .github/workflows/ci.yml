@@ -39,3 +39,9 @@ jobs:
 
       - name: Lint CFP-lite S2a contract
         run: agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7
+
+      - name: Parse CFP-lite S3 contract
+        run: agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec
+
+      - name: Lint CFP-lite S3 contract
+        run: agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7
