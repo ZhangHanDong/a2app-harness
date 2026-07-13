@@ -361,7 +361,15 @@ impl CapabilityRuntime {
             GateProfile::Observe => GatePlan::ObserveCompatibility { binding },
             GateProfile::Shadow => GatePlan::Persist {
                 binding,
-                disposition: GateDisposition::DispatchCompatibility,
+                disposition: match effective_decision {
+                    EffectiveDecision::Query => GateDisposition::Query,
+                    EffectiveDecision::Dispatch => GateDisposition::Dispatch,
+                    EffectiveDecision::CompatibilityDispatch => {
+                        GateDisposition::DispatchCompatibility
+                    }
+                    EffectiveDecision::Park => GateDisposition::Park,
+                    EffectiveDecision::Refuse => GateDisposition::Refuse,
+                },
             },
             GateProfile::Enforce => GatePlan::Persist {
                 disposition: match policy_decision {
@@ -1577,6 +1585,82 @@ mod tests {
                 .unwrap(),
             "scope.app_id",
         );
+
+        let shadow_cases = [
+            (
+                "read-only",
+                command(
+                    "runtime.get_doc",
+                    serde_json::json!({}),
+                    "runtime",
+                    PI_LOOPBACK_PRINCIPAL,
+                ),
+                GateDisposition::Query,
+                EffectiveDecision::Query,
+            ),
+            (
+                "auto",
+                command(
+                    "app.clear",
+                    serde_json::json!({}),
+                    "app:shadow-auto",
+                    PI_LOOPBACK_PRINCIPAL,
+                ),
+                GateDisposition::Dispatch,
+                EffectiveDecision::Dispatch,
+            ),
+            (
+                "park",
+                command(
+                    "agent.ask",
+                    serde_json::json!({"message": "shadow compatibility"}),
+                    "app:shadow-park",
+                    "transport:makepad-host:channel",
+                ),
+                GateDisposition::DispatchCompatibility,
+                EffectiveDecision::CompatibilityDispatch,
+            ),
+            (
+                "forbidden",
+                command(
+                    "fs.write",
+                    serde_json::json!({}),
+                    "app:shadow-forbidden",
+                    PI_LOOPBACK_PRINCIPAL,
+                ),
+                GateDisposition::DispatchCompatibility,
+                EffectiveDecision::CompatibilityDispatch,
+            ),
+            (
+                "unknown",
+                command(
+                    "unknown.action",
+                    serde_json::json!({"secret": "not-persisted"}),
+                    "app:shadow-unknown",
+                    PI_LOOPBACK_PRINCIPAL,
+                ),
+                GateDisposition::DispatchCompatibility,
+                EffectiveDecision::CompatibilityDispatch,
+            ),
+        ];
+        let expected_shadow = shadow_cases
+            .iter()
+            .map(|(name, _, disposition, effective)| (*name, *disposition, *effective))
+            .collect::<Vec<_>>();
+        let actual_shadow = shadow_cases
+            .into_iter()
+            .map(|(name, command, _, _)| {
+                let GatePlan::Persist {
+                    binding,
+                    disposition,
+                } = runtime.plan(command).unwrap()
+                else {
+                    panic!("shadow {name} decision must persist")
+                };
+                (name, disposition, binding.effective_decision())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual_shadow, expected_shadow);
 
         let GatePlan::Persist {
             binding,
