@@ -11,9 +11,10 @@ use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    ExecutionLedgerEntry, ExecutionOutboxItem, IngressState, IngressStateSnapshotV1,
-    RUNTIME_REDUCER_VERSION, RuntimeEvent, RuntimeEventBodyV1, RuntimeProjection,
-    RuntimeProjectionSnapshotV1, canonical_json,
+    ExecutionLedgerEntry, ExecutionOutboxItem, IngressOutcome, IngressState,
+    IngressStateSnapshotV1, IngressTerminalFact, Principal, ProtocolError, RUNTIME_REDUCER_VERSION,
+    RawIngressItem, RuntimeEvent, RuntimeEventBodyV1, RuntimeProjection,
+    RuntimeProjectionSnapshotV1, canonical_json, plan_ingress,
 };
 use uuid::Uuid;
 
@@ -91,6 +92,36 @@ impl fmt::Display for AuthorityStoreError {
 }
 
 impl std::error::Error for AuthorityStoreError {}
+
+#[derive(Debug)]
+pub(crate) enum AuthorityIngressError {
+    Protocol(ProtocolError),
+    Encode(crate::ingress::EncodeError),
+    Store(AuthorityStoreError),
+}
+
+impl fmt::Display for AuthorityIngressError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(error) => write!(
+                formatter,
+                "ingress protocol error {:?} at {:?}",
+                error.code, error.field
+            ),
+            Self::Encode(error) => error.fmt(formatter),
+            Self::Store(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for AuthorityIngressError {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IngressCommitResult {
+    pub(crate) outcomes: Vec<IngressOutcome>,
+    pub(crate) committed: bool,
+    pub(crate) appended_event_ids: Vec<String>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WriterFence {
@@ -408,6 +439,200 @@ impl AuthorityStore {
             writer_epoch: self.writer_epoch.clone(),
             expected_generation: self.state.generation,
         }
+    }
+
+    /// Plans and durably commits one typed ingress item. No caller-visible
+    /// projection or delivery may run until this method returns success.
+    pub(crate) fn commit_ingress(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+    ) -> Result<IngressCommitResult, AuthorityIngressError> {
+        self.commit_ingress_with(fence, principal, raw, &|accepted| {
+            crate::ingress::encode_interaction_proposed(accepted)
+        })
+    }
+
+    #[cfg(test)]
+    fn commit_ingress_with_encoder(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+        encoder: &crate::ingress::EncodeFn,
+    ) -> Result<IngressCommitResult, AuthorityIngressError> {
+        self.commit_ingress_with(fence, principal, raw, encoder.as_ref())
+    }
+
+    fn commit_ingress_with(
+        &mut self,
+        fence: &WriterFence,
+        principal: Principal,
+        raw: RawIngressItem,
+        encoder: &dyn Fn(
+            &shared::cfp_lite::AcceptedIngress,
+        ) -> Result<String, crate::ingress::EncodeError>,
+    ) -> Result<IngressCommitResult, AuthorityIngressError> {
+        self.validate_fence(fence)
+            .map_err(AuthorityIngressError::Store)?;
+        let ingress =
+            IngressState::try_from_snapshot(self.state.ingress_state.clone()).map_err(|_| {
+                AuthorityIngressError::Store(AuthorityStoreError::new(
+                    AuthorityStoreErrorCode::CorruptSnapshot,
+                    Some("state.ingress_state"),
+                    "live ingress state is invalid",
+                ))
+            })?;
+        let transition =
+            plan_ingress(&ingress, principal, raw).map_err(AuthorityIngressError::Protocol)?;
+
+        if !transition.outcomes.is_empty()
+            && transition.outcomes.iter().all(|outcome| {
+                matches!(
+                    outcome,
+                    IngressOutcome::Duplicate { .. } | IngressOutcome::Conflict { .. }
+                )
+            })
+        {
+            if !transition.terminal_facts.is_empty()
+                || transition.next_state.to_snapshot() != self.state.ingress_state
+            {
+                return Err(AuthorityIngressError::Store(AuthorityStoreError::new(
+                    AuthorityStoreErrorCode::InvalidCandidate,
+                    Some("ingress.no_op"),
+                    "duplicate/conflict transition attempted a state mutation",
+                )));
+            }
+            return Ok(IngressCommitResult {
+                outcomes: transition.outcomes,
+                committed: false,
+                appended_event_ids: Vec::new(),
+            });
+        }
+
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+        let mut appended_events = Vec::with_capacity(transition.terminal_facts.len());
+        let mut pi_outbox_ops = Vec::new();
+
+        for fact in &transition.terminal_facts {
+            let next_log_seq = last_log_seq.checked_add(1).ok_or_else(|| {
+                AuthorityIngressError::Store(AuthorityStoreError::new(
+                    AuthorityStoreErrorCode::InvalidCandidate,
+                    Some("runtime.log_seq"),
+                    "runtime log sequence overflow",
+                ))
+            })?;
+            let event = match fact {
+                IngressTerminalFact::Accepted(accepted) => {
+                    let body = encoder(accepted).map_err(AuthorityIngressError::Encode)?;
+                    let event = RuntimeEvent::interaction_proposed(
+                        next_log_seq,
+                        accepted,
+                        parent_event_id.clone(),
+                    )
+                    .map_err(|_| {
+                        AuthorityIngressError::Store(AuthorityStoreError::new(
+                            AuthorityStoreErrorCode::InvalidCandidate,
+                            Some("runtime.interaction_proposed"),
+                            "accepted ingress cannot form a valid runtime event",
+                        ))
+                    })?;
+                    pi_outbox_ops.push(PiOutboxOp::Enqueue(PiOutboxEntry {
+                        delivery_id: event.event_id.clone(),
+                        event_id: event.event_id.clone(),
+                        body,
+                    }));
+                    event
+                }
+                IngressTerminalFact::Rejected(rejected) => RuntimeEvent::interaction_rejected(
+                    next_log_seq,
+                    rejected,
+                    parent_event_id.clone(),
+                )
+                .map_err(|_| {
+                    AuthorityIngressError::Store(AuthorityStoreError::new(
+                        AuthorityStoreErrorCode::InvalidCandidate,
+                        Some("runtime.interaction_rejected"),
+                        "rejected ingress cannot form a valid runtime event",
+                    ))
+                })?,
+            };
+            parent_event_id = Some(event.event_id.clone());
+            appended_events.push(event);
+            last_log_seq = next_log_seq;
+        }
+
+        let ingress_state_after = transition.next_state.to_snapshot();
+        let candidate = AuthorityCommitCandidate {
+            durable_ack_cursors_after: ack_cursors_from_ingress(&ingress_state_after),
+            ingress_state_after,
+            appended_events,
+            pi_outbox_ops,
+            execution_ledger_ops: Vec::new(),
+            execution_outbox_ops: Vec::new(),
+        };
+        let appended_event_ids = candidate
+            .appended_events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        self.commit_candidate(fence, candidate)
+            .map_err(AuthorityIngressError::Store)?;
+        Ok(IngressCommitResult {
+            outcomes: transition.outcomes,
+            committed: true,
+            appended_event_ids,
+        })
+    }
+
+    /// Removes only the durable FIFO head. The generation advances while the
+    /// RuntimeEvent cursor remains unchanged.
+    pub(crate) fn remove_pi_delivery(
+        &mut self,
+        fence: &WriterFence,
+        delivery_id: &str,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let Some(head) = self.state.pi_outbox.first() else {
+            return Err(AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                Some("pi_outbox.head"),
+                "Pi outbox is empty",
+            ));
+        };
+        if head.delivery_id != delivery_id {
+            return Err(AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                Some("pi_outbox.head.delivery_id"),
+                "only the Pi FIFO head may be removed",
+            ));
+        }
+        validate_pi_outbox_entry(&self.state, head).map_err(|error| {
+            AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                error.field,
+                error.message,
+            )
+        })?;
+        self.commit_candidate(
+            fence,
+            AuthorityCommitCandidate {
+                ingress_state_after: self.state.ingress_state.clone(),
+                appended_events: Vec::new(),
+                durable_ack_cursors_after: self.state.ack_cursors.clone(),
+                pi_outbox_ops: vec![PiOutboxOp::Remove {
+                    delivery_id: delivery_id.to_owned(),
+                }],
+                execution_ledger_ops: Vec::new(),
+                execution_outbox_ops: Vec::new(),
+            },
+        )
     }
 
     fn commit_candidate(
@@ -1258,47 +1483,115 @@ fn apply_pi_outbox_ops(
                     .pi_outbox
                     .iter()
                     .any(|existing| existing.delivery_id == entry.delivery_id)
-                    || !state.event_index.contains_key(&entry.event_id)
-                    || entry.delivery_id != entry.event_id
-                    || !matches!(
-                        state
-                            .runtime_events
-                            .iter()
-                            .find(|event| event.event_id == entry.event_id)
-                            .map(|event| &event.body),
-                        Some(RuntimeEventBodyV1::InteractionProposed(_))
-                    )
                 {
                     return Err(corrupt_wal("commit.pi_outbox", "invalid Pi outbox enqueue"));
                 }
-                let body: serde_json::Value = serde_json::from_str(&entry.body)
-                    .map_err(|_| corrupt_wal("commit.pi_outbox.body", "invalid Pi outbox body"))?;
-                if body.get("type").and_then(serde_json::Value::as_str)
-                    != Some("interaction.proposed")
-                    || body.get("event_id").and_then(serde_json::Value::as_str)
-                        != Some(entry.event_id.as_str())
-                {
-                    return Err(corrupt_wal(
-                        "commit.pi_outbox.body",
-                        "Pi body event mismatch",
-                    ));
-                }
+                validate_pi_outbox_entry(state, entry)?;
                 state.pi_outbox.push(entry.clone());
             }
             PiOutboxOp::Remove { delivery_id } => {
-                let Some(index) = state
-                    .pi_outbox
-                    .iter()
-                    .position(|entry| entry.delivery_id == *delivery_id)
-                else {
+                let Some(head) = state.pi_outbox.first() else {
                     return Err(corrupt_wal(
                         "commit.pi_outbox",
                         "missing Pi outbox delivery",
                     ));
                 };
-                state.pi_outbox.remove(index);
+                if head.delivery_id != *delivery_id {
+                    return Err(corrupt_wal(
+                        "commit.pi_outbox",
+                        "Pi outbox removal is not FIFO",
+                    ));
+                }
+                validate_pi_outbox_entry(state, head)?;
+                state.pi_outbox.remove(0);
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_pi_outbox_entry(
+    state: &AuthorityState,
+    entry: &PiOutboxEntry,
+) -> Result<(), AuthorityStoreError> {
+    if entry.delivery_id != entry.event_id || state.event_index.get(&entry.event_id).is_none() {
+        return Err(corrupt_wal(
+            "commit.pi_outbox",
+            "Pi outbox delivery is not bound to a runtime event",
+        ));
+    }
+    let Some(event) = state
+        .runtime_events
+        .iter()
+        .find(|event| event.event_id == entry.event_id)
+    else {
+        return Err(corrupt_wal(
+            "commit.pi_outbox",
+            "Pi outbox runtime event is missing",
+        ));
+    };
+    let RuntimeEventBodyV1::InteractionProposed(proposed) = &event.body else {
+        return Err(corrupt_wal(
+            "commit.pi_outbox",
+            "Pi outbox may reference only interaction.proposed",
+        ));
+    };
+    let body: crate::ingress::InteractionProposed = serde_json::from_str(&entry.body)
+        .map_err(|_| corrupt_wal("commit.pi_outbox.body", "invalid Pi outbox body"))?;
+    let canonical_body = canonical_json(&serde_json::to_value(&body).map_err(|_| {
+        corrupt_wal(
+            "commit.pi_outbox.body",
+            "Pi outbox body cannot be canonically encoded",
+        )
+    })?);
+    if entry.body != canonical_body {
+        return Err(corrupt_wal(
+            "commit.pi_outbox.body",
+            "Pi outbox body is not the exact canonical typed envelope",
+        ));
+    }
+    if body.event_type != "interaction.proposed"
+        || body.protocol != "cfp-lite/0.1"
+        || body.event_id != entry.event_id
+        || body.request_id != proposed.request_id
+        || body.parent_event_id.is_some()
+        || body.app_id != proposed.app_id
+        || body.action != proposed.action
+        || body.created_at != proposed.created_at
+        || body.producer_id != proposed.producer_id
+        || body.producer_sequence != proposed.producer_sequence
+        || body.transport_principal_id != proposed.principal_id
+        || body.intent_hash != proposed.intent_hash
+    {
+        return Err(corrupt_wal(
+            "commit.pi_outbox.body",
+            "Pi outbox body does not match the proposed runtime event",
+        ));
+    }
+    let payload_hash = blake3::hash(canonical_json(&body.payload).as_bytes())
+        .to_hex()
+        .to_string();
+    if payload_hash != proposed.payload_hash {
+        return Err(corrupt_wal(
+            "commit.pi_outbox.body.payload",
+            "Pi outbox payload hash does not match the proposed runtime event",
+        ));
+    }
+    let claimed_actor_hash = body.claimed_actor.as_ref().map(|actor| {
+        blake3::hash(
+            canonical_json(
+                &serde_json::to_value(actor).expect("claimed actor serialization cannot fail"),
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    });
+    if claimed_actor_hash != proposed.claimed_actor_hash {
+        return Err(corrupt_wal(
+            "commit.pi_outbox.body.claimed_actor",
+            "Pi outbox actor hash does not match the proposed runtime event",
+        ));
     }
     Ok(())
 }
@@ -1507,34 +1800,18 @@ fn validate_authority_state(
     }
     let mut delivery_ids = std::collections::BTreeSet::new();
     for entry in &state.pi_outbox {
-        if !delivery_ids.insert(entry.delivery_id.as_str())
-            || entry.delivery_id != entry.event_id
-            || !matches!(
-                state
-                    .runtime_events
-                    .iter()
-                    .find(|event| event.event_id == entry.event_id)
-                    .map(|event| &event.body),
-                Some(RuntimeEventBodyV1::InteractionProposed(_))
-            )
-        {
+        if !delivery_ids.insert(entry.delivery_id.as_str()) {
             return Err(corrupt_snapshot(
                 "snapshot.pi_outbox",
                 "snapshot Pi outbox binding is invalid",
             ));
         }
-        let body: serde_json::Value = serde_json::from_str(&entry.body).map_err(|_| {
-            corrupt_snapshot("snapshot.pi_outbox.body", "snapshot Pi body is invalid")
-        })?;
-        if body.get("type").and_then(serde_json::Value::as_str) != Some("interaction.proposed")
-            || body.get("event_id").and_then(serde_json::Value::as_str)
-                != Some(entry.event_id.as_str())
-        {
-            return Err(corrupt_snapshot(
+        validate_pi_outbox_entry(state, entry).map_err(|_| {
+            corrupt_snapshot(
                 "snapshot.pi_outbox.body",
                 "snapshot Pi body binding is invalid",
-            ));
-        }
+            )
+        })?;
     }
     Ok(projection)
 }
@@ -1561,6 +1838,7 @@ fn corrupt_snapshot(field: &'static str, message: &'static str) -> AuthorityStor
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::sync::Arc;
 
     use super::*;
     use shared::cfp_lite::{
@@ -1583,6 +1861,28 @@ mod tests {
             payload_json: format!(r#"{{"message":"question-{sequence}"}}"#),
             created_at: "2026-07-13T00:00:00Z".into(),
         }
+    }
+
+    fn independently_encoded_body(raw: &RawIngressItem, principal: &Principal) -> String {
+        let payload: serde_json::Value = serde_json::from_str(&raw.payload_json).unwrap();
+        let intent =
+            shared::cfp_lite::ExecutionIntent::try_new(&raw.action, payload.clone()).unwrap();
+        canonical_json(&serde_json::json!({
+            "type": "interaction.proposed",
+            "protocol": raw.protocol,
+            "event_id": raw.ingress_id,
+            "request_id": raw.request_id,
+            "parent_event_id": null,
+            "app_id": raw.app_id,
+            "claimed_actor": raw.claimed_actor,
+            "action": raw.action,
+            "payload": payload,
+            "created_at": raw.created_at,
+            "producer_id": raw.producer_id,
+            "producer_sequence": raw.producer_sequence,
+            "transport_principal_id": principal.id,
+            "intent_hash": intent.intent_hash(),
+        }))
     }
 
     fn next_candidate(state: &AuthorityState, sequence: u64) -> AuthorityCommitCandidate {
@@ -1611,6 +1911,7 @@ mod tests {
                 .map(|event| event.event_id.clone()),
         )
         .unwrap();
+        let body = crate::ingress::encode_interaction_proposed(accepted).unwrap();
         AuthorityCommitCandidate {
             ingress_state_after: transition.next_state.to_snapshot(),
             appended_events: vec![event.clone()],
@@ -1620,11 +1921,7 @@ mod tests {
             pi_outbox_ops: vec![PiOutboxOp::Enqueue(PiOutboxEntry {
                 delivery_id: event.event_id.clone(),
                 event_id: event.event_id.clone(),
-                body: canonical_json(&serde_json::json!({
-                    "type": "interaction.proposed",
-                    "event_id": event.event_id,
-                    "producer_sequence": sequence,
-                })),
+                body,
             })],
             execution_ledger_ops: Vec::new(),
             execution_outbox_ops: Vec::new(),
@@ -2182,5 +2479,502 @@ mod tests {
                 .generation,
             2
         );
+    }
+
+    #[test]
+    fn test_authority_store_ingress_commit_is_atomic_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let principal = Principal {
+            id: "transport:makepad-host:authority-test".into(),
+        };
+
+        let buffered = store
+            .commit_ingress(&store.fence(), principal.clone(), raw_item(3))
+            .expect("sequence 3 must durably buffer");
+        assert!(buffered.committed);
+        assert!(buffered.appended_event_ids.is_empty());
+        assert_eq!(store.state().generation, 1);
+        assert_eq!(store.state().head_log_seq(), 0);
+        assert_eq!(
+            store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
+            0
+        );
+        assert!(store.state().pi_outbox.is_empty());
+        drop(store);
+
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        assert_eq!(store.state().generation, 1, "buffered state must recover");
+        let accepted = store
+            .commit_ingress(&store.fence(), principal.clone(), raw_item(1))
+            .expect("sequence 1 must commit");
+        assert_eq!(accepted.appended_event_ids, ["event-1"]);
+        assert_eq!(store.state().generation, 2);
+        assert_eq!(store.state().head_log_seq(), 1);
+        assert_eq!(
+            store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
+            1
+        );
+        assert_eq!(
+            store
+                .state()
+                .pi_outbox
+                .iter()
+                .map(|entry| entry.delivery_id.as_str())
+                .collect::<Vec<_>>(),
+            ["event-1"]
+        );
+
+        let rejected_secret = "REJECTED-RAW-MUST-NOT-BE-PERSISTED";
+        let mut invalid_two = raw_item(2);
+        invalid_two.payload_json = format!("{{{rejected_secret}");
+        let closed_gap = store
+            .commit_ingress(&store.fence(), principal.clone(), invalid_two)
+            .expect("rejected sequence 2 must close the gap atomically");
+        assert_eq!(closed_gap.appended_event_ids, ["event-2", "event-3"]);
+        assert_eq!(store.state().generation, 3);
+        assert_eq!(store.state().head_log_seq(), 3);
+        assert_eq!(
+            store.state().ack_cursors[&principal.id]["makepad-host:authority-test"],
+            3
+        );
+        assert_eq!(
+            store
+                .state()
+                .runtime_events
+                .iter()
+                .map(|event| (
+                    event.log_seq,
+                    event.event_id.as_str(),
+                    event.event_type.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (1, "event-1", "interaction.proposed"),
+                (2, "event-2", "interaction.rejected"),
+                (3, "event-3", "interaction.proposed"),
+            ]
+        );
+        assert_eq!(
+            store
+                .state()
+                .pi_outbox
+                .iter()
+                .map(|entry| (entry.delivery_id.as_str(), entry.event_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("event-1", "event-1"), ("event-3", "event-3")]
+        );
+        for entry in &store.state().pi_outbox {
+            let body: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
+            let expected: serde_json::Value = serde_json::from_str(&independently_encoded_body(
+                &raw_item(body["producer_sequence"].as_u64().unwrap()),
+                &principal,
+            ))
+            .unwrap();
+            assert_eq!(
+                body, expected,
+                "typed body must match an independent schema fixture"
+            );
+            assert_eq!(body["type"], "interaction.proposed");
+            assert_eq!(body["protocol"], "cfp-lite/0.1");
+            assert_eq!(body["event_id"], entry.event_id);
+            assert_eq!(body["parent_event_id"], serde_json::Value::Null);
+            assert_eq!(body["transport_principal_id"], principal.id);
+            assert!(body.get("payload").is_some());
+            assert!(body.get("intent_hash").is_some());
+        }
+        assert!(
+            !fs::read(directory.path().join(AUTHORITY_WAL_FILE))
+                .unwrap()
+                .windows(rejected_secret.len())
+                .any(|window| window == rejected_secret.as_bytes()),
+            "terminal rejection must persist only redacted facts"
+        );
+        assert!(store.state().execution_ledger.is_empty());
+        assert!(store.state().execution_outbox.is_empty());
+
+        let generation = store.state().generation;
+        let log_seq = store.state().head_log_seq();
+        let outbox = store.state().pi_outbox.clone();
+        let wal_before_noops = fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        let duplicate = store
+            .commit_ingress(&store.fence(), principal.clone(), raw_item(1))
+            .expect("exact duplicate is a classified no-op");
+        assert!(!duplicate.committed);
+        assert!(matches!(
+            duplicate.outcomes.as_slice(),
+            [shared::cfp_lite::IngressOutcome::Duplicate { .. }]
+        ));
+
+        let mut ingress_id_conflict = raw_item(1);
+        ingress_id_conflict.payload_json = r#"{"message":"different"}"#.into();
+        let conflict = store
+            .commit_ingress(&store.fence(), principal.clone(), ingress_id_conflict)
+            .expect("same ingress ID with another fingerprint is conflict");
+        assert!(!conflict.committed);
+        assert!(matches!(
+            conflict.outcomes.as_slice(),
+            [shared::cfp_lite::IngressOutcome::Conflict { .. }]
+        ));
+
+        let mut sequence_conflict = raw_item(1);
+        sequence_conflict.ingress_id = "another-event-for-sequence-1".into();
+        let conflict = store
+            .commit_ingress(&store.fence(), principal.clone(), sequence_conflict)
+            .expect("same terminal sequence with another ID is conflict");
+        assert!(!conflict.committed);
+
+        let mut unbindable = raw_item(4);
+        unbindable.producer_sequence = 0;
+        assert!(matches!(
+            store.commit_ingress(&store.fence(), principal.clone(), unbindable),
+            Err(AuthorityIngressError::Protocol(_))
+        ));
+        assert_eq!(store.state().generation, generation);
+        assert_eq!(store.state().head_log_seq(), log_seq);
+        assert_eq!(store.state().pi_outbox, outbox);
+        assert_eq!(
+            fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            wal_before_noops,
+            "duplicate, conflict, and unbindable input must not append a frame"
+        );
+
+        let expected_before_removal = store.state().clone();
+        let expected_event_ids = ["event-1", "event-2", "event-3"];
+        let expected_delivery_ids = ["event-1", "event-3"];
+        drop(store);
+
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        assert_eq!(store.state(), &expected_before_removal);
+        assert_eq!(
+            store
+                .state()
+                .runtime_events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_event_ids,
+            "reopen before delivery removal must preserve exact ordered event IDs"
+        );
+        assert_eq!(
+            store
+                .state()
+                .pi_outbox
+                .iter()
+                .map(|entry| entry.delivery_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_delivery_ids,
+            "reopen before delivery removal must preserve exact ordered delivery IDs"
+        );
+
+        assert_eq!(
+            store
+                .remove_pi_delivery(&store.fence(), "event-3")
+                .unwrap_err()
+                .code(),
+            AuthorityStoreErrorCode::InvalidCandidate,
+            "durable removal is FIFO-only"
+        );
+        store
+            .remove_pi_delivery(&store.fence(), "event-1")
+            .expect("FIFO head removal must commit");
+        assert_eq!(store.state().generation, 4);
+        assert_eq!(store.state().head_log_seq(), 3);
+        assert_eq!(store.state().pi_outbox[0].delivery_id, "event-3");
+
+        let commits =
+            decoded_commits(&fs::read(directory.path().join(AUTHORITY_WAL_FILE)).unwrap());
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| commit.appended_events.len())
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 2, 0],
+            "each frame stores only its newly appended event delta"
+        );
+        drop(store);
+
+        let reopened = AuthorityStore::open(directory.path()).unwrap();
+        assert_eq!(reopened.state().generation, 4);
+        assert_eq!(reopened.state().head_log_seq(), 3);
+        assert_eq!(reopened.state().pi_outbox[0].delivery_id, "event-3");
+        assert_eq!(
+            reopened
+                .state()
+                .runtime_events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_event_ids
+        );
+        assert_eq!(
+            reopened
+                .state()
+                .pi_outbox
+                .iter()
+                .map(|entry| entry.delivery_id.as_str())
+                .collect::<Vec<_>>(),
+            ["event-3"]
+        );
+        drop(reopened);
+
+        let encode_directory = tempfile::tempdir().unwrap();
+        let mut encode_store = AuthorityStore::open(encode_directory.path()).unwrap();
+        let encode_bytes = fs::read(encode_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+        let failing_encoder: crate::ingress::EncodeFn = Arc::new(|_| {
+            Err(crate::ingress::EncodeError::Injected(
+                "body encode failure".into(),
+            ))
+        });
+        assert!(matches!(
+            encode_store.commit_ingress_with_encoder(
+                &encode_store.fence(),
+                principal.clone(),
+                raw_item(1),
+                &failing_encoder,
+            ),
+            Err(AuthorityIngressError::Encode(_))
+        ));
+        assert_eq!(encode_store.state().generation, 0);
+        assert_eq!(
+            fs::read(encode_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            encode_bytes,
+            "body encoding fails before any WAL append"
+        );
+
+        let valid_body = independently_encoded_body(&raw_item(1), &principal);
+        let independent_directory = tempfile::tempdir().unwrap();
+        let mut independent_store = AuthorityStore::open(independent_directory.path()).unwrap();
+        let independent_encoder: crate::ingress::EncodeFn = {
+            let valid_body = valid_body.clone();
+            Arc::new(move |_| Ok(valid_body.clone()))
+        };
+        independent_store
+            .commit_ingress_with_encoder(
+                &independent_store.fence(),
+                principal.clone(),
+                raw_item(1),
+                &independent_encoder,
+            )
+            .expect("independently constructed canonical typed body must be accepted");
+        assert_eq!(independent_store.state().pi_outbox[0].body, valid_body);
+
+        let duplicate_body = format!(r#"{{"event_id":"event-1",{}"#, &valid_body[1..]);
+        let nested_actor_extra = valid_body.replacen(
+            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent"}"#,
+            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent","secret":"NESTED-SECRET"}"#,
+            1,
+        );
+        let nested_actor_duplicate = valid_body.replacen(
+            r#""claimed_actor":{"id":"untrusted-claim","kind":"agent"}"#,
+            r#""claimed_actor":{"id":"untrusted-claim","id":"untrusted-claim","kind":"agent"}"#,
+            1,
+        );
+        let nested_payload_duplicate = valid_body.replacen(
+            r#""payload":{"message":"question-1"}"#,
+            r#""payload":{"message":"question-1","message":"question-1"}"#,
+            1,
+        );
+        assert_ne!(nested_actor_extra, valid_body);
+        assert_ne!(nested_actor_duplicate, valid_body);
+        assert_ne!(nested_payload_duplicate, valid_body);
+        let mut invalid_bodies = vec![
+            ("nested claimed-actor extra field", nested_actor_extra),
+            (
+                "nested claimed-actor duplicate field",
+                nested_actor_duplicate,
+            ),
+            ("nested payload duplicate field", nested_payload_duplicate),
+            ("duplicate field", duplicate_body),
+        ];
+        let mutations: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+            (
+                "protocol",
+                Box::new(|body| body["protocol"] = "cfp-lite/9.9".into()),
+            ),
+            (
+                "event ID",
+                Box::new(|body| body["event_id"] = "other-event".into()),
+            ),
+            (
+                "request ID",
+                Box::new(|body| body["request_id"] = "other-request".into()),
+            ),
+            (
+                "app ID",
+                Box::new(|body| body["app_id"] = "app:other".into()),
+            ),
+            (
+                "parent",
+                Box::new(|body| body["parent_event_id"] = "event-0".into()),
+            ),
+            (
+                "action",
+                Box::new(|body| body["action"] = "agent.other".into()),
+            ),
+            (
+                "created at",
+                Box::new(|body| body["created_at"] = "2027-01-01T00:00:00Z".into()),
+            ),
+            (
+                "producer ID",
+                Box::new(|body| body["producer_id"] = "other-producer".into()),
+            ),
+            (
+                "producer sequence",
+                Box::new(|body| body["producer_sequence"] = 99.into()),
+            ),
+            (
+                "principal",
+                Box::new(|body| body["transport_principal_id"] = "transport:other".into()),
+            ),
+            (
+                "payload hash",
+                Box::new(|body| body["payload"] = serde_json::json!({"message":"changed"})),
+            ),
+            (
+                "claimed actor hash",
+                Box::new(|body| body["claimed_actor"]["id"] = "other-claim".into()),
+            ),
+            (
+                "intent hash",
+                Box::new(|body| body["intent_hash"] = "a".repeat(64).into()),
+            ),
+            (
+                "extra field",
+                Box::new(|body| body["unexpected"] = true.into()),
+            ),
+        ];
+        for (name, mutate) in mutations {
+            let mut body: serde_json::Value = serde_json::from_str(&valid_body).unwrap();
+            mutate(&mut body);
+            invalid_bodies.push((name, canonical_json(&body)));
+        }
+        for (name, invalid_body) in invalid_bodies {
+            let invalid_directory = tempfile::tempdir().unwrap();
+            let mut invalid_store = AuthorityStore::open(invalid_directory.path()).unwrap();
+            let before_state = invalid_store.state().clone();
+            let before_wal = fs::read(invalid_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+            let encoder: crate::ingress::EncodeFn = Arc::new(move |_| Ok(invalid_body.clone()));
+            let error = invalid_store
+                .commit_ingress_with_encoder(
+                    &invalid_store.fence(),
+                    principal.clone(),
+                    raw_item(1),
+                    &encoder,
+                )
+                .expect_err(name);
+            assert!(matches!(
+                error,
+                AuthorityIngressError::Store(ref error)
+                    if error.code() == AuthorityStoreErrorCode::InvalidCandidate
+            ));
+            assert_eq!(invalid_store.state(), &before_state, "{name}");
+            assert_eq!(
+                fs::read(invalid_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+                before_wal,
+                "{name} must be rejected before WAL append"
+            );
+        }
+
+        let removal_directory = tempfile::tempdir().unwrap();
+        let mut removal_store = AuthorityStore::open(removal_directory.path()).unwrap();
+        removal_store
+            .commit_ingress(&removal_store.fence(), principal.clone(), raw_item(1))
+            .unwrap();
+        let mut invalid_two = raw_item(2);
+        invalid_two.payload_json = "not-json".into();
+        removal_store
+            .commit_ingress(&removal_store.fence(), principal.clone(), invalid_two)
+            .unwrap();
+        let durable_wal = fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap();
+
+        removal_store.state.pi_outbox[0].body =
+            independently_encoded_body(&raw_item(3), &principal);
+        let corrupted_body_state = removal_store.state().clone();
+        assert_eq!(
+            removal_store
+                .remove_pi_delivery(&removal_store.fence(), "event-1")
+                .unwrap_err()
+                .code(),
+            AuthorityStoreErrorCode::InvalidCandidate
+        );
+        assert_eq!(removal_store.state(), &corrupted_body_state);
+        assert_eq!(
+            fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            durable_wal
+        );
+
+        removal_store.state.pi_outbox[0].delivery_id = "event-2".into();
+        removal_store.state.pi_outbox[0].event_id = "event-2".into();
+        let rejected_head_state = removal_store.state().clone();
+        assert_eq!(
+            removal_store
+                .remove_pi_delivery(&removal_store.fence(), "event-2")
+                .unwrap_err()
+                .code(),
+            AuthorityStoreErrorCode::InvalidCandidate
+        );
+        assert_eq!(removal_store.state(), &rejected_head_state);
+        assert_eq!(
+            fs::read(removal_directory.path().join(AUTHORITY_WAL_FILE)).unwrap(),
+            durable_wal,
+            "removal may not persist a head bound to a rejected event"
+        );
+
+        for fault in [
+            TestIoFault::Encode,
+            TestIoFault::PrefixWrite,
+            TestIoFault::PrefixPartialWrite,
+            TestIoFault::PrepareSync,
+        ] {
+            let fault_directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(fault_directory.path()).unwrap();
+            let durable_generation = faulted.state().generation;
+            faulted.test_inject_io_fault(fault);
+            assert!(matches!(
+                faulted.commit_ingress(&faulted.fence(), principal.clone(), raw_item(1)),
+                Err(AuthorityIngressError::Store(_))
+            ));
+            assert_eq!(faulted.state().generation, durable_generation);
+            faulted
+                .commit_ingress(&faulted.fence(), principal.clone(), raw_item(1))
+                .expect("a proven pre-marker rollback permits exact retry");
+            assert_eq!(faulted.state().generation, durable_generation + 1);
+            assert_eq!(faulted.state().runtime_events.len(), 1);
+        }
+
+        for (fault, expected_generation) in [
+            (TestIoFault::MarkerPartialWrite, 0),
+            (TestIoFault::MarkerSync, 1),
+        ] {
+            let fault_directory = tempfile::tempdir().unwrap();
+            let mut faulted = AuthorityStore::open(fault_directory.path()).unwrap();
+            faulted.test_inject_io_fault(fault);
+            assert!(matches!(
+                faulted.commit_ingress(&faulted.fence(), principal.clone(), raw_item(1)),
+                Err(AuthorityIngressError::Store(ref error))
+                    if error.code() == AuthorityStoreErrorCode::Indeterminate
+            ));
+            assert_eq!(faulted.state().generation, 0);
+            assert!(matches!(
+                faulted.commit_ingress(&faulted.fence(), principal.clone(), raw_item(1)),
+                Err(AuthorityIngressError::Store(ref error))
+                    if error.code() == AuthorityStoreErrorCode::Poisoned
+            ));
+            drop(faulted);
+
+            let reopened = AuthorityStore::open(fault_directory.path()).unwrap();
+            assert_eq!(reopened.state().generation, expected_generation);
+            assert_eq!(
+                reopened.state().runtime_events.len(),
+                expected_generation as usize
+            );
+            assert_eq!(
+                reopened.state().pi_outbox.len(),
+                expected_generation as usize
+            );
+        }
     }
 }

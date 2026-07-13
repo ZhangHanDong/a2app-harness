@@ -4,40 +4,41 @@ use std::sync::Arc;
 
 use automerge::transaction::Transactable;
 use automerge::{Automerge, ObjType, ROOT, ReadDoc, Value};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
     AcceptedIngress, EventSink, IngressOutcome, IngressProcessError, IngressProcessor,
-    IngressStreamKey, Principal,
+    IngressStreamKey, Principal, canonical_json,
 };
 use shared::{IngressAck, NotifyInboxItem};
 use tokio::sync::mpsc;
 
 pub(crate) const ACK_RETENTION: u64 = 32;
 
-#[derive(Debug, Serialize)]
-struct InteractionProposed {
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InteractionProposed {
     #[serde(rename = "type")]
-    event_type: &'static str,
-    protocol: String,
-    event_id: String,
-    request_id: String,
-    parent_event_id: Option<String>,
-    app_id: String,
-    claimed_actor: Option<shared::cfp_lite::ClaimedActor>,
-    action: String,
-    payload: serde_json::Value,
-    created_at: String,
-    producer_id: String,
-    producer_sequence: u64,
-    transport_principal_id: String,
-    intent_hash: String,
+    pub(crate) event_type: String,
+    pub(crate) protocol: String,
+    pub(crate) event_id: String,
+    pub(crate) request_id: String,
+    pub(crate) parent_event_id: Option<String>,
+    pub(crate) app_id: String,
+    pub(crate) claimed_actor: Option<shared::cfp_lite::ClaimedActor>,
+    pub(crate) action: String,
+    pub(crate) payload: serde_json::Value,
+    pub(crate) created_at: String,
+    pub(crate) producer_id: String,
+    pub(crate) producer_sequence: u64,
+    pub(crate) transport_principal_id: String,
+    pub(crate) intent_hash: String,
 }
 
 impl From<&AcceptedIngress> for InteractionProposed {
     fn from(accepted: &AcceptedIngress) -> Self {
         let item = accepted.item();
         Self {
-            event_type: "interaction.proposed",
+            event_type: "interaction.proposed".to_owned(),
             protocol: item.protocol().to_owned(),
             event_id: item.ingress_id().to_owned(),
             request_id: item.request_id().to_owned(),
@@ -79,8 +80,21 @@ impl std::error::Error for EncodeError {}
 pub(crate) fn encode_interaction_proposed(
     accepted: &AcceptedIngress,
 ) -> Result<String, EncodeError> {
-    serde_json::to_string(&InteractionProposed::from(accepted))
-        .map_err(|error| EncodeError::Json(error.to_string()))
+    let value = serde_json::to_value(InteractionProposed::from(accepted))
+        .map_err(|error| EncodeError::Json(error.to_string()))?;
+    Ok(canonical_json(&value))
+}
+
+/// Establishes the one deterministic wire order used before reducing a CRDT
+/// snapshot. AuthorityStore still commits each item independently, so a later
+/// item cannot leak into an earlier item's durable transaction.
+pub(crate) fn sort_notify_items_deterministically(items: &mut [NotifyInboxItem]) {
+    items.sort_by(|left, right| {
+        left.producer_id
+            .cmp(&right.producer_id)
+            .then(left.producer_sequence.cmp(&right.producer_sequence))
+            .then(left.ingress_id.cmp(&right.ingress_id))
+    });
 }
 
 pub(crate) type EncodeFn =
@@ -378,12 +392,7 @@ impl IngressRuntime {
         &mut self,
         mut items: Vec<NotifyInboxItem>,
     ) -> Result<Vec<IngressOutcome>, IngressProcessError<EncodeError>> {
-        items.sort_by(|left, right| {
-            left.producer_id
-                .cmp(&right.producer_id)
-                .then(left.producer_sequence.cmp(&right.producer_sequence))
-                .then(left.ingress_id.cmp(&right.ingress_id))
-        });
+        sort_notify_items_deterministically(&mut items);
 
         let mut all_outcomes = Vec::new();
         for item in items {
