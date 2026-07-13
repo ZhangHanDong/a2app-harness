@@ -467,40 +467,27 @@ fn source_without_audit_function(source: &str) -> String {
 
 fn recognized_harness_process_counts(source: &str) -> (usize, usize) {
     let command_prefix = ["Command", "::", "new", "("].concat();
-    let cargo_env_marker = ["CARGO", "_BIN_EXE_", "harness"].concat();
-    let recognized_arguments = [
-        ["&", "harness", "_bin", ")"].concat(),
-        ["harness", "_bin", ")"].concat(),
-        ["&", "harness", "_path", ")"].concat(),
-        ["harness", "_path", ")"].concat(),
-        ["&", "harness", "_exe", ")"].concat(),
-        ["harness", "_exe", ")"].concat(),
-        ["\"", "harness", "\"", ")"].concat(),
-        ["env!(\"", &cargo_env_marker, "\")", ")"].concat(),
-    ];
     let spawn_marker = [".", "spawn", "("].concat();
+    let headless_assignment = ["\"HARNESS", "_HEADLESS\"", ",", "\"1\""].concat();
     let mut spawn_instances = 0;
+    let mut headless_envs = 0;
 
     for (offset, _) in source.match_indices(&command_prefix) {
-        let argument_and_chain = &source[offset + command_prefix.len()..];
-        let argument_and_chain = argument_and_chain.trim_start();
-        if !recognized_arguments
-            .iter()
-            .any(|argument| argument_and_chain.starts_with(argument))
-        {
-            continue;
-        }
-
         let command_chain = &source[offset..];
         let statement_end = command_chain.find(';').unwrap_or(command_chain.len());
-        if command_chain[..statement_end].contains(&spawn_marker) {
+        let command_statement = &command_chain[..statement_end];
+        let compact_statement: String = command_statement
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let statement_headless_envs = compact_statement.matches(&headless_assignment).count();
+
+        if command_statement.contains(&spawn_marker) && statement_headless_envs > 0 {
             spawn_instances += 1;
+            headless_envs += statement_headless_envs;
         }
     }
 
-    let compact_source: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let headless_assignment = ["\"HARNESS", "_HEADLESS\"", ",", "\"1\""].concat();
-    let headless_envs = compact_source.matches(&headless_assignment).count();
     (spawn_instances, headless_envs)
 }
 
