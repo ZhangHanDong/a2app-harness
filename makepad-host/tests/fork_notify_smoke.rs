@@ -2,6 +2,7 @@ use makepad_widgets::*;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 #[path = "../src/ingress.rs"]
@@ -23,6 +24,51 @@ fn lock_path() -> PathBuf {
 
 fn ci_workflow_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml")
+}
+
+fn extension_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../.pi/extensions/makepad")
+}
+
+fn run_extension_script(script: &str) {
+    let status = Command::new("npm")
+        .args(["run", script])
+        .current_dir(extension_path())
+        .status()
+        .unwrap_or_else(|error| panic!("run npm script {script}: {error}"));
+    assert!(status.success(), "npm script {script} failed: {status}");
+}
+
+struct DistCleanup(PathBuf);
+
+impl DistCleanup {
+    fn extension_dist() -> Self {
+        Self(extension_path().join("dist"))
+    }
+}
+
+impl Drop for DistCleanup {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            fs::remove_dir_all(&self.0).expect("remove ignored extension dist");
+        }
+    }
+}
+
+#[test]
+fn test_typed_ingress_normalizer_contract() {
+    run_extension_script("test:s4b:normalizer");
+}
+
+#[test]
+fn test_typed_ingress_rejection_contract() {
+    run_extension_script("test:s4b:rejection");
+}
+
+#[test]
+fn test_typed_ingress_source_build_contract() {
+    let _dist_cleanup = DistCleanup::extension_dist();
+    run_extension_script("test:s4b:source");
 }
 
 #[test]

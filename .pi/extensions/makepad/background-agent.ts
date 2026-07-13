@@ -2,6 +2,10 @@ import { Type } from "typebox";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getModel } from "@earendil-works/pi-ai";
 import { onMessage, sendToHarness } from "./doc-bridge.js";
+import {
+  routeHarnessAutoAction,
+  type NormalizedAutoAction,
+} from "./typed-ingress.js";
 import { tmpdir } from "node:os";
 import { mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -618,13 +622,15 @@ async function initSession(appId: string, initialMessage?: string): Promise<stri
   }
 }
 
-function handleAutoMessage(data: string, appId: string): void {
-  // ── ai:init:<system_prompt> ────────────────────────────────────────
+function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
+  const appId = input.appId;
+
+  // ── agent.session.init ──────────────────────────────────────────────
   // App provides its own system prompt for the sub-agent session.
   // If a session already exists for this app, it is disposed and replaced
   // with a new one using the app-provided system prompt.
-  if (data.startsWith("ai:init:")) {
-    const systemPrompt = data.slice(8); // remove "ai:init:"
+  if (input.action === "agent.session.init") {
+    const systemPrompt = input.payload.system_prompt;
     (async () => {
       try {
         // Dispose existing session for this app if any
@@ -703,13 +709,12 @@ function handleAutoMessage(data: string, appId: string): void {
     return;
   }
 
-  // ── ai:ask:<message> ───────────────────────────────────────────────
+  // ── agent.ask ──────────────────────────────────────────────────────
   // Each delta is sent immediately. The makepad-host uses an mpsc channel
   // to deliver deltas individually (like AgentEvent::TextDelta) so rapid
   // sends don't coalesce — each one triggers a separate render update.
-  if (data.startsWith("ai:ask:")) {
-    const message = data.slice(7);
-    if (!message) return;
+  if (input.action === "agent.ask") {
+    const message = input.payload.message;
 
     (async () => {
       try {
@@ -777,12 +782,7 @@ export function startAutoBackgroundHandler(): void {
   autoHandlerStarted = true;
   try {
     onMessage((msg: any) => {
-      if (msg.type === "user_response") {
-        const text = msg.response || "";
-        if (text.startsWith("ai:")) {
-          handleAutoMessage(text, msg.app_id || "");
-        }
-      }
+      routeHarnessAutoAction(msg, dispatchNormalizedAutoAction);
     });
     console.log("[bg-agent] Auto background handler started");
   } catch (err) {

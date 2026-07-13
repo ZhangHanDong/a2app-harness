@@ -49,13 +49,36 @@ export interface DocStateMessage {
   pi_response?: string | null;
 }
 
+export interface ClaimedActor {
+  kind: string;
+  id: string;
+}
+
+export interface InteractionProposedMessage {
+  type: "interaction.proposed";
+  protocol: "cfp-lite/0.1";
+  event_id: string;
+  request_id: string;
+  parent_event_id: null;
+  app_id: string;
+  claimed_actor: ClaimedActor | null;
+  action: string;
+  payload: unknown;
+  created_at: string;
+  producer_id: string;
+  producer_sequence: number;
+  transport_principal_id: string;
+  intent_hash: string;
+}
+
 export type HarnessMessage =
   | WelcomeMessage
   | StatusMessage
   | UserResponseMessage
   | ErrorMessage
   | DebugResponseMessage
-  | DocStateMessage;
+  | DocStateMessage
+  | InteractionProposedMessage;
 
 // ── Pi → Harness message types ─────────────────────────────────────────
 
