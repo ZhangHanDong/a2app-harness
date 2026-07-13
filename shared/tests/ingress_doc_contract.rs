@@ -332,6 +332,7 @@ fn test_ingress_doc_automerge_round_trip_and_core_conversion() {
         streaming_text: Some("legacy-streaming-text".into()),
         panic_backtrace: Some("legacy-backtrace".into()),
         authority_head: None,
+        gate_execution_views: Vec::new(),
     };
     let mut legacy_doc = automerge::Automerge::new();
     {

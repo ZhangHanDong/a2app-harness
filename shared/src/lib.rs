@@ -1,4 +1,5 @@
 use autosurgeon::{Hydrate, Reconcile};
+use serde::{Deserialize, Serialize};
 
 pub use cfp_lite_core as cfp_lite;
 
@@ -83,6 +84,21 @@ pub struct AuthorityHead {
     pub projection_hash: String,
 }
 
+/// Bounded, rebuildable diagnostic projection of Harness-owned gate and
+/// execution state. This view is never authorization input.
+#[derive(Clone, Debug, Eq, PartialEq, Reconcile, Hydrate, Serialize, Deserialize)]
+pub struct GateExecutionView {
+    pub source_event_id: String,
+    pub execution_id: Option<String>,
+    pub action: String,
+    pub effective_decision: String,
+    pub state: String,
+    pub manifest_hash: String,
+    pub retry_class: Option<String>,
+    pub code: Option<String>,
+    pub result_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Reconcile, Hydrate, PartialEq)]
 pub struct AgentDoc {
     /// The single app that the pi extension wants launched.
@@ -129,6 +145,9 @@ pub struct AgentDoc {
     /// Disposable projection of the Harness-owned authority head.
     #[autosurgeon(missing = "Default::default")]
     pub authority_head: Option<AuthorityHead>,
+    /// Disposable, bounded gate/execution status projection from Harness.
+    #[autosurgeon(missing = "Default::default")]
+    pub gate_execution_views: Vec<GateExecutionView>,
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]

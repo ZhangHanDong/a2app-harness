@@ -40,7 +40,7 @@ fn public_struct_fields(source: &str, name: &str) -> Vec<(String, String)> {
 
 #[test]
 fn test_authority_head_runtime_doc_round_trip_and_boundary() {
-    assert_eq!(shared::cfp_lite::RUNTIME_REDUCER_VERSION, 1u32);
+    assert_eq!(shared::cfp_lite::RUNTIME_REDUCER_VERSION, 2u32);
 
     let source = shared_source();
     let authority_fields = public_struct_fields(&source, "AuthorityHead");
@@ -72,8 +72,12 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
             ("streaming_text".into(), "Option<String>".into()),
             ("panic_backtrace".into(), "Option<String>".into()),
             ("authority_head".into(), "Option<AuthorityHead>".into()),
+            (
+                "gate_execution_views".into(),
+                "Vec<GateExecutionView>".into()
+            ),
         ],
-        "AgentDoc must preserve legacy fields and add only the authority head"
+        "AgentDoc must preserve legacy fields and add only bounded authority projections"
     );
 
     for (name, _) in authority_fields.iter().chain(agent_fields.iter()) {
@@ -127,6 +131,7 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
     assert!(runtime_doc.pi_response.is_none());
     assert!(runtime_doc.streaming_text.is_none());
     assert!(runtime_doc.panic_backtrace.is_none());
+    assert!(runtime_doc.gate_execution_views.is_empty());
 
     let expected = AuthorityHead {
         store_generation: 41,
@@ -174,6 +179,7 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
             head_commit_hash: "c".repeat(64),
             projection_hash: "d".repeat(64),
         }),
+        gate_execution_views: Vec::new(),
     };
     let mut legacy_doc = automerge::Automerge::new();
     {

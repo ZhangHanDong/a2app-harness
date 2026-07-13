@@ -201,13 +201,20 @@ async fn create_runtime_and_ingress_documents(repo: &samod::Repo) -> (DocHandle,
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum AuthorityProjectionError {
     Reconcile(String),
+    InvalidAuthorityState(String),
 }
 
 impl std::fmt::Display for AuthorityProjectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Reconcile(message) => {
-                write!(formatter, "authority-head projection failed: {message}")
+                write!(formatter, "authority projection failed: {message}")
+            }
+            Self::InvalidAuthorityState(message) => {
+                write!(
+                    formatter,
+                    "authority projection source is invalid: {message}"
+                )
             }
         }
     }
@@ -251,6 +258,143 @@ fn project_authority_head(
     store: &authority_store::AuthorityStore,
 ) -> Result<(), AuthorityProjectionError> {
     project_authority_head_with(document, store, reconcile_authority_head)
+}
+
+fn effective_decision_name(decision: shared::cfp_lite::EffectiveDecision) -> &'static str {
+    use shared::cfp_lite::EffectiveDecision;
+
+    match decision {
+        EffectiveDecision::Query => "query",
+        EffectiveDecision::Dispatch => "dispatch",
+        EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+        EffectiveDecision::Park => "park",
+        EffectiveDecision::Refuse => "refuse",
+    }
+}
+
+fn execution_state_name(state: shared::cfp_lite::ExecutionState) -> &'static str {
+    use shared::cfp_lite::ExecutionState;
+
+    match state {
+        ExecutionState::Requested => "requested",
+        ExecutionState::DispatchStarted => "dispatch_started",
+        ExecutionState::ResultObserved => "result_observed",
+        ExecutionState::Failed => "failed",
+        ExecutionState::ReconcileRequired => "reconcile_required",
+    }
+}
+
+fn retry_class_name(retry: shared::cfp_lite::RetryClass) -> &'static str {
+    use shared::cfp_lite::RetryClass;
+
+    match retry {
+        RetryClass::ReplaySafe => "replay_safe",
+        RetryClass::AmbiguousExternalEffect => "ambiguous_external_effect",
+    }
+}
+
+fn authority_gate_execution_views(
+    store: &authority_store::AuthorityStore,
+) -> Result<Vec<shared::GateExecutionView>, AuthorityProjectionError> {
+    gate_execution_views_from_projection(&store.state().projection)
+}
+
+fn gate_execution_views_from_projection(
+    projection: &shared::cfp_lite::RuntimeProjectionSnapshotV2,
+) -> Result<Vec<shared::GateExecutionView>, AuthorityProjectionError> {
+    use shared::cfp_lite::EffectiveDecision;
+
+    const VIEW_LIMIT: usize = 64;
+
+    let mut execution_by_source = std::collections::BTreeMap::new();
+    for execution_id in &projection.execution_order {
+        let execution = projection.executions.get(execution_id).ok_or_else(|| {
+            AuthorityProjectionError::InvalidAuthorityState(format!(
+                "missing ordered execution {execution_id}"
+            ))
+        })?;
+        if execution_by_source
+            .insert(execution.source_event_id.as_str(), execution)
+            .is_some()
+        {
+            return Err(AuthorityProjectionError::InvalidAuthorityState(format!(
+                "multiple executions for source {}",
+                execution.source_event_id
+            )));
+        }
+    }
+    let start = projection.source_event_ids.len().saturating_sub(VIEW_LIMIT);
+
+    projection.source_event_ids[start..]
+        .iter()
+        .map(|source_event_id| {
+            let gate = projection.gates.get(source_event_id).ok_or_else(|| {
+                AuthorityProjectionError::InvalidAuthorityState(format!(
+                    "missing gate for source {source_event_id}"
+                ))
+            })?;
+            let execution = execution_by_source.get(source_event_id.as_str()).copied();
+            let state_name = match execution {
+                Some(execution) => execution_state_name(execution.state),
+                None => match gate.effective_decision {
+                    EffectiveDecision::Park => "park",
+                    EffectiveDecision::Refuse => "refuse",
+                    decision => {
+                        return Err(AuthorityProjectionError::InvalidAuthorityState(format!(
+                            "source {source_event_id} has non-terminal gate {decision:?} without execution"
+                        )));
+                    }
+                },
+            };
+
+            Ok(shared::GateExecutionView {
+                source_event_id: source_event_id.clone(),
+                execution_id: execution.map(|execution| execution.execution_id.clone()),
+                action: gate.action.clone(),
+                effective_decision: effective_decision_name(gate.effective_decision).into(),
+                state: state_name.into(),
+                manifest_hash: gate.manifest_hash.clone(),
+                retry_class: execution
+                    .map(|execution| retry_class_name(execution.retry_class).into()),
+                code: execution.and_then(|execution| execution.code.clone()),
+                result_ref: execution.and_then(|execution| execution.result_ref.clone()),
+            })
+        })
+        .collect()
+}
+
+fn reconcile_gate_execution_views(
+    document: &mut automerge::Automerge,
+    views: &Vec<shared::GateExecutionView>,
+) -> Result<(), AuthorityProjectionError> {
+    let mut tx = document.transaction();
+    autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, "gate_execution_views", views)
+        .map_err(|error| AuthorityProjectionError::Reconcile(error.to_string()))?;
+    tx.commit();
+    Ok(())
+}
+
+fn project_gate_execution_views_with<F>(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+    reconcile: F,
+) -> Result<(), AuthorityProjectionError>
+where
+    F: FnOnce(
+        &mut automerge::Automerge,
+        &Vec<shared::GateExecutionView>,
+    ) -> Result<(), AuthorityProjectionError>,
+{
+    let views = authority_gate_execution_views(store)?;
+    document.with_document(|document| reconcile(document, &views))
+}
+
+#[allow(dead_code)] // Wired into the production projection loop in S4d Task 8.
+fn project_gate_execution_views(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+) -> Result<(), AuthorityProjectionError> {
+    project_gate_execution_views_with(document, store, reconcile_gate_execution_views)
 }
 
 // ── Startup ──────────────────────────────────────────────────────────────
@@ -2041,6 +2185,258 @@ mod tests {
         let retried = runtime_doc
             .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
         assert_eq!(retried.authority_head, Some(expected_head));
+    }
+
+    #[tokio::test]
+    async fn test_gate_execution_projection_round_trip_and_boundary() {
+        use crate::authority_store::PolicyActivation;
+        use crate::capability::{
+            BUILTIN_MANIFEST_JSON, CapabilityRuntime, CommandIntent, PI_LOOPBACK_PRINCIPAL,
+        };
+        use shared::cfp_lite::{
+            EffectiveDecision, ExecutionIntent, ExecutionState, GateProfile, Principal, RetryClass,
+        };
+
+        fn decision_name(decision: EffectiveDecision) -> &'static str {
+            match decision {
+                EffectiveDecision::Query => "query",
+                EffectiveDecision::Dispatch => "dispatch",
+                EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+                EffectiveDecision::Park => "park",
+                EffectiveDecision::Refuse => "refuse",
+            }
+        }
+
+        fn execution_state_name(state: ExecutionState) -> &'static str {
+            match state {
+                ExecutionState::Requested => "requested",
+                ExecutionState::DispatchStarted => "dispatch_started",
+                ExecutionState::ResultObserved => "result_observed",
+                ExecutionState::Failed => "failed",
+                ExecutionState::ReconcileRequired => "reconcile_required",
+            }
+        }
+
+        fn retry_name(retry: RetryClass) -> &'static str {
+            match retry {
+                RetryClass::ReplaySafe => "replay_safe",
+                RetryClass::AmbiguousExternalEffect => "ambiguous_external_effect",
+            }
+        }
+
+        let source = include_str!("main.rs");
+        let projection_helper = source
+            .split_once("fn gate_execution_views_from_projection")
+            .unwrap()
+            .1
+            .split_once("fn reconcile_gate_execution_views")
+            .unwrap()
+            .0;
+        assert!(projection_helper.contains(".source_event_ids"));
+        assert!(projection_helper.contains("projection.execution_order"));
+        assert!(projection_helper.contains("projection.executions"));
+        assert!(
+            !projection_helper.contains("source_execution_index"),
+            "RuntimeDoc view must be derived exclusively from RuntimeProjection"
+        );
+        assert!(
+            !projection_helper.contains(".filter("),
+            "missing gates must fail closed instead of being filtered out"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        assert_eq!(runtime.profile(), GateProfile::Enforce);
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: runtime.profile(),
+                    manifest_hash: runtime.manifest_hash().to_owned(),
+                },
+                |_| unreachable!("initial policy activation has no parked bindings"),
+            )
+            .unwrap();
+
+        for index in 0..70 {
+            let (action, payload, principal_id) = match index % 10 {
+                8 => (
+                    "agent.ask",
+                    serde_json::json!({"message": format!("park-{index}")}),
+                    "transport:makepad-host:projection",
+                ),
+                9 => (
+                    "fs.write",
+                    serde_json::json!({}),
+                    "transport:makepad-host:projection",
+                ),
+                _ => ("app.clear", serde_json::json!({}), PI_LOOPBACK_PRINCIPAL),
+            };
+            let command = CommandIntent {
+                source_event_id: format!("source:projection:{index:03}"),
+                app_id: format!("app:projection:{index:03}"),
+                principal: Principal {
+                    id: principal_id.into(),
+                },
+                intent: ExecutionIntent::try_new(action, payload).unwrap(),
+            };
+            let plan = runtime.plan(command.clone()).unwrap();
+            store
+                .commit_gated_command(&store.fence(), command, plan)
+                .unwrap();
+        }
+
+        let projection = &store.state().projection;
+        assert_eq!(projection.source_event_ids.len(), 70);
+        let execution_by_source = projection
+            .execution_order
+            .iter()
+            .map(|execution_id| {
+                let execution = projection.executions.get(execution_id).unwrap();
+                (execution.source_event_id.as_str(), execution)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let expected = projection
+            .source_event_ids
+            .iter()
+            .skip(projection.source_event_ids.len() - 64)
+            .map(|source_event_id| {
+                let gate = projection.gates.get(source_event_id).unwrap();
+                let execution = execution_by_source.get(source_event_id.as_str()).copied();
+                let state = execution.map_or_else(
+                    || match gate.effective_decision {
+                        EffectiveDecision::Park => "park",
+                        EffectiveDecision::Refuse => "refuse",
+                        decision => panic!(
+                            "non-executed gate must be terminal park/refuse, got {decision:?}"
+                        ),
+                    },
+                    |execution| execution_state_name(execution.state),
+                );
+                shared::GateExecutionView {
+                    source_event_id: source_event_id.clone(),
+                    execution_id: execution.map(|execution| execution.execution_id.clone()),
+                    action: gate.action.clone(),
+                    effective_decision: decision_name(gate.effective_decision).into(),
+                    state: state.into(),
+                    manifest_hash: gate.manifest_hash.clone(),
+                    retry_class: execution
+                        .map(|execution| retry_name(execution.retry_class).into()),
+                    code: execution.and_then(|execution| execution.code.clone()),
+                    result_ref: execution.and_then(|execution| execution.result_ref.clone()),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 64);
+        assert_eq!(
+            expected.first().unwrap().source_event_id,
+            "source:projection:006"
+        );
+        assert!(expected.iter().any(|view| {
+            view.execution_id.is_none() && view.effective_decision == "park" && view.state == "park"
+        }));
+        assert!(expected.iter().any(|view| {
+            view.execution_id.is_none()
+                && view.effective_decision == "refuse"
+                && view.state == "refuse"
+        }));
+
+        let state_before = store.state().clone();
+        let generation_before = store.state().generation;
+        let wal_before = std::fs::read(directory.path().join("authority.wal")).unwrap();
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let legacy_head = shared::AuthorityHead {
+            store_generation: 777,
+            head_log_seq: 888,
+            reducer_version: 999,
+            head_commit_hash: "forged-head".into(),
+            projection_hash: "forged-projection".into(),
+        };
+        runtime_doc.with_document(|document| {
+            let mut agent: AgentDoc = autosurgeon::hydrate(document).unwrap();
+            agent.pending_app = Some(shared::PendingApp {
+                id: "legacy-app".into(),
+                splash_body: "Label{text:\"legacy\"}".into(),
+                status: shared::AppStatus::Launched,
+            });
+            agent.extension_requests = true;
+            agent.user_response = Some("legacy-response".into());
+            agent.user_response_version = 41;
+            agent.authority_head = Some(legacy_head.clone());
+            agent.gate_execution_views = vec![shared::GateExecutionView {
+                source_event_id: "forged-source".into(),
+                execution_id: Some("forged-execution".into()),
+                action: "forged.action".into(),
+                effective_decision: "dispatch".into(),
+                state: "result_observed".into(),
+                manifest_hash: "forged-manifest".into(),
+                retry_class: Some("replay_safe".into()),
+                code: Some("forged-code".into()),
+                result_ref: Some("forged-result".into()),
+            }];
+            let mut tx = document.transaction();
+            autosurgeon::reconcile(&mut tx, &agent).unwrap();
+            tx.commit();
+        });
+        let legacy_before = runtime_doc.with_document(|document| {
+            let mut agent: AgentDoc = autosurgeon::hydrate(document).unwrap();
+            agent.gate_execution_views.clear();
+            agent
+        });
+
+        project_gate_execution_views(&runtime_doc, &store).unwrap();
+        let projected = runtime_doc
+            .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+        assert_eq!(projected.gate_execution_views, expected);
+        assert_eq!(projected.authority_head, Some(legacy_head.clone()));
+        assert_agent_legacy_fields_eq(&projected, &legacy_before);
+
+        for forged in [Vec::new(), vec![projected.gate_execution_views[0].clone()]] {
+            runtime_doc.with_document(|document| {
+                let mut tx = document.transaction();
+                autosurgeon::reconcile_prop(
+                    &mut tx,
+                    automerge::ROOT,
+                    "gate_execution_views",
+                    &forged,
+                )
+                .unwrap();
+                tx.commit();
+            });
+            project_gate_execution_views(&runtime_doc, &store).unwrap();
+            let repaired = runtime_doc
+                .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+            assert_eq!(repaired.gate_execution_views, expected);
+            assert_eq!(repaired.authority_head, Some(legacy_head.clone()));
+            assert_agent_legacy_fields_eq(&repaired, &legacy_before);
+        }
+
+        let error = project_gate_execution_views_with(&runtime_doc, &store, |_document, _views| {
+            Err(AuthorityProjectionError::Reconcile(
+                "injected Automerge projection failure".into(),
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(error, AuthorityProjectionError::Reconcile(_)));
+        assert_eq!(store.state(), &state_before);
+        assert_eq!(store.state().generation, generation_before);
+        assert_eq!(
+            std::fs::read(directory.path().join("authority.wal")).unwrap(),
+            wal_before,
+            "untrusted RuntimeDoc projection failure cannot mutate AuthorityStore bytes"
+        );
+
+        let mut inconsistent_projection = store.state().projection.clone();
+        inconsistent_projection
+            .source_event_ids
+            .push("source:missing-gate".into());
+        let error = gate_execution_views_from_projection(&inconsistent_projection).unwrap_err();
+        assert!(matches!(
+            error,
+            AuthorityProjectionError::InvalidAuthorityState(_)
+        ));
     }
 
     #[tokio::test]
