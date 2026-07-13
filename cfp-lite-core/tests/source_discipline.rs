@@ -1183,6 +1183,34 @@ fn test_runtime_event_module_preserves_pure_hash_only_authority_boundary() {
             && !event_source.contains("pub fn unchecked"),
         "authoritative constructors must consume validated execution-domain values"
     );
+    let terminal_fact_start = event_source
+        .find("fn validate_execution_result_fact(")
+        .expect("terminal event validator must exist");
+    let terminal_fact_end = event_source[terminal_fact_start..]
+        .find("fn validate_execution_identity(")
+        .map(|offset| terminal_fact_start + offset)
+        .expect("terminal event validator boundary must exist");
+    let terminal_projection_start = event_source
+        .find("fn validate_runtime_execution_projection(")
+        .expect("terminal projection validator must exist");
+    let terminal_projection_end = event_source[terminal_projection_start..]
+        .find("fn projection_hash(")
+        .map(|offset| terminal_projection_start + offset)
+        .expect("terminal projection validator boundary must exist");
+    for validator in [
+        &event_source[terminal_fact_start..terminal_fact_end],
+        &event_source[terminal_projection_start..terminal_projection_end],
+    ] {
+        assert!(
+            validator.contains("validate_redacted_result_ref(")
+                && validator.contains("validate_redacted_error_ref("),
+            "event and projection terminal values must use execution-domain reference validation"
+        );
+        assert!(
+            !validator.contains("validate_optional_bounded("),
+            "terminal persisted values must not accept arbitrary bounded raw strings"
+        );
+    }
     let dispatch_start = event_source
         .find("fn apply_execution_dispatch_started(")
         .expect("projection dispatch reducer must exist");
@@ -1254,6 +1282,10 @@ fn test_execution_module_preserves_pure_opaque_snapshot_boundary() {
     }
     assert!(
         execution_source.contains("cfp-lite/execution-id/v1")
+            && execution_source.contains("cfp-lite/redacted-result-ref/v1")
+            && execution_source.contains("cfp-lite/redacted-error-ref/v1")
+            && execution_source.contains("pub fn validate_redacted_result_ref(")
+            && execution_source.contains("pub fn validate_redacted_error_ref(")
             && execution_source.contains("pub struct GateBindingSnapshotV1")
             && execution_source.contains("pub struct ExecutionBookSnapshotV1")
             && execution_source.contains("pub fn try_from_snapshot("),

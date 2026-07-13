@@ -142,6 +142,201 @@ fn apply_execution(
         .expect("execution fixture transition must be valid")
 }
 
+fn started_runtime_history(
+    source_event_id: &str,
+    retry_class: RetryClass,
+) -> (Vec<RuntimeEvent>, ExecutionBook, String) {
+    let binding = executable_binding(source_event_id, retry_class);
+    let gate_event_id = format!("event:{source_event_id}:gate");
+    let requested_event_id = format!("event:{source_event_id}:requested");
+    let started_event_id = format!("event:{source_event_id}:started");
+    let command = RuntimeEvent::command_received(1, &binding, None).unwrap();
+    let gate = RuntimeEvent::capability_evaluated(
+        2,
+        gate_event_id.clone(),
+        &binding,
+        Some(source_event_id.into()),
+    )
+    .unwrap();
+    let (requested_book, requested) = apply_execution(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: binding.clone(),
+        },
+    );
+    let requested_event = RuntimeEvent::execution_requested(
+        3,
+        requested_event_id.clone(),
+        &requested_book,
+        &requested,
+        Some(gate_event_id),
+    )
+    .unwrap();
+    let execution_id = requested_book.to_snapshot().ledger[0].execution_id.clone();
+    let (started_book, started) = apply_execution(
+        &requested_book,
+        ExecutionTransition::DispatchStarted {
+            execution_id: execution_id.clone(),
+        },
+    );
+    let started_event = RuntimeEvent::execution_dispatch_started(
+        4,
+        started_event_id,
+        &started_book,
+        &started,
+        Some(requested_event_id),
+    )
+    .unwrap();
+    (
+        vec![command, gate, requested_event, started_event],
+        started_book,
+        execution_id,
+    )
+}
+
+fn assert_untrusted_terminal_rejected(
+    projection: &RuntimeProjection,
+    event: RuntimeEvent,
+    expected_field: &str,
+) {
+    let before = serde_json::to_vec(projection).unwrap();
+    let error = event.validate().unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidField);
+    assert_eq!(error.field.as_deref(), Some(expected_field));
+    let error = projection.apply(&[event]).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidField);
+    assert_eq!(error.field.as_deref(), Some(expected_field));
+    assert_eq!(serde_json::to_vec(projection).unwrap(), before);
+}
+
+fn assert_untrusted_terminal_snapshot_rejected(
+    history: &[RuntimeEvent],
+    projection: &RuntimeProjection,
+    mutate: impl FnOnce(&mut RuntimeProjectionSnapshotV2),
+) {
+    let before = serde_json::to_vec(projection).unwrap();
+    let mut snapshot = projection.to_snapshot();
+    mutate(&mut snapshot);
+    recompute_untrusted_snapshot_hash(&mut snapshot);
+    let error = RuntimeProjection::verify_snapshot(history, &snapshot).unwrap_err();
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidProjection);
+    assert_eq!(error.field.as_deref(), Some("projection.executions"));
+    assert_eq!(serde_json::to_vec(projection).unwrap(), before);
+}
+
+#[test]
+fn test_runtime_terminal_refs_reject_raw_untrusted_values_without_leaking() {
+    const MODEL_OUTPUT: &str = "MODEL OUTPUT SECRET";
+    const ERROR_DETAIL: &str = "sk-prod-secret\nstack";
+
+    let (replay_history, replay_started, replay_id) =
+        started_runtime_history("redaction-replay", RetryClass::ReplaySafe);
+    let replay_projection = RuntimeProjection::rebuild(&replay_history).unwrap();
+
+    let (observed_book, observed) = apply_execution(
+        &replay_started,
+        ExecutionTransition::ResultObserved {
+            execution_id: replay_id.clone(),
+            result_ref: Some(MODEL_OUTPUT.into()),
+        },
+    );
+    let observed_event = RuntimeEvent::execution_result_observed(
+        5,
+        "event:redaction-replay:observed",
+        &observed_book,
+        &observed,
+        Some("event:redaction-replay:started".into()),
+    )
+    .unwrap();
+    let observed_projection = replay_projection.apply(&[observed_event.clone()]).unwrap();
+    let mut observed_history = replay_history.clone();
+    observed_history.push(observed_event.clone());
+    let observed_json = serde_json::to_string(&observed_event).unwrap();
+    let mut forged_observed: RuntimeEvent = serde_json::from_str(&observed_json).unwrap();
+    let RuntimeEventBodyV2::ExecutionResultObserved(body) = &mut forged_observed.body else {
+        panic!("fixture must be an observed result")
+    };
+    body.result_ref = Some(MODEL_OUTPUT.into());
+    assert_untrusted_terminal_rejected(&replay_projection, forged_observed, "body.result_ref");
+    assert_untrusted_terminal_snapshot_rejected(
+        &observed_history,
+        &observed_projection,
+        |snapshot| {
+            snapshot.executions.get_mut(&replay_id).unwrap().result_ref = Some(MODEL_OUTPUT.into());
+        },
+    );
+    assert!(!observed_json.contains(MODEL_OUTPUT));
+
+    let (failed_book, failed) = apply_execution(
+        &replay_started,
+        ExecutionTransition::Failed {
+            execution_id: replay_id.clone(),
+            code: ERROR_DETAIL.into(),
+        },
+    );
+    let failed_event = RuntimeEvent::execution_failed(
+        5,
+        "event:redaction-replay:failed",
+        &failed_book,
+        &failed,
+        Some("event:redaction-replay:started".into()),
+    )
+    .unwrap();
+    let failed_projection = replay_projection.apply(&[failed_event.clone()]).unwrap();
+    let mut failed_history = replay_history;
+    failed_history.push(failed_event.clone());
+    let failed_json = serde_json::to_string(&failed_event).unwrap();
+    let mut forged_failed: RuntimeEvent = serde_json::from_str(&failed_json).unwrap();
+    let RuntimeEventBodyV2::ExecutionFailed(body) = &mut forged_failed.body else {
+        panic!("fixture must be a failed result")
+    };
+    body.code = Some(ERROR_DETAIL.into());
+    assert_untrusted_terminal_rejected(&replay_projection, forged_failed, "body.code");
+    assert_untrusted_terminal_snapshot_rejected(&failed_history, &failed_projection, |snapshot| {
+        snapshot.executions.get_mut(&replay_id).unwrap().code = Some(ERROR_DETAIL.into());
+    });
+    assert!(!failed_json.contains(ERROR_DETAIL));
+
+    let (ambiguous_history, ambiguous_started, ambiguous_id) =
+        started_runtime_history("redaction-ambiguous", RetryClass::AmbiguousExternalEffect);
+    let ambiguous_projection = RuntimeProjection::rebuild(&ambiguous_history).unwrap();
+    let (reconcile_book, reconcile) = apply_execution(
+        &ambiguous_started,
+        ExecutionTransition::ReconcileRequired {
+            execution_id: ambiguous_id.clone(),
+            code: ERROR_DETAIL.into(),
+        },
+    );
+    let reconcile_event = RuntimeEvent::execution_reconcile_required(
+        5,
+        "event:redaction-ambiguous:reconcile",
+        &reconcile_book,
+        &reconcile,
+        Some("event:redaction-ambiguous:started".into()),
+    )
+    .unwrap();
+    let reconcile_projection = ambiguous_projection
+        .apply(&[reconcile_event.clone()])
+        .unwrap();
+    let mut reconcile_history = ambiguous_history;
+    reconcile_history.push(reconcile_event.clone());
+    let reconcile_json = serde_json::to_string(&reconcile_event).unwrap();
+    let mut forged_reconcile: RuntimeEvent = serde_json::from_str(&reconcile_json).unwrap();
+    let RuntimeEventBodyV2::ExecutionReconcileRequired(body) = &mut forged_reconcile.body else {
+        panic!("fixture must require reconciliation")
+    };
+    body.code = Some(ERROR_DETAIL.into());
+    assert_untrusted_terminal_rejected(&ambiguous_projection, forged_reconcile, "body.code");
+    assert_untrusted_terminal_snapshot_rejected(
+        &reconcile_history,
+        &reconcile_projection,
+        |snapshot| {
+            snapshot.executions.get_mut(&ambiguous_id).unwrap().code = Some(ERROR_DETAIL.into());
+        },
+    );
+    assert!(!reconcile_json.contains(ERROR_DETAIL));
+}
+
 #[test]
 fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
     assert_eq!(RUNTIME_EVENT_SCHEMA_VERSION, 2);
@@ -390,7 +585,7 @@ fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
     );
     assert_eq!(
         projection.executions()[&execution_id].result_ref.as_deref(),
-        Some("result:sha256:main")
+        observed_book.to_snapshot().ledger[0].result_ref.as_deref()
     );
     assert_eq!(
         projection.executions()[&ambiguous_execution_id].state,
@@ -400,7 +595,7 @@ fn test_capability_execution_events_rebuild_projection_and_redact_payloads() {
         projection.executions()[&ambiguous_execution_id]
             .code
             .as_deref(),
-        Some("external-effect-uncertain")
+        reconciled_book.to_snapshot().ledger[0].code.as_deref()
     );
     assert_eq!(projection.projection_hash().len(), 64);
 

@@ -11,6 +11,10 @@ pub const EXECUTION_SCHEMA_VERSION: u32 = 1;
 
 const STRING_LIMIT: usize = 128;
 const EXECUTION_ID_PREFIX: &str = "execution:";
+const RESULT_REF_PREFIX: &str = "result:";
+const ERROR_REF_PREFIX: &str = "error:";
+const REDACTED_RESULT_REF_DOMAIN: &str = "cfp-lite/redacted-result-ref/v1";
+const REDACTED_ERROR_REF_DOMAIN: &str = "cfp-lite/redacted-error-ref/v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GateProfile {
@@ -365,6 +369,26 @@ pub fn stable_execution_id(
     Ok(format!("{EXECUTION_ID_PREFIX}{hash}"))
 }
 
+/// Validates a persisted result reference without accepting raw result material.
+pub fn validate_redacted_result_ref(value: &str) -> Result<(), ExecutionError> {
+    validate_prefixed_hash(
+        "result_ref",
+        value,
+        RESULT_REF_PREFIX,
+        "result reference must use result: followed by 64 lowercase hex bytes",
+    )
+}
+
+/// Validates a persisted error reference without accepting raw error material.
+pub fn validate_redacted_error_ref(value: &str) -> Result<(), ExecutionError> {
+    validate_prefixed_hash(
+        "code",
+        value,
+        ERROR_REF_PREFIX,
+        "error reference must use error: followed by 64 lowercase hex bytes",
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionLedgerEntry {
     execution_id: String,
@@ -432,8 +456,12 @@ impl ExecutionLedgerEntry {
             ));
         }
         validate_ledger_executor(self.executor_kind, self.retry_class)?;
-        validate_optional_bounded("result_ref", self.result_ref.as_deref(), STRING_LIMIT)?;
-        validate_optional_bounded("code", self.code.as_deref(), STRING_LIMIT)?;
+        if let Some(result_ref) = self.result_ref.as_deref() {
+            validate_redacted_result_ref(result_ref)?;
+        }
+        if let Some(code) = self.code.as_deref() {
+            validate_redacted_error_ref(code)?;
+        }
         match self.state {
             ExecutionState::Requested | ExecutionState::DispatchStarted => {
                 if self.result_ref.is_some() {
@@ -730,7 +758,7 @@ impl ExecutionBook {
         execution_id: String,
         result_ref: Option<String>,
     ) -> Result<ExecutionOutcome, ExecutionError> {
-        validate_optional_bounded("result_ref", result_ref.as_deref(), STRING_LIMIT)?;
+        let result_ref = result_ref.as_deref().map(redact_result_ref).transpose()?;
         let entry = self.entry(&execution_id)?;
         validate_execution_state_transition(
             entry.state,
@@ -753,7 +781,7 @@ impl ExecutionBook {
         execution_id: String,
         code: String,
     ) -> Result<ExecutionOutcome, ExecutionError> {
-        validate_bounded("code", &code, STRING_LIMIT)?;
+        let code = redact_error_ref(&code)?;
         let entry = self.entry(&execution_id)?;
         validate_execution_state_transition(
             entry.state,
@@ -773,7 +801,7 @@ impl ExecutionBook {
         execution_id: String,
         code: String,
     ) -> Result<ExecutionOutcome, ExecutionError> {
-        validate_bounded("code", &code, STRING_LIMIT)?;
+        let code = redact_error_ref(&code)?;
         let entry = self.entry(&execution_id)?;
         validate_execution_state_transition(
             entry.state,
@@ -978,15 +1006,46 @@ fn validate_bounded(field: &str, value: &str, limit: usize) -> Result<(), Execut
     Ok(())
 }
 
-fn validate_optional_bounded(
+fn redact_result_ref(raw: &str) -> Result<String, ExecutionError> {
+    redact_terminal_value(
+        "result_ref",
+        raw,
+        REDACTED_RESULT_REF_DOMAIN,
+        RESULT_REF_PREFIX,
+    )
+}
+
+fn redact_error_ref(raw: &str) -> Result<String, ExecutionError> {
+    redact_terminal_value("code", raw, REDACTED_ERROR_REF_DOMAIN, ERROR_REF_PREFIX)
+}
+
+fn redact_terminal_value(
     field: &str,
-    value: Option<&str>,
-    limit: usize,
+    raw: &str,
+    domain: &str,
+    prefix: &str,
+) -> Result<String, ExecutionError> {
+    validate_bounded(field, raw, STRING_LIMIT)?;
+    let preimage = serde_json::json!({
+        "domain": domain,
+        "value": raw,
+    });
+    let hash = blake3::hash(canonical_json(&preimage).as_bytes())
+        .to_hex()
+        .to_string();
+    Ok(format!("{prefix}{hash}"))
+}
+
+fn validate_prefixed_hash(
+    field: &str,
+    value: &str,
+    prefix: &str,
+    detail: &str,
 ) -> Result<(), ExecutionError> {
-    if let Some(value) = value {
-        validate_bounded(field, value, limit)?;
-    }
-    Ok(())
+    let Some(hash) = value.strip_prefix(prefix) else {
+        return Err(invalid(field, detail));
+    };
+    validate_hash(field, hash).map_err(|_| invalid(field, detail))
 }
 
 fn validate_hash(field: &str, value: &str) -> Result<(), ExecutionError> {

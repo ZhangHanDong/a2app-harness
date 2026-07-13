@@ -1,8 +1,9 @@
 use cfp_lite_core::{
     EXECUTION_SCHEMA_VERSION, EffectiveDecision, ExecutionBook, ExecutionBookSnapshotV1,
-    ExecutionIntent, ExecutionIntentSnapshotV1, ExecutionState, ExecutionTransition, ExecutorKind,
-    GateBindingSnapshotV1, GateBindingV1, GateProfile, PermissionLevel, PolicyDecision, Principal,
-    RetryClass, Scope, canonical_json, stable_execution_id, validate_execution_state_transition,
+    ExecutionIntent, ExecutionIntentSnapshotV1, ExecutionOutcome, ExecutionState,
+    ExecutionTransition, ExecutorKind, GateBindingSnapshotV1, GateBindingV1, GateProfile,
+    PermissionLevel, PolicyDecision, Principal, RetryClass, Scope, canonical_json,
+    stable_execution_id, validate_execution_state_transition,
 };
 
 fn intent() -> ExecutionIntent {
@@ -45,6 +46,204 @@ fn assert_failed_without_change(
     let error = book.apply(transition).unwrap_err();
     assert_eq!(error.field(), Some(expected_field));
     assert_eq!(canonical_bytes(book), before);
+}
+
+fn started_execution(source_event_id: &str, retry_class: RetryClass) -> (ExecutionBook, String) {
+    let binding = binding(source_event_id, retry_class);
+    let execution_id = stable_execution_id(source_event_id, binding.intent_hash()).unwrap();
+    let (requested, _) = ExecutionBook::new()
+        .apply(ExecutionTransition::Request { binding })
+        .unwrap();
+    let (started, _) = requested
+        .apply(ExecutionTransition::DispatchStarted {
+            execution_id: execution_id.clone(),
+        })
+        .unwrap();
+    (started, execution_id)
+}
+
+fn assert_domain_ref(value: &str, prefix: &str) {
+    assert_eq!(value.len(), prefix.len() + 64);
+    assert!(value.starts_with(prefix));
+    assert!(
+        value[prefix.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    );
+}
+
+fn expected_domain_ref(domain: &str, prefix: &str, raw: &str) -> String {
+    let preimage = serde_json::json!({
+        "domain": domain,
+        "value": raw,
+    });
+    format!(
+        "{prefix}{}",
+        blake3::hash(canonical_json(&preimage).as_bytes()).to_hex()
+    )
+}
+
+#[test]
+fn test_execution_terminal_values_are_domain_separated_redacted_refs() {
+    const MODEL_OUTPUT: &str = "MODEL OUTPUT SECRET";
+    const ERROR_DETAIL: &str = "sk-prod-secret\nstack";
+
+    let (result_started, result_id) = started_execution("redaction-result", RetryClass::ReplaySafe);
+    let (result_book, result_outcome) = result_started
+        .apply(ExecutionTransition::ResultObserved {
+            execution_id: result_id,
+            result_ref: Some(MODEL_OUTPUT.into()),
+        })
+        .unwrap();
+    let ExecutionOutcome::ResultObserved {
+        result_ref: Some(result_ref),
+        ..
+    } = result_outcome
+    else {
+        panic!("fixture must produce an observed result")
+    };
+    assert_domain_ref(&result_ref, "result:");
+    assert_eq!(
+        result_ref,
+        expected_domain_ref("cfp-lite/redacted-result-ref/v1", "result:", MODEL_OUTPUT,)
+    );
+    assert_eq!(
+        result_book.to_snapshot().ledger[0].result_ref.as_deref(),
+        Some(result_ref.as_str())
+    );
+
+    let (repeat_started, repeat_id) =
+        started_execution("redaction-result-repeat", RetryClass::ReplaySafe);
+    let (_, repeat_outcome) = repeat_started
+        .apply(ExecutionTransition::ResultObserved {
+            execution_id: repeat_id,
+            result_ref: Some(MODEL_OUTPUT.into()),
+        })
+        .unwrap();
+    let ExecutionOutcome::ResultObserved {
+        result_ref: Some(repeat_ref),
+        ..
+    } = repeat_outcome
+    else {
+        panic!("fixture must produce a repeated observed result")
+    };
+    assert_eq!(repeat_ref, result_ref, "result redaction must be stable");
+
+    let (error_as_result_started, error_as_result_id) =
+        started_execution("redaction-error-as-result", RetryClass::ReplaySafe);
+    let (_, error_as_result_outcome) = error_as_result_started
+        .apply(ExecutionTransition::ResultObserved {
+            execution_id: error_as_result_id,
+            result_ref: Some(ERROR_DETAIL.into()),
+        })
+        .unwrap();
+    let ExecutionOutcome::ResultObserved {
+        result_ref: Some(error_as_result_ref),
+        ..
+    } = error_as_result_outcome
+    else {
+        panic!("fixture must produce a result-domain reference")
+    };
+
+    let (failed_started, failed_id) = started_execution("redaction-failed", RetryClass::ReplaySafe);
+    let (failed_book, failed_outcome) = failed_started
+        .apply(ExecutionTransition::Failed {
+            execution_id: failed_id,
+            code: ERROR_DETAIL.into(),
+        })
+        .unwrap();
+    let ExecutionOutcome::Failed {
+        code: failed_ref, ..
+    } = failed_outcome
+    else {
+        panic!("fixture must produce a failed outcome")
+    };
+    assert_domain_ref(&failed_ref, "error:");
+    assert_eq!(
+        failed_ref,
+        expected_domain_ref("cfp-lite/redacted-error-ref/v1", "error:", ERROR_DETAIL,)
+    );
+    assert_ne!(
+        failed_ref, error_as_result_ref,
+        "result and error domains must not collide for the same raw value"
+    );
+    assert_eq!(
+        failed_book.to_snapshot().ledger[0].code.as_deref(),
+        Some(failed_ref.as_str())
+    );
+
+    let (reconcile_started, reconcile_id) =
+        started_execution("redaction-reconcile", RetryClass::AmbiguousExternalEffect);
+    let (reconcile_book, reconcile_outcome) = reconcile_started
+        .apply(ExecutionTransition::ReconcileRequired {
+            execution_id: reconcile_id,
+            code: ERROR_DETAIL.into(),
+        })
+        .unwrap();
+    let ExecutionOutcome::ReconcileRequired {
+        code: reconcile_ref,
+        ..
+    } = reconcile_outcome
+    else {
+        panic!("fixture must require reconciliation")
+    };
+    assert_eq!(
+        reconcile_ref, failed_ref,
+        "failure and reconciliation share the redacted error domain"
+    );
+    assert_eq!(
+        reconcile_book.to_snapshot().ledger[0].code.as_deref(),
+        Some(reconcile_ref.as_str())
+    );
+
+    let (none_started, none_id) = started_execution("redaction-none", RetryClass::ReplaySafe);
+    let (none_book, none_outcome) = none_started
+        .apply(ExecutionTransition::ResultObserved {
+            execution_id: none_id,
+            result_ref: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        none_outcome,
+        ExecutionOutcome::ResultObserved {
+            result_ref: None,
+            ..
+        }
+    ));
+    assert!(none_book.to_snapshot().ledger[0].result_ref.is_none());
+
+    let persisted = serde_json::to_string(&[
+        result_book.to_snapshot(),
+        failed_book.to_snapshot(),
+        reconcile_book.to_snapshot(),
+        none_book.to_snapshot(),
+    ])
+    .unwrap();
+    assert!(!persisted.contains(MODEL_OUTPUT));
+    assert!(!persisted.contains(ERROR_DETAIL));
+
+    for invalid_ref in [
+        MODEL_OUTPUT.to_owned(),
+        format!("result:{}", "a".repeat(63)),
+        format!("result:{}", "A".repeat(64)),
+    ] {
+        let mut snapshot = result_book.to_snapshot();
+        snapshot.ledger[0].result_ref = Some(invalid_ref.clone());
+        let error = ExecutionBook::try_from_snapshot(snapshot).unwrap_err();
+        assert_eq!(error.field(), Some("result_ref"));
+        assert!(!error.detail().unwrap_or_default().contains(&invalid_ref));
+    }
+    for invalid_ref in [
+        ERROR_DETAIL.to_owned(),
+        format!("error:{}", "a".repeat(63)),
+        format!("error:{}", "A".repeat(64)),
+    ] {
+        let mut snapshot = failed_book.to_snapshot();
+        snapshot.ledger[0].code = Some(invalid_ref.clone());
+        let error = ExecutionBook::try_from_snapshot(snapshot).unwrap_err();
+        assert_eq!(error.field(), Some("code"));
+        assert!(!error.detail().unwrap_or_default().contains(&invalid_ref));
+    }
 }
 
 #[test]
@@ -564,7 +763,6 @@ fn test_execution_reducer_is_transactional_and_fail_closed() {
     let mut replay_reconcile_snapshot = failed_after_dispatch.to_snapshot();
     replay_reconcile_snapshot.ledger[0].state = ExecutionState::ReconcileRequired;
     replay_reconcile_snapshot.ledger[0].result_ref = None;
-    replay_reconcile_snapshot.ledger[0].code = Some("uncertain".into());
     let error = ExecutionBook::try_from_snapshot(replay_reconcile_snapshot).unwrap_err();
     assert_eq!(error.field(), Some("retry_class"));
     assert_eq!(

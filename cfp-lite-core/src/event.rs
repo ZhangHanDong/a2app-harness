@@ -6,7 +6,8 @@ use crate::{
     AcceptedIngress, EffectiveDecision, ExecutionBook, ExecutionOutcome, ExecutionState,
     GateBindingV1, GateProfile, PermissionLevel, PolicyDecision, ProtocolErrorCode,
     RejectedIngressFact, RetryClass, canonical_json, envelope::valid_action_grammar,
-    stable_execution_id, validate_execution_state_transition,
+    stable_execution_id, validate_execution_state_transition, validate_redacted_error_ref,
+    validate_redacted_result_ref,
 };
 
 pub const RUNTIME_EVENT_SCHEMA_VERSION: u32 = 2;
@@ -822,8 +823,14 @@ fn validate_execution_result_fact(
             "body.state",
         ));
     }
-    validate_optional_bounded("body.result_ref", body.result_ref.as_deref(), ID_LIMIT)?;
-    validate_optional_bounded("body.code", body.code.as_deref(), ID_LIMIT)?;
+    if let Some(result_ref) = body.result_ref.as_deref() {
+        validate_redacted_result_ref(result_ref)
+            .map_err(|_| event_error(RuntimeEventErrorCode::InvalidField, "body.result_ref"))?;
+    }
+    if let Some(code) = body.code.as_deref() {
+        validate_redacted_error_ref(code)
+            .map_err(|_| event_error(RuntimeEventErrorCode::InvalidField, "body.code"))?;
+    }
     match body.state {
         ExecutionState::ResultObserved if body.code.is_none() => Ok(()),
         ExecutionState::Failed if body.result_ref.is_none() && body.code.is_some() => Ok(()),
@@ -1639,16 +1646,14 @@ fn validate_runtime_execution_projection(
         &projection.source_event_id,
         &projection.intent_hash,
     )?;
-    validate_optional_bounded(
-        "projection.executions.result_ref",
-        projection.result_ref.as_deref(),
-        ID_LIMIT,
-    )?;
-    validate_optional_bounded(
-        "projection.executions.code",
-        projection.code.as_deref(),
-        ID_LIMIT,
-    )?;
+    if let Some(result_ref) = projection.result_ref.as_deref() {
+        validate_redacted_result_ref(result_ref)
+            .map_err(|_| invalid_projection("projection.executions.result_ref"))?;
+    }
+    if let Some(code) = projection.code.as_deref() {
+        validate_redacted_error_ref(code)
+            .map_err(|_| invalid_projection("projection.executions.code"))?;
+    }
     match projection.state {
         ExecutionState::Requested | ExecutionState::DispatchStarted
             if projection.result_ref.is_none() && projection.code.is_none() =>
