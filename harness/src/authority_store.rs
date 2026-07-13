@@ -1079,8 +1079,13 @@ fn decode_canonical<T: DeserializeOwned + Serialize>(
     code: AuthorityStoreErrorCode,
     field: &'static str,
 ) -> Result<T, AuthorityStoreError> {
-    let decoded = serde_json::from_slice(payload)
-        .map_err(|error| AuthorityStoreError::new(code, Some(field), error.to_string()))?;
+    let decoded = serde_json::from_slice(payload).map_err(|_| {
+        AuthorityStoreError::new(
+            code,
+            Some(field),
+            "persisted authority payload does not match its schema",
+        )
+    })?;
     if canonical_json_bytes(&decoded)? != payload {
         return Err(AuthorityStoreError::new(
             code,
@@ -2119,6 +2124,73 @@ mod tests {
         assert!(
             !invalid_error.to_string().contains(raw_value),
             "execution snapshot failures must not expose raw persisted values"
+        );
+
+        let invalid_enum_directory = tempfile::tempdir().unwrap();
+        drop(AuthorityStore::open(invalid_enum_directory.path()).unwrap());
+        let mut invalid_enum = decode_single_wal_value(invalid_enum_directory.path());
+        let raw_enum = "raw-secret-executor-kind-must-stay-redacted";
+        invalid_enum["execution_book_after"]["ledger"] = serde_json::json!([{
+            "schema_version": 1,
+            "execution_id": format!("execution:{}", "b".repeat(64)),
+            "source_event_id": "source:invalid-enum",
+            "intent_hash": "a".repeat(64),
+            "state": "Requested",
+            "executor_kind": raw_enum,
+            "retry_class": "ReplaySafe",
+            "result_ref": null,
+            "code": null,
+        }]);
+        write_single_wal_value(invalid_enum_directory.path(), &invalid_enum);
+
+        let invalid_enum_error = AuthorityStore::open(invalid_enum_directory.path()).unwrap_err();
+        assert_eq!(
+            invalid_enum_error.code(),
+            AuthorityStoreErrorCode::CorruptWal
+        );
+        assert!(
+            !invalid_enum_error.to_string().contains(raw_enum),
+            "WAL schema failures must not expose raw persisted enum values"
+        );
+
+        let invalid_snapshot_directory = tempfile::tempdir().unwrap();
+        let mut invalid_snapshot_store =
+            AuthorityStore::open(invalid_snapshot_directory.path()).unwrap();
+        let invalid_snapshot_fence = invalid_snapshot_store.fence();
+        invalid_snapshot_store
+            .checkpoint(&invalid_snapshot_fence)
+            .unwrap();
+        drop(invalid_snapshot_store);
+        let snapshot_path = invalid_snapshot_directory
+            .path()
+            .join(AUTHORITY_SNAPSHOT_FILE);
+        let mut invalid_snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+        let raw_snapshot_enum = "raw-secret-retry-class-must-stay-redacted";
+        invalid_snapshot["state"]["execution_book"]["ledger"] = serde_json::json!([{
+            "schema_version": 1,
+            "execution_id": format!("execution:{}", "c".repeat(64)),
+            "source_event_id": "source:invalid-snapshot-enum",
+            "intent_hash": "d".repeat(64),
+            "state": "Requested",
+            "executor_kind": "RuntimeMutation",
+            "retry_class": raw_snapshot_enum,
+            "result_ref": null,
+            "code": null,
+        }]);
+        fs::write(&snapshot_path, canonical_json(&invalid_snapshot)).unwrap();
+
+        let invalid_snapshot_error =
+            AuthorityStore::open(invalid_snapshot_directory.path()).unwrap_err();
+        assert_eq!(
+            invalid_snapshot_error.code(),
+            AuthorityStoreErrorCode::CorruptSnapshot
+        );
+        assert!(
+            !invalid_snapshot_error
+                .to_string()
+                .contains(raw_snapshot_enum),
+            "Authority snapshot schema failures must not expose raw persisted enum values"
         );
     }
 
