@@ -540,6 +540,79 @@ fn test_runtime_event_gate_supersession_rejects_duplicates_and_non_park_gates() 
     }
 }
 
+fn assert_shadow_gate_cannot_supersede_parked(replacement: GateBindingV1) {
+    let source_event_id = replacement.source_event_id();
+    let parked = gate_binding_with_manifest(
+        source_event_id,
+        "a".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        None,
+        None,
+    );
+    let projection = RuntimeProjection::rebuild(&[
+        RuntimeEvent::command_received(1, &parked, None).unwrap(),
+        RuntimeEvent::capability_evaluated(
+            2,
+            "event:shadow-supersession:park",
+            &parked,
+            Some(source_event_id.into()),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let candidate = RuntimeEvent::capability_evaluated(
+        3,
+        "event:shadow-supersession:candidate",
+        &replacement,
+        Some("event:shadow-supersession:park".into()),
+    )
+    .unwrap();
+    let before = serde_json::to_vec(&projection).unwrap();
+
+    let error = projection.apply(&[candidate]).unwrap_err();
+
+    assert_eq!(error.code, RuntimeEventErrorCode::InvalidSourceBinding);
+    assert_eq!(error.field.as_deref(), Some("body.source_event_id"));
+    assert_eq!(serde_json::to_vec(&projection).unwrap(), before);
+}
+
+#[test]
+fn test_runtime_event_parked_gate_supersession_rejects_shadow_compatibility() {
+    assert_shadow_gate_cannot_supersede_parked(gate_binding_with_manifest(
+        "source:shadow-compatibility",
+        "b".repeat(64),
+        GateProfile::Shadow,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::CompatibilityDispatch,
+        false,
+        true,
+        Some(ExecutorKind::Control),
+        Some(RetryClass::ReplaySafe),
+    ));
+}
+
+#[test]
+fn test_runtime_event_parked_gate_supersession_rejects_shadow_dispatch() {
+    assert_shadow_gate_cannot_supersede_parked(gate_binding_with_manifest(
+        "source:shadow-dispatch",
+        "b".repeat(64),
+        GateProfile::Shadow,
+        Some(PermissionLevel::AutoExecutable),
+        PolicyDecision::AutoExecutable,
+        EffectiveDecision::Dispatch,
+        false,
+        false,
+        Some(ExecutorKind::RuntimeMutation),
+        Some(RetryClass::ReplaySafe),
+    ));
+}
+
 #[test]
 fn test_runtime_terminal_refs_reject_raw_untrusted_values_without_leaking() {
     const MODEL_OUTPUT: &str = "MODEL OUTPUT SECRET";

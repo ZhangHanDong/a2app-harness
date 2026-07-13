@@ -1131,7 +1131,8 @@ impl RuntimeProjection {
         }
         if let Some(existing) = self.gates.get(&body.source_event_id)
             && (existing.effective_decision != EffectiveDecision::Park
-                || existing.manifest_hash == body.manifest_hash)
+                || existing.manifest_hash == body.manifest_hash
+                || existing.profile != body.profile)
         {
             return Err(event_error(
                 RuntimeEventErrorCode::InvalidSourceBinding,
