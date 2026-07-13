@@ -357,6 +357,7 @@ fn effective_decision_name(decision: shared::cfp_lite::EffectiveDecision) -> &'s
         EffectiveDecision::Query => "query",
         EffectiveDecision::Dispatch => "dispatch",
         EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+        EffectiveDecision::ReviewedDispatch => "reviewed_dispatch",
         EffectiveDecision::Park => "park",
         EffectiveDecision::Refuse => "refuse",
     }
@@ -1384,6 +1385,7 @@ fn decision_name(decision: shared::cfp_lite::EffectiveDecision) -> &'static str 
         shared::cfp_lite::EffectiveDecision::Query => "query",
         shared::cfp_lite::EffectiveDecision::Dispatch => "dispatch",
         shared::cfp_lite::EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+        shared::cfp_lite::EffectiveDecision::ReviewedDispatch => "reviewed_dispatch",
         shared::cfp_lite::EffectiveDecision::Park => "park",
         shared::cfp_lite::EffectiveDecision::Refuse => "refuse",
     }
@@ -5925,6 +5927,7 @@ mod tests {
                 EffectiveDecision::Query => "query",
                 EffectiveDecision::Dispatch => "dispatch",
                 EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+                EffectiveDecision::ReviewedDispatch => "reviewed_dispatch",
                 EffectiveDecision::Park => "park",
                 EffectiveDecision::Refuse => "refuse",
             }

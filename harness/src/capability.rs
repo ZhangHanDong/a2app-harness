@@ -332,7 +332,19 @@ impl CapabilityRuntime {
                     Some(ExecutorKind::PiAgent),
                     Some(RetryClass::AmbiguousExternalEffect),
                 )),
-            EffectiveDecision::Park | EffectiveDecision::Refuse => (None, None),
+            EffectiveDecision::Park => spec
+                .map(|spec| (Some(spec.executor_kind), Some(spec.retry_class)))
+                .unwrap_or((
+                    Some(ExecutorKind::PiAgent),
+                    Some(RetryClass::AmbiguousExternalEffect),
+                )),
+            EffectiveDecision::Refuse => (None, None),
+            EffectiveDecision::ReviewedDispatch => {
+                return Err(CapabilityError::invalid_manifest(
+                    "effective_decision",
+                    "capability planning cannot originate reviewed dispatch",
+                ));
+            }
         };
         let binding = GateBindingV1::try_new(
             command.source_event_id,
@@ -369,6 +381,12 @@ impl CapabilityRuntime {
                     }
                     EffectiveDecision::Park => GateDisposition::Park,
                     EffectiveDecision::Refuse => GateDisposition::Refuse,
+                    EffectiveDecision::ReviewedDispatch => {
+                        return Err(CapabilityError::invalid_manifest(
+                            "effective_decision",
+                            "capability planning cannot originate reviewed dispatch",
+                        ));
+                    }
                 },
             },
             GateProfile::Enforce => GatePlan::Persist {
@@ -1808,7 +1826,11 @@ mod tests {
             panic!("confirmation action must park under enforce");
         };
         assert_eq!(binding.effective_decision(), EffectiveDecision::Park);
-        assert_eq!(binding.executor_kind(), None);
+        assert_eq!(binding.executor_kind(), Some(ExecutorKind::PiAgent));
+        assert_eq!(
+            binding.retry_class(),
+            Some(RetryClass::AmbiguousExternalEffect)
+        );
 
         let GatePlan::Persist {
             binding,

@@ -362,8 +362,8 @@ fn test_execution_binding_snapshot_and_stable_identity() {
             EffectiveDecision::Park,
             true,
             false,
-            None,
-            None,
+            Some(ExecutorKind::PiAgent),
+            Some(RetryClass::AmbiguousExternalEffect),
         ),
         (
             GateProfile::Enforce,
@@ -592,8 +592,8 @@ fn test_execution_reducer_is_transactional_and_fail_closed() {
         EffectiveDecision::Park,
         true,
         false,
-        None,
-        None,
+        Some(ExecutorKind::PiAgent),
+        Some(RetryClass::AmbiguousExternalEffect),
     )
     .unwrap();
     assert_failed_without_change(
@@ -975,4 +975,112 @@ fn test_execution_reducer_is_transactional_and_fail_closed() {
     }
     let error = ExecutionBook::try_from_snapshot(two_started).unwrap_err();
     assert_eq!(error.field(), Some("state"));
+}
+
+#[test]
+fn test_review_approved_binding_is_the_only_executable_park_derivation() {
+    let parked = GateBindingV1::try_new(
+        "source:reviewed",
+        intent(),
+        Principal {
+            id: "transport:alice".into(),
+        },
+        Scope {
+            app_id: "app:chat".into(),
+        },
+        "a".repeat(64),
+        GateProfile::Enforce,
+        Some(PermissionLevel::RequiresConfirmation),
+        PolicyDecision::Park,
+        EffectiveDecision::Park,
+        true,
+        false,
+        Some(ExecutorKind::PiAgent),
+        Some(RetryClass::AmbiguousExternalEffect),
+    )
+    .unwrap();
+    let original = parked.to_snapshot();
+    assert_eq!(parked.review_authorization_id(), None);
+    assert_failed_without_change(
+        &ExecutionBook::new(),
+        ExecutionTransition::Request {
+            binding: parked.clone(),
+        },
+        "effective_decision",
+    );
+
+    let review_id = "review:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let reviewed = parked.authorize_review(review_id).unwrap();
+    assert_eq!(
+        reviewed.effective_decision(),
+        EffectiveDecision::ReviewedDispatch
+    );
+    assert_eq!(reviewed.review_authorization_id(), Some(review_id));
+    assert_eq!(reviewed.source_event_id(), parked.source_event_id());
+    assert_eq!(reviewed.intent(), parked.intent());
+    assert_eq!(reviewed.principal(), parked.principal());
+    assert_eq!(reviewed.scope(), parked.scope());
+    assert_eq!(reviewed.manifest_hash(), parked.manifest_hash());
+    assert_eq!(reviewed.profile(), GateProfile::Enforce);
+    assert_eq!(
+        reviewed.permission(),
+        Some(PermissionLevel::RequiresConfirmation)
+    );
+    assert_eq!(reviewed.policy_decision(), PolicyDecision::Park);
+    assert!(reviewed.enforced());
+    assert!(!reviewed.compatibility_override());
+    assert_eq!(reviewed.executor_kind(), Some(ExecutorKind::PiAgent));
+    assert_eq!(
+        reviewed.retry_class(),
+        Some(RetryClass::AmbiguousExternalEffect)
+    );
+    assert_eq!(
+        stable_execution_id(reviewed.source_event_id(), reviewed.intent_hash()).unwrap(),
+        stable_execution_id(parked.source_event_id(), parked.intent_hash()).unwrap()
+    );
+
+    let (book, outcome) = ExecutionBook::new()
+        .apply(ExecutionTransition::Request {
+            binding: reviewed.clone(),
+        })
+        .unwrap();
+    let ExecutionOutcome::Requested { execution_id } = outcome else {
+        panic!("reviewed dispatch must request execution")
+    };
+    assert_eq!(book.to_snapshot().ledger[0].execution_id, execution_id);
+    assert_eq!(
+        book.to_snapshot().outbox[0]
+            .binding
+            .review_authorization_id
+            .as_deref(),
+        Some(review_id)
+    );
+    assert_eq!(
+        GateBindingV1::try_from_snapshot(reviewed.to_snapshot())
+            .unwrap()
+            .to_snapshot(),
+        reviewed.to_snapshot()
+    );
+
+    for invalid in [
+        "",
+        "review:not-a-hash",
+        &format!("review:{}", "A".repeat(64)),
+    ] {
+        let error = parked.authorize_review(invalid).unwrap_err();
+        assert_eq!(error.field(), Some("review_authorization_id"));
+    }
+    let direct = binding("source:direct", RetryClass::ReplaySafe);
+    let error = direct.authorize_review(review_id).unwrap_err();
+    assert_eq!(error.field(), Some("effective_decision"));
+
+    let mut forged = original.clone();
+    forged.review_authorization_id = Some(review_id.into());
+    let error = GateBindingV1::try_from_snapshot(forged).unwrap_err();
+    assert_eq!(error.field(), Some("effective_decision"));
+
+    let mut forged = original;
+    forged.effective_decision = EffectiveDecision::ReviewedDispatch;
+    let error = GateBindingV1::try_from_snapshot(forged).unwrap_err();
+    assert_eq!(error.field(), Some("review_authorization_id"));
 }

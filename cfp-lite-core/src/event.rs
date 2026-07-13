@@ -1695,6 +1695,7 @@ fn is_executable(decision: EffectiveDecision) -> bool {
         EffectiveDecision::Query
             | EffectiveDecision::Dispatch
             | EffectiveDecision::CompatibilityDispatch
+            | EffectiveDecision::ReviewedDispatch
     )
 }
 

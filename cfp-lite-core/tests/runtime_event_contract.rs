@@ -112,6 +112,17 @@ fn gate_binding_with_manifest(
     executor_kind: Option<ExecutorKind>,
     retry_class: Option<RetryClass>,
 ) -> GateBindingV1 {
+    let (executor_kind, retry_class) = if effective_decision == EffectiveDecision::Park
+        && executor_kind.is_none()
+        && retry_class.is_none()
+    {
+        (
+            Some(ExecutorKind::PiAgent),
+            Some(RetryClass::AmbiguousExternalEffect),
+        )
+    } else {
+        (executor_kind, retry_class)
+    };
     let intent = ExecutionIntent::try_new(
         "agent.ask",
         serde_json::json!({

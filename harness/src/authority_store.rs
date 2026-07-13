@@ -3446,8 +3446,8 @@ mod tests {
                 Some(PermissionLevel::RequiresConfirmation),
                 PolicyDecision::Park,
                 EffectiveDecision::Park,
-                None,
-                None,
+                Some(ExecutorKind::PiAgent),
+                Some(RetryClass::AmbiguousExternalEffect),
             ),
             GateDisposition::Dispatch => (
                 Some(PermissionLevel::AutoExecutable),

@@ -62,8 +62,8 @@ fn persistent_binding(source_event_id: &str, message: &str) -> GateBindingV1 {
         EffectiveDecision::Park,
         true,
         false,
-        None,
-        None,
+        Some(cfp_lite_core::ExecutorKind::PiAgent),
+        Some(cfp_lite_core::RetryClass::AmbiguousExternalEffect),
     )
     .unwrap()
 }
@@ -793,6 +793,24 @@ fn test_persistent_review_chain_binding_snapshot_and_replay() {
     };
     assert_eq!(approved_review_id, review_id);
     assert_eq!(binding.to_snapshot(), expected_binding);
+    let reviewed_dispatch = binding.authorize_review(&approved_review_id).unwrap();
+    assert_eq!(
+        reviewed_dispatch.effective_decision(),
+        EffectiveDecision::ReviewedDispatch
+    );
+    assert_eq!(
+        reviewed_dispatch.review_authorization_id(),
+        Some(approved_review_id.as_str())
+    );
+    assert_eq!(
+        cfp_lite_core::stable_execution_id(
+            reviewed_dispatch.source_event_id(),
+            reviewed_dispatch.intent_hash(),
+        )
+        .unwrap(),
+        cfp_lite_core::stable_execution_id(binding.source_event_id(), binding.intent_hash())
+            .unwrap()
+    );
     assert_eq!(approved_a.to_snapshot(), approved_b.to_snapshot());
 
     let assert_invalid_snapshot = |mutated, code, field: &str| {

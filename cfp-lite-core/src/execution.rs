@@ -7,7 +7,7 @@ use crate::{
     ProtocolErrorCode, Scope, canonical_json,
 };
 
-pub const EXECUTION_SCHEMA_VERSION: u32 = 1;
+pub const EXECUTION_SCHEMA_VERSION: u32 = 2;
 
 const STRING_LIMIT: usize = 128;
 const EXECUTION_ID_PREFIX: &str = "execution:";
@@ -37,6 +37,7 @@ pub enum EffectiveDecision {
     Query,
     Dispatch,
     CompatibilityDispatch,
+    ReviewedDispatch,
     Park,
     Refuse,
 }
@@ -134,6 +135,7 @@ pub struct GateBindingV1 {
     compatibility_override: bool,
     executor_kind: Option<ExecutorKind>,
     retry_class: Option<RetryClass>,
+    review_authorization_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -152,6 +154,7 @@ pub struct GateBindingSnapshotV1 {
     pub compatibility_override: bool,
     pub executor_kind: Option<ExecutorKind>,
     pub retry_class: Option<RetryClass>,
+    pub review_authorization_id: Option<String>,
 }
 
 impl GateBindingV1 {
@@ -185,6 +188,7 @@ impl GateBindingV1 {
             compatibility_override,
             executor_kind,
             retry_class,
+            review_authorization_id: None,
         };
         binding.validate()?;
         Ok(binding)
@@ -246,6 +250,26 @@ impl GateBindingV1 {
         self.retry_class
     }
 
+    pub fn review_authorization_id(&self) -> Option<&str> {
+        self.review_authorization_id.as_deref()
+    }
+
+    pub fn authorize_review(&self, review_id: &str) -> Result<Self, ExecutionError> {
+        self.validate()?;
+        if self.effective_decision != EffectiveDecision::Park {
+            return Err(invalid(
+                "effective_decision",
+                "only an enforced Park binding can be review-authorized",
+            ));
+        }
+        validate_review_authorization_id(review_id)?;
+        let mut reviewed = self.clone();
+        reviewed.effective_decision = EffectiveDecision::ReviewedDispatch;
+        reviewed.review_authorization_id = Some(review_id.to_owned());
+        reviewed.validate()?;
+        Ok(reviewed)
+    }
+
     pub fn to_snapshot(&self) -> GateBindingSnapshotV1 {
         GateBindingSnapshotV1 {
             schema_version: EXECUTION_SCHEMA_VERSION,
@@ -262,13 +286,21 @@ impl GateBindingV1 {
             compatibility_override: self.compatibility_override,
             executor_kind: self.executor_kind,
             retry_class: self.retry_class,
+            review_authorization_id: self.review_authorization_id.clone(),
         }
     }
 
     pub fn try_from_snapshot(snapshot: GateBindingSnapshotV1) -> Result<Self, ExecutionError> {
         validate_schema(snapshot.schema_version)?;
+        let persisted_effective_decision = snapshot.effective_decision;
+        let constructor_effective_decision =
+            if persisted_effective_decision == EffectiveDecision::ReviewedDispatch {
+                EffectiveDecision::Park
+            } else {
+                persisted_effective_decision
+            };
         let intent = ExecutionIntent::try_from_snapshot(snapshot.intent)?;
-        Self::try_new(
+        let mut binding = Self::try_new(
             snapshot.source_event_id,
             intent,
             Principal {
@@ -281,12 +313,32 @@ impl GateBindingV1 {
             snapshot.profile,
             snapshot.permission,
             snapshot.policy_decision,
-            snapshot.effective_decision,
+            constructor_effective_decision,
             snapshot.enforced,
             snapshot.compatibility_override,
             snapshot.executor_kind,
             snapshot.retry_class,
-        )
+        )?;
+        if let Some(review_id) = snapshot.review_authorization_id {
+            if persisted_effective_decision != EffectiveDecision::ReviewedDispatch {
+                return Err(invalid(
+                    "effective_decision",
+                    "review authorization requires ReviewedDispatch",
+                ));
+            }
+            // try_new intentionally rejects direct construction of the
+            // authorization state, so restore it only after validating the ID.
+            binding.effective_decision = EffectiveDecision::ReviewedDispatch;
+            validate_review_authorization_id(&review_id)?;
+            binding.review_authorization_id = Some(review_id);
+            binding.validate()?;
+        } else if persisted_effective_decision == EffectiveDecision::ReviewedDispatch {
+            return Err(invalid(
+                "review_authorization_id",
+                "ReviewedDispatch requires a review authorization ID",
+            ));
+        }
+        Ok(binding)
     }
 
     fn validate(&self) -> Result<(), ExecutionError> {
@@ -315,11 +367,35 @@ impl GateBindingV1 {
             return Err(invalid("enforced", "enforced does not match gate profile"));
         }
 
-        let expected_effective = match (self.policy_decision, self.enforced) {
-            (PolicyDecision::ReadOnly, _) => EffectiveDecision::Query,
-            (PolicyDecision::AutoExecutable, _) => EffectiveDecision::Dispatch,
-            (PolicyDecision::Park, true) => EffectiveDecision::Park,
-            (PolicyDecision::RefuseUnknown | PolicyDecision::RefuseForbidden, true) => {
+        match (&self.review_authorization_id, self.effective_decision) {
+            (Some(review_id), EffectiveDecision::ReviewedDispatch) => {
+                validate_review_authorization_id(review_id)?;
+            }
+            (Some(_), _) => {
+                return Err(invalid(
+                    "effective_decision",
+                    "review authorization requires ReviewedDispatch",
+                ));
+            }
+            (None, EffectiveDecision::ReviewedDispatch) => {
+                return Err(invalid(
+                    "review_authorization_id",
+                    "ReviewedDispatch requires a review authorization ID",
+                ));
+            }
+            (None, _) => {}
+        }
+
+        let expected_effective = match (
+            self.policy_decision,
+            self.enforced,
+            self.review_authorization_id.is_some(),
+        ) {
+            (PolicyDecision::ReadOnly, _, _) => EffectiveDecision::Query,
+            (PolicyDecision::AutoExecutable, _, _) => EffectiveDecision::Dispatch,
+            (PolicyDecision::Park, true, true) => EffectiveDecision::ReviewedDispatch,
+            (PolicyDecision::Park, true, false) => EffectiveDecision::Park,
+            (PolicyDecision::RefuseUnknown | PolicyDecision::RefuseForbidden, true, _) => {
                 EffectiveDecision::Refuse
             }
             (
@@ -327,6 +403,7 @@ impl GateBindingV1 {
                 | PolicyDecision::RefuseUnknown
                 | PolicyDecision::RefuseForbidden,
                 false,
+                _,
             ) => EffectiveDecision::CompatibilityDispatch,
         };
         if self.effective_decision != expected_effective {
@@ -924,6 +1001,7 @@ fn is_executable(decision: EffectiveDecision) -> bool {
         EffectiveDecision::Query
             | EffectiveDecision::Dispatch
             | EffectiveDecision::CompatibilityDispatch
+            | EffectiveDecision::ReviewedDispatch
     )
 }
 
@@ -944,21 +1022,30 @@ fn validate_executor_pair(
                 return Err(invalid("retry_class", "query must be replay safe"));
             }
         }
-        EffectiveDecision::Dispatch | EffectiveDecision::CompatibilityDispatch => {
+        EffectiveDecision::Dispatch
+        | EffectiveDecision::CompatibilityDispatch
+        | EffectiveDecision::ReviewedDispatch
+        | EffectiveDecision::Park => {
             let Some(executor_kind) = executor_kind else {
-                return Err(invalid("executor_kind", "dispatch requires executor"));
+                return Err(invalid(
+                    "executor_kind",
+                    "dispatch or reviewable Park requires executor",
+                ));
             };
             if executor_kind == ExecutorKind::RuntimeQuery {
                 return Err(invalid(
                     "executor_kind",
-                    "dispatch cannot use runtime query executor",
+                    "dispatch or reviewable Park cannot use runtime query executor",
                 ));
             }
             if retry_class.is_none() {
-                return Err(invalid("retry_class", "dispatch requires retry class"));
+                return Err(invalid(
+                    "retry_class",
+                    "dispatch or reviewable Park requires retry class",
+                ));
             }
         }
-        EffectiveDecision::Park | EffectiveDecision::Refuse => {
+        EffectiveDecision::Refuse => {
             if executor_kind.is_some() {
                 return Err(invalid(
                     "executor_kind",
@@ -974,6 +1061,16 @@ fn validate_executor_pair(
         }
     }
     Ok(())
+}
+
+fn validate_review_authorization_id(value: &str) -> Result<(), ExecutionError> {
+    let Some(hash) = value.strip_prefix("review:") else {
+        return Err(invalid(
+            "review_authorization_id",
+            "review authorization ID must have the review: prefix",
+        ));
+    };
+    validate_hash("review_authorization_id", hash)
 }
 
 fn validate_ledger_executor(
