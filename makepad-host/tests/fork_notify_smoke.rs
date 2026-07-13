@@ -686,6 +686,86 @@ fn test_s4c_authority_store_is_harness_only() {
     assert_harness_only_authority_product_path();
 }
 
+#[test]
+fn test_s4d_authority_boundary_and_ci_gates() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("makepad-host must have a workspace parent");
+    let harness_main =
+        fs::read_to_string(workspace.join("harness/src/main.rs")).expect("read Harness main");
+    let harness_capability = fs::read_to_string(workspace.join("harness/src/capability.rs"))
+        .expect("read Harness capability runtime");
+    let harness_execution = fs::read_to_string(workspace.join("harness/src/execution.rs"))
+        .expect("read Harness execution runtime");
+    let pi_source = [
+        "tools.ts",
+        "types.ts",
+        "typed-ingress.ts",
+        "background-agent.ts",
+        "doc-bridge.ts",
+    ]
+    .into_iter()
+    .map(|name| {
+        fs::read_to_string(workspace.join(".pi/extensions/makepad").join(name))
+            .unwrap_or_else(|_| panic!("read Pi correlation source {name}"))
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    let pi_product_lines = pi_source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("//")
+                || line.starts_with("/*")
+                || line.starts_with('*')
+                || line.starts_with("*/"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for marker in [
+        "fn accept_command(",
+        "fn execute_work(",
+        "fn schedule_execution(",
+        "CapabilityRuntime::from_env_and_builtin",
+        "ExecutionRuntime::recover",
+    ] {
+        assert!(
+            harness_main.contains(marker),
+            "Harness production graph is missing `{marker}`"
+        );
+    }
+    assert!(harness_capability.contains("A2APP_CFP_PROFILE"));
+    assert!(harness_execution.contains("ExecutionRuntime"));
+    assert!(pi_source.contains("source_event_id"));
+    for forbidden in [
+        "AuthorityStore",
+        "A2APP_CFP_PROFILE",
+        "CapabilityRuntime",
+        "ExecutionRuntime",
+        "commit_gated_command",
+    ] {
+        assert!(
+            !pi_product_lines.contains(forbidden),
+            "Pi must remain correlation-only and cannot own `{forbidden}`"
+        );
+    }
+    for removed_env in [
+        "A2APP_CFP_PROFILE",
+        "A2APP_AUTHORITY_DIR",
+        "A2APP_AUTHORITY_FAILPOINT",
+        "A2APP_EXECUTION_FAILPOINT",
+        "A2APP_EXECUTION_TEST_EFFECT",
+    ] {
+        assert!(
+            harness_main.contains(&format!(".env_remove(\"{removed_env}\")")),
+            "Host child must not inherit {removed_env}"
+        );
+    }
+
+    assert_harness_only_authority_product_path();
+}
+
 fn assert_harness_only_authority_product_path() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -833,7 +913,13 @@ fn forbidden_authority_capability(
 fn normalize_authority_audit_source(source: &str) -> String {
     let code = source
         .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("//")
+                || line.starts_with("/*")
+                || line.starts_with('*')
+                || line.starts_with("*/"))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let mut normalized = String::with_capacity(code.len());

@@ -77,6 +77,14 @@ impl AuthorityStoreError {
     fn io(field: &'static str, error: std::io::Error) -> Self {
         Self::new(AuthorityStoreErrorCode::Io, Some(field), error.to_string())
     }
+
+    pub(crate) fn policy_regate(message: impl Into<String>) -> Self {
+        Self::new(
+            AuthorityStoreErrorCode::InvalidCandidate,
+            Some("activation.regate"),
+            message,
+        )
+    }
 }
 
 impl fmt::Display for AuthorityStoreError {
@@ -832,6 +840,77 @@ impl AuthorityStore {
         self.commit_candidate(fence, candidate)
     }
 
+    /// Atomically consumes the durable Pi FIFO head and terminally classifies
+    /// the linked execution. This is required when a process restarts after an
+    /// ambiguous local WebSocket write: removing either durable head alone
+    /// would leave a replayable uncertain effect or a dangling cross-link.
+    pub(crate) fn commit_linked_pi_execution_transition(
+        &mut self,
+        fence: &WriterFence,
+        delivery_id: &str,
+        transition: ExecutionTransition,
+    ) -> Result<&AuthorityState, AuthorityStoreError> {
+        self.validate_fence(fence)?;
+        let execution_id = terminal_execution_id(&transition).ok_or_else(|| {
+            invalid_candidate(
+                "execution.transition",
+                "linked Pi transition must be terminal or reconciliation",
+            )
+        })?;
+        let Some(head) = self.state.pi_outbox.first() else {
+            return Err(invalid_candidate(
+                "pi_outbox.head",
+                "linked Pi outbox is empty",
+            ));
+        };
+        if head.delivery_id != delivery_id || head.execution_id.as_deref() != Some(execution_id) {
+            return Err(invalid_candidate(
+                "pi_outbox.head",
+                "linked Pi FIFO head does not match the execution transition",
+            ));
+        }
+        validate_pi_outbox_entry(&self.state, head).map_err(|error| {
+            AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                error.field,
+                error.message,
+            )
+        })?;
+
+        let book = ExecutionBook::try_from_snapshot(self.state.execution_book.clone())
+            .map_err(|_| invalid_candidate("state.execution_book", "invalid execution book"))?;
+        let (next_book, outcome) = book
+            .apply(transition)
+            .map_err(|_| invalid_candidate("execution.transition", "invalid transition"))?;
+        let mut candidate = AuthorityCommitCandidate::unchanged(&self.state);
+        let mut last_log_seq = self.state.head_log_seq();
+        let mut parent_event_id = self
+            .state
+            .runtime_events
+            .last()
+            .map(|event| event.event_id.clone());
+        append_execution_event(
+            &mut candidate.appended_events,
+            &mut last_log_seq,
+            &mut parent_event_id,
+            &next_book,
+            &outcome,
+        )?;
+        candidate.pi_outbox_ops.push(PiOutboxOp::Remove {
+            delivery_id: delivery_id.to_owned(),
+        });
+        candidate.execution_book_after = next_book.to_snapshot();
+        self.commit_candidate(fence, candidate)
+    }
+
+    pub(crate) fn linked_pi_delivery_id(&self, execution_id: &str) -> Option<&str> {
+        self.state
+            .pi_outbox
+            .first()
+            .filter(|entry| entry.execution_id.as_deref() == Some(execution_id))
+            .map(|entry| entry.delivery_id.as_str())
+    }
+
     /// Plans and durably commits one typed ingress item. No caller-visible
     /// projection or delivery may run until this method returns success.
     pub(crate) fn commit_ingress(
@@ -1093,10 +1172,17 @@ impl AuthorityStore {
         next.profile_watermark = candidate.profile_watermark_after;
         next.parked_bindings = candidate.parked_bindings_after.clone();
         next.parked_source_index = parked_source_index.clone();
+        apply_pi_outbox_removals(&mut next, &candidate.pi_outbox_ops).map_err(|error| {
+            AuthorityStoreError::new(
+                AuthorityStoreErrorCode::InvalidCandidate,
+                error.field,
+                error.message,
+            )
+        })?;
         next.execution_book = execution_book.to_snapshot();
         next.execution_index = execution_index.clone();
         next.source_execution_index = source_execution_index.clone();
-        apply_pi_outbox_ops(&mut next, &candidate.pi_outbox_ops).map_err(|error| {
+        apply_pi_outbox_enqueues(&mut next, &candidate.pi_outbox_ops).map_err(|error| {
             AuthorityStoreError::new(
                 AuthorityStoreErrorCode::InvalidCandidate,
                 error.field,
@@ -1796,6 +1882,15 @@ fn append_initial_gate(
     }
 }
 
+fn terminal_execution_id(transition: &ExecutionTransition) -> Option<&str> {
+    match transition {
+        ExecutionTransition::ResultObserved { execution_id, .. }
+        | ExecutionTransition::Failed { execution_id, .. }
+        | ExecutionTransition::ReconcileRequired { execution_id, .. } => Some(execution_id),
+        ExecutionTransition::Request { .. } | ExecutionTransition::DispatchStarted { .. } => None,
+    }
+}
+
 fn compatibility_pi_delivery(binding: &GateBindingV1) -> bool {
     binding.effective_decision() == EffectiveDecision::CompatibilityDispatch
         && binding.executor_kind() == Some(ExecutorKind::PiAgent)
@@ -2263,10 +2358,11 @@ fn validate_frame_chain(frames: &[ParsedFrame]) -> Result<(), AuthorityStoreErro
         pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
         pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
         pi_validation_state.parked_source_index = parked_index;
+        apply_pi_outbox_removals(&mut pi_validation_state, &frame.commit.pi_outbox_ops)?;
         pi_validation_state.execution_book = frame.commit.execution_book_after.clone();
         pi_validation_state.execution_index = execution_index;
         pi_validation_state.source_execution_index = source_execution_index;
-        apply_pi_outbox_ops(&mut pi_validation_state, &frame.commit.pi_outbox_ops)?;
+        apply_pi_outbox_enqueues(&mut pi_validation_state, &frame.commit.pi_outbox_ops)?;
 
         if index > 0
             && frame.commit.ingress_state_after == previous_ingress
@@ -2490,10 +2586,11 @@ fn apply_commit(
     next.profile_watermark = commit.profile_watermark_after;
     next.parked_bindings = commit.parked_bindings_after.clone();
     next.parked_source_index = parked_source_index;
+    apply_pi_outbox_removals(&mut next, &commit.pi_outbox_ops)?;
     next.execution_book = commit.execution_book_after.clone();
     next.execution_index = execution_index;
     next.source_execution_index = source_execution_index;
-    apply_pi_outbox_ops(&mut next, &commit.pi_outbox_ops)?;
+    apply_pi_outbox_enqueues(&mut next, &commit.pi_outbox_ops)?;
     if hash_serialized(&next)? != commit.state_hash_after {
         return Err(corrupt_wal(
             "commit.state_hash_after",
@@ -2516,23 +2613,12 @@ fn apply_commit(
     Ok((next, projection))
 }
 
-fn apply_pi_outbox_ops(
+fn apply_pi_outbox_removals(
     state: &mut AuthorityState,
     operations: &[PiOutboxOp],
 ) -> Result<(), AuthorityStoreError> {
     for operation in operations {
         match operation {
-            PiOutboxOp::Enqueue(entry) => {
-                if state
-                    .pi_outbox
-                    .iter()
-                    .any(|existing| existing.delivery_id == entry.delivery_id)
-                {
-                    return Err(corrupt_wal("commit.pi_outbox", "invalid Pi outbox enqueue"));
-                }
-                validate_pi_outbox_entry(state, entry)?;
-                state.pi_outbox.push(entry.clone());
-            }
             PiOutboxOp::Remove { delivery_id } => {
                 let Some(head) = state.pi_outbox.first() else {
                     return Err(corrupt_wal(
@@ -2549,6 +2635,30 @@ fn apply_pi_outbox_ops(
                 validate_pi_outbox_entry(state, head)?;
                 state.pi_outbox.remove(0);
             }
+            PiOutboxOp::Enqueue(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_pi_outbox_enqueues(
+    state: &mut AuthorityState,
+    operations: &[PiOutboxOp],
+) -> Result<(), AuthorityStoreError> {
+    for operation in operations {
+        match operation {
+            PiOutboxOp::Enqueue(entry) => {
+                if state
+                    .pi_outbox
+                    .iter()
+                    .any(|existing| existing.delivery_id == entry.delivery_id)
+                {
+                    return Err(corrupt_wal("commit.pi_outbox", "invalid Pi outbox enqueue"));
+                }
+                validate_pi_outbox_entry(state, entry)?;
+                state.pi_outbox.push(entry.clone());
+            }
+            PiOutboxOp::Remove { .. } => {}
         }
     }
     Ok(())
@@ -2806,11 +2916,14 @@ fn validate_snapshot(
         pi_validation_state.profile_watermark = frame.commit.profile_watermark_after;
         pi_validation_state.parked_bindings = frame.commit.parked_bindings_after.clone();
         pi_validation_state.parked_source_index = frame.commit.parked_source_index_after.clone();
+        apply_pi_outbox_removals(&mut pi_validation_state, &frame.commit.pi_outbox_ops).map_err(
+            |_| corrupt_snapshot("snapshot.pi_outbox", "snapshot Pi outbox prefix is invalid"),
+        )?;
         pi_validation_state.execution_book = frame.commit.execution_book_after.clone();
         pi_validation_state.execution_index = frame.commit.execution_index_after.clone();
         pi_validation_state.source_execution_index =
             frame.commit.source_execution_index_after.clone();
-        apply_pi_outbox_ops(&mut pi_validation_state, &frame.commit.pi_outbox_ops).map_err(
+        apply_pi_outbox_enqueues(&mut pi_validation_state, &frame.commit.pi_outbox_ops).map_err(
             |_| corrupt_snapshot("snapshot.pi_outbox", "snapshot Pi outbox prefix is invalid"),
         )?;
     }

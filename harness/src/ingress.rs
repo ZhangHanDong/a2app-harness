@@ -7,15 +7,17 @@ use automerge::transaction::Transactable;
 use automerge::{Automerge, ObjType, ROOT, ReadDoc, Value};
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    AcceptedIngress, IngressOutcome, IngressStreamKey, Principal, canonical_json,
+    AcceptedIngress, GateProfile, IngressOutcome, IngressState, IngressStreamKey,
+    IngressTerminalFact, Principal, canonical_json, plan_ingress,
 };
 use shared::{IngressAck, NotifyInboxItem};
 
-use crate::authority_store::{AuthorityIngressError, AuthorityState, AuthorityStore};
+use crate::authority_store::{
+    AuthorityIngressError, AuthorityState, AuthorityStore, AuthorityStoreError,
+};
 #[cfg(test)]
-use crate::authority_store::{AuthorityStoreError, GatedIngressCommit, PolicyActivation};
-#[cfg(test)]
-use crate::capability::{BUILTIN_MANIFEST_JSON, CapabilityRuntime};
+use crate::authority_store::{GatedIngressCommit, PolicyActivation};
+use crate::capability::{BUILTIN_MANIFEST_JSON, CapabilityRuntime, CommandIntent};
 
 pub(crate) const ACK_RETENTION: u64 = 32;
 
@@ -90,16 +92,18 @@ pub(crate) fn encode_interaction_proposed(
     Ok(canonical_json(&value))
 }
 
-#[cfg(test)]
-pub(crate) fn command_from_accepted_for_test(
-    accepted: &AcceptedIngress,
-) -> crate::capability::CommandIntent {
-    crate::capability::CommandIntent {
+pub(crate) fn command_from_accepted(accepted: &AcceptedIngress) -> CommandIntent {
+    CommandIntent {
         source_event_id: crate::authority_store::ingress_command_source_id(accepted),
         app_id: accepted.item().app_id().to_owned(),
         principal: accepted.principal().clone(),
         intent: accepted.intent().clone(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn command_from_accepted_for_test(accepted: &AcceptedIngress) -> CommandIntent {
+    command_from_accepted(accepted)
 }
 
 /// Establishes the one deterministic wire order used before reducing a CRDT
@@ -334,6 +338,8 @@ pub(crate) fn project_ack_and_gc(
 
 pub(crate) struct IngressRuntime {
     principal: Principal,
+    capability_runtime: CapabilityRuntime,
+    observe_commands: Vec<ObserveIngressCommand>,
     abort_after_first_event_commit: bool,
     failpoint_triggered: bool,
     #[cfg(test)]
@@ -342,8 +348,12 @@ pub(crate) struct IngressRuntime {
     test_fail_on_item: Option<usize>,
     #[cfg(test)]
     test_projection_failures_remaining: usize,
-    #[cfg(test)]
-    test_capability_runtime: Option<CapabilityRuntime>,
+}
+
+pub(crate) struct ObserveIngressCommand {
+    pub(crate) command: CommandIntent,
+    pub(crate) external_source_event_id: String,
+    pub(crate) body: String,
 }
 
 fn after_ingress_commit_failpoint_enabled(headless: bool, value: Option<&str>) -> bool {
@@ -352,10 +362,22 @@ fn after_ingress_commit_failpoint_enabled(headless: bool, value: Option<&str>) -
 
 impl IngressRuntime {
     pub(crate) fn new(transport_principal_id: impl Into<String>, headless: bool) -> Self {
+        let capability_runtime = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON)
+            .expect("built-in Shadow capability policy must be valid");
+        Self::with_capability(transport_principal_id, headless, capability_runtime)
+    }
+
+    pub(crate) fn with_capability(
+        transport_principal_id: impl Into<String>,
+        headless: bool,
+        capability_runtime: CapabilityRuntime,
+    ) -> Self {
         Self {
             principal: Principal {
                 id: transport_principal_id.into(),
             },
+            capability_runtime,
+            observe_commands: Vec::new(),
             abort_after_first_event_commit: after_ingress_commit_failpoint_enabled(
                 headless,
                 std::env::var("A2APP_AUTHORITY_FAILPOINT").ok().as_deref(),
@@ -367,8 +389,6 @@ impl IngressRuntime {
             test_fail_on_item: None,
             #[cfg(test)]
             test_projection_failures_remaining: 0,
-            #[cfg(test)]
-            test_capability_runtime: None,
         }
     }
 
@@ -386,7 +406,7 @@ impl IngressRuntime {
                 |_| unreachable!("initial test policy activation has no parked bindings"),
             )
             .expect("test Shadow capability policy must activate");
-        self.test_capability_runtime = Some(runtime);
+        self.capability_runtime = runtime;
     }
 
     #[cfg(test)]
@@ -395,12 +415,9 @@ impl IngressRuntime {
         store: &mut AuthorityStore,
         raw: shared::cfp_lite::RawIngressItem,
     ) -> Result<GatedIngressCommit, AuthorityStoreError> {
-        let runtime = self
-            .test_capability_runtime
-            .as_ref()
-            .expect("test Shadow capability policy must be enabled");
         store.commit_gated_ingress(&store.fence(), self.principal.clone(), raw, |accepted| {
-            Ok(runtime
+            Ok(self
+                .capability_runtime
                 .plan(command_from_accepted_for_test(accepted))
                 .expect("built-in test command must have a valid gate plan"))
         })
@@ -440,12 +457,41 @@ impl IngressRuntime {
                     )));
                 }
             }
-            #[cfg(test)]
-            if self.test_capability_runtime.is_some() {
-                match self.test_commit_gated_raw(store, item.into()) {
+            let raw: shared::cfp_lite::RawIngressItem = item.into();
+            let ingress = IngressState::try_from_snapshot(store.state().ingress_state.clone())
+                .map_err(|error| {
+                    AuthorityIngressError::Store(AuthorityStoreError::policy_regate(format!(
+                        "invalid ingress snapshot during gated planning: {error:?}"
+                    )))
+                })?;
+            let transition = match plan_ingress(&ingress, self.principal.clone(), raw.clone()) {
+                Ok(transition) => transition,
+                Err(error) => {
+                    eprintln!(
+                        "[harness] quarantined unbindable ingress item: {:?} {:?}",
+                        error.code, error.field
+                    );
+                    continue;
+                }
+            };
+            if self.capability_runtime.profile() == GateProfile::Observe {
+                let commands = transition
+                    .terminal_facts
+                    .iter()
+                    .filter_map(|fact| match fact {
+                        IngressTerminalFact::Accepted(accepted) => Some(ObserveIngressCommand {
+                            command: command_from_accepted(accepted),
+                            external_source_event_id: accepted.item().ingress_id().to_owned(),
+                            body: encode_interaction_proposed(accepted).ok()?,
+                        }),
+                        IngressTerminalFact::Rejected(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                match store.commit_ingress(&store.fence(), self.principal.clone(), raw) {
                     Ok(result) => {
-                        let appended_runtime_event = !result.appended_events.is_empty();
+                        let appended_runtime_event = !result.appended_event_ids.is_empty();
                         all_outcomes.extend(result.outcomes);
+                        self.observe_commands.extend(commands);
                         if appended_runtime_event
                             && self.abort_after_first_event_commit
                             && !self.failpoint_triggered
@@ -456,14 +502,23 @@ impl IngressRuntime {
                             );
                             std::process::abort();
                         }
-                        continue;
                     }
-                    Err(error) => return Err(AuthorityIngressError::Store(error)),
+                    Err(error) => return Err(error),
                 }
+                continue;
             }
-            match store.commit_ingress(&store.fence(), self.principal.clone(), item.into()) {
+            match store.commit_gated_ingress(
+                &store.fence(),
+                self.principal.clone(),
+                raw,
+                |accepted| {
+                    self.capability_runtime
+                        .plan(command_from_accepted(accepted))
+                        .map_err(|error| AuthorityStoreError::policy_regate(error.to_string()))
+                },
+            ) {
                 Ok(result) => {
-                    let appended_runtime_event = !result.appended_event_ids.is_empty();
+                    let appended_runtime_event = !result.appended_events.is_empty();
                     all_outcomes.extend(result.outcomes);
                     if appended_runtime_event
                         && self.abort_after_first_event_commit
@@ -474,16 +529,14 @@ impl IngressRuntime {
                         std::process::abort();
                     }
                 }
-                Err(AuthorityIngressError::Protocol(error)) => {
-                    eprintln!(
-                        "[harness] quarantined unbindable ingress item: {:?} {:?}",
-                        error.code, error.field
-                    );
-                }
-                Err(error) => return Err(error),
+                Err(error) => return Err(AuthorityIngressError::Store(error)),
             }
         }
         Ok(all_outcomes)
+    }
+
+    pub(crate) fn take_observe_commands(&mut self) -> Vec<ObserveIngressCommand> {
+        std::mem::take(&mut self.observe_commands)
     }
 
     pub(crate) fn process_document(
@@ -639,6 +692,7 @@ mod tests {
         let runtime_directory = tempfile::tempdir().unwrap();
         let mut runtime_store = AuthorityStore::open(runtime_directory.path()).unwrap();
         let mut runtime = IngressRuntime::new(principal_a, false);
+        runtime.test_enable_shadow_gating(&mut runtime_store);
         runtime
             .process_snapshot(
                 &mut runtime_store,
@@ -654,10 +708,8 @@ mod tests {
             .expect("accepted/rejected/accepted run should reduce");
         let runtime_projection = AckProjection::from_authority_state(runtime_store.state());
         assert_eq!(runtime_projection.cursor(principal_a, producer_a), 3);
-        assert!(
-            runtime_store.state().pi_outbox.is_empty(),
-            "legacy ingress cannot enqueue Pi before capability execution"
-        );
+        assert_eq!(runtime_store.state().pi_outbox.len(), 2);
+        assert_eq!(runtime_store.state().execution_book.outbox.len(), 2);
 
         let poison_producer = "makepad-host:poison";
         let unrelated_producer = "makepad-host:z-unrelated";
@@ -667,6 +719,7 @@ mod tests {
         let isolated_directory = tempfile::tempdir().unwrap();
         let mut isolated_store = AuthorityStore::open(isolated_directory.path()).unwrap();
         let mut isolated = IngressRuntime::new(principal_a, false);
+        isolated.test_enable_shadow_gating(&mut isolated_store);
         isolated
             .process_snapshot(
                 &mut isolated_store,
@@ -678,7 +731,8 @@ mod tests {
             )
             .expect("an unbindable item must not poison unrelated streams");
         let isolated_projection = AckProjection::from_authority_state(isolated_store.state());
-        assert!(isolated_store.state().pi_outbox.is_empty());
+        assert_eq!(isolated_store.state().pi_outbox.len(), 2);
+        assert_eq!(isolated_store.state().execution_book.outbox.len(), 2);
         assert_eq!(isolated_projection.cursor(principal_a, producer_a), 1);
         assert_eq!(
             isolated_projection.cursor(principal_a, unrelated_producer),
@@ -717,11 +771,13 @@ mod tests {
         let tolerant_directory = tempfile::tempdir().unwrap();
         let mut tolerant_store = AuthorityStore::open(tolerant_directory.path()).unwrap();
         let mut tolerant = IngressRuntime::new(principal_a, false);
+        tolerant.test_enable_shadow_gating(&mut tolerant_store);
         tolerant
             .process_document(&mut tolerant_store, &doc_handle)
             .expect("one malformed list element must not poison valid typed elements");
         let tolerant_projection = AckProjection::from_authority_state(tolerant_store.state());
-        assert!(tolerant_store.state().pi_outbox.is_empty());
+        assert_eq!(tolerant_store.state().pi_outbox.len(), 2);
+        assert_eq!(tolerant_store.state().execution_book.outbox.len(), 2);
         assert_eq!(tolerant_projection.cursor(principal_a, producer_a), 1);
         assert_eq!(
             tolerant_projection.cursor(principal_a, unrelated_producer),
@@ -827,6 +883,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = AuthorityStore::open(directory.path()).unwrap();
         let mut runtime = IngressRuntime::new(principal_id, false);
+        runtime.test_enable_shadow_gating(&mut store);
         runtime.test_fail_on_item(2);
         runtime.test_fail_next_projections(1);
 
@@ -836,9 +893,10 @@ mod tests {
                 IngressDocumentError::Reconcile(message)
             )) if message == "injected durable-ack projection failure"
         ));
-        assert_eq!(store.state().generation, 1);
-        assert_eq!(store.state().runtime_events.len(), 1);
-        assert!(store.state().pi_outbox.is_empty());
+        assert_eq!(store.state().generation, 2);
+        assert_eq!(store.state().runtime_events.len(), 4);
+        assert_eq!(store.state().pi_outbox.len(), 1);
+        assert_eq!(store.state().execution_book.outbox.len(), 1);
         assert_eq!(
             AckProjection::from_authority_state(store.state()).cursor(principal_id, producer_id),
             1,
@@ -863,9 +921,10 @@ mod tests {
                 through_sequence: 1,
             }]
         );
-        assert_eq!(store.state().generation, 1);
-        assert_eq!(store.state().runtime_events.len(), 1);
-        assert!(store.state().pi_outbox.is_empty());
+        assert_eq!(store.state().generation, 2);
+        assert_eq!(store.state().runtime_events.len(), 4);
+        assert_eq!(store.state().pi_outbox.len(), 1);
+        assert_eq!(store.state().execution_book.outbox.len(), 1);
     }
 
     #[test]

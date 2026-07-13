@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,9 @@ use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use samod::DocHandle;
 use serde::{Deserialize, Serialize};
+use shared::cfp_lite::{
+    ExecutionIntent, ExecutionState, ExecutorKind, GateBindingV1, Principal, stable_execution_id,
+};
 use shared::{AgentDoc, IngressDoc};
 
 mod authority_store;
@@ -27,31 +31,94 @@ const JSON_WS_PORT: u16 = 2341;
 /// samod WebSocket — harness ↔ makepad-host (CRDT sync between two Rust processes)
 const SAMOD_WS_PORT: u16 = 2342;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldPresence<T> {
+    Missing,
+    Present(T),
+}
+
+impl<T> Default for FieldPresence<T> {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl<'de, T> Deserialize<'de> for FieldPresence<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        T::deserialize(deserializer).map(Self::Present)
+    }
+}
+
 // ── JSON WS message types (pi ↔ harness) ─────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
 enum PiToHarnessMsg {
     #[serde(rename = "launch")]
-    Launch { app_id: String, splash_body: String },
+    Launch {
+        app_id: String,
+        splash_body: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     #[serde(rename = "clear")]
-    Clear { app_id: String },
+    Clear {
+        app_id: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     #[serde(rename = "debug")]
     Debug {
         app_id: String,
         command: String,
         params: String,
+        #[serde(default)]
+        command_id: Option<String>,
     },
     #[serde(rename = "send_pi_response")]
-    SendPiResponse { app_id: String, data: String },
+    SendPiResponse {
+        app_id: String,
+        data: String,
+        #[serde(default)]
+        source_event_id: Option<String>,
+        #[serde(default)]
+        code: FieldPresence<Option<String>>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     #[serde(rename = "send_streaming_delta")]
-    SendStreamingDelta { app_id: String, delta: String },
+    SendStreamingDelta {
+        app_id: String,
+        source_event_id: String,
+        delta: String,
+    },
     #[serde(rename = "send_streaming_end")]
-    SendStreamingEnd { app_id: String, final_text: String },
+    SendStreamingEnd {
+        app_id: String,
+        final_text: String,
+        #[serde(default)]
+        source_event_id: Option<String>,
+        #[serde(default)]
+        code: FieldPresence<Option<String>>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     #[serde(rename = "get_doc")]
-    GetDoc,
+    GetDoc {
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     #[serde(rename = "exit")]
-    Exit,
+    Exit {
+        #[serde(default)]
+        command_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,7 +129,11 @@ enum HarnessToPiMsg {
     #[serde(rename = "status")]
     Status { app_id: String, status: String },
     #[serde(rename = "user_response")]
-    UserResponse { app_id: String, response: String },
+    UserResponse {
+        app_id: String,
+        response: String,
+        source_event_id: String,
+    },
     #[serde(rename = "error")]
     Error { app_id: String, message: String },
     #[serde(rename = "debug_response")]
@@ -75,6 +146,21 @@ enum HarnessToPiMsg {
         status: Option<String>,
         pi_response: Option<String>,
         panic_backtrace: Option<String>,
+    },
+    #[serde(rename = "gate_status")]
+    GateStatus {
+        source_event_id: String,
+        execution_id: Option<String>,
+        action: String,
+        decision: String,
+        code: Option<String>,
+    },
+    #[serde(rename = "execution_status")]
+    ExecutionStatus {
+        source_event_id: String,
+        execution_id: String,
+        state: String,
+        code: Option<String>,
     },
 }
 
@@ -153,8 +239,11 @@ impl HostSpawnConfig {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.binary_path);
         command
+            .env_remove("A2APP_CFP_PROFILE")
             .env_remove("A2APP_AUTHORITY_DIR")
-            .env_remove("A2APP_AUTHORITY_FAILPOINT");
+            .env_remove("A2APP_AUTHORITY_FAILPOINT")
+            .env_remove("A2APP_EXECUTION_FAILPOINT")
+            .env_remove("A2APP_EXECUTION_TEST_EFFECT");
         for (key, value) in self.env_projection() {
             command.env(key, value);
         }
@@ -416,26 +505,71 @@ fn main() {
 
 // ── Background: bridge logic ─────────────────────────────────────────────
 
+async fn bind_runtime_listeners_with<L, E, F, Fut>(mut bind: F) -> Result<(L, L), E>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<L, E>>,
+{
+    let samod = bind(SocketAddr::from(([127, 0, 0, 1], SAMOD_WS_PORT))).await?;
+    let json = bind(SocketAddr::from(([127, 0, 0, 1], JSON_WS_PORT))).await?;
+    Ok((samod, json))
+}
+
 async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let authority_store = authority_store::AuthorityStore::open_from_env()?;
+    // Authority and capability recovery is complete before creating CRDTs,
+    // binding listeners, starting serve tasks, or spawning the Host.
+    let mut authority_store = authority_store::AuthorityStore::open_from_env()?;
+    let capability_runtime = capability::CapabilityRuntime::from_env_and_builtin()?;
+    let activation = authority_store::PolicyActivation {
+        profile: capability_runtime.profile(),
+        manifest_hash: capability_runtime.manifest_hash().to_owned(),
+    };
+    authority_store.activate_policy(&authority_store.fence(), activation, |binding| {
+        capability_runtime
+            .replan_binding(binding)
+            .map_err(|error| authority_store::AuthorityStoreError::policy_regate(error.to_string()))
+    })?;
+    let mut execution_runtime = execution::ExecutionRuntime::recover(&mut authority_store)?;
 
-    // ── 1. Create samod repo and shared doc ──────────────────────────
-    // IMPORTANT: samod uses InMemoryStorage by default (no disk persistence).
-    // The `load()` call just initializes the runtime, it does NOT load from disk.
-    // Every harness restart starts with a fresh, empty CRDT document.
-    // See samod docs: Repo::build_tokio() returns RepoBuilder<InMemoryStorage, ...>
     let repo = samod::Repo::build_tokio().load().await;
-
     let (doc_handle, ingress_doc_handle) = create_runtime_and_ingress_documents(&repo).await;
-
     let doc_id = doc_handle.document_id().to_string();
     let ingress_doc_id = ingress_doc_handle.document_id().to_string();
     let host_identity = HostChannelIdentity::from_uuid(uuid::Uuid::new_v4());
     let mut authority_delivery = AuthorityDeliveryRuntime::new(authority_store);
-    let mut ingress_runtime =
-        ingress::IngressRuntime::new(host_identity.transport_principal_id.clone(), headless);
-    project_authority_head(&doc_handle, authority_delivery.store())?;
+    let mut ingress_runtime = ingress::IngressRuntime::with_capability(
+        host_identity.transport_principal_id.clone(),
+        headless,
+        capability_runtime.clone(),
+    );
     ingress_runtime.process_document(authority_delivery.store_mut(), &ingress_doc_handle)?;
+    let (execution_sender, execution_receiver) = tokio::sync::mpsc::unbounded_channel();
+    execution_runtime.register_sender(authority_delivery.store_mut(), execution_sender.clone())?;
+    let pending_interaction = Arc::new(AtomicBool::new(false));
+    let bridge_state = BridgeState {
+        doc: doc_handle.clone(),
+        ingress_doc: ingress_doc_handle.clone(),
+        pi_tx: tokio::sync::broadcast::channel(16).0,
+        pending_interaction: pending_interaction.clone(),
+        ingress_runtime,
+        authority_delivery,
+        capability_runtime,
+        execution_runtime,
+        execution_sender,
+        active_waiter: None,
+        pi_delivery_contexts: BTreeMap::new(),
+        applied_runtime_executions: BTreeSet::new(),
+        applied_runtime_execution_order: VecDeque::new(),
+        suppressed_user_response_versions: BTreeSet::new(),
+        pi_sender_notify: Arc::new(tokio::sync::Notify::new()),
+        runtime_doc_incarnation: doc_id.clone(),
+        projection_retry_active: false,
+    };
+    let bridge = Arc::new(tokio::sync::Mutex::new(bridge_state));
+    let initial_projection_failed = {
+        let mut bridge = bridge.lock().await;
+        !project_authority_views(&mut bridge)
+    };
     eprintln!("[harness] runtime doc ID: {doc_id}");
     eprintln!("[harness] ingress doc ID: {ingress_doc_id}");
     eprintln!(
@@ -443,34 +577,66 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
         host_identity.host_channel_id, host_identity.transport_principal_id
     );
 
-    // ── 2. Set up samod WS server for makepad-host ─────────────────
-    // In samod 0.6.1, accept_axum is called directly on the Repo.
+    // Bind both listeners before starting either serve task. If the second
+    // bind fails, the first listener drops and no serve/Host/loop starts.
+    let (samod_listener, json_listener) =
+        bind_runtime_listeners_with(|address| tokio::net::TcpListener::bind(address)).await?;
+
     let repo_clone = repo.clone();
+    let samod_app = Router::new().route(
+        "/sync",
+        get(move |ws: WebSocketUpgrade| {
+            let repo = repo_clone.clone();
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    if let Err(error) = repo.accept_axum(socket) {
+                        eprintln!("[harness] accept makepad-host WS: {error:?}");
+                    }
+                })
+            }
+        }),
+    );
     tokio::spawn(async move {
-        let ws_app = Router::new().route(
-            "/sync",
-            get(move |ws: WebSocketUpgrade| {
-                let repo = repo_clone.clone();
-                async move {
-                    ws.on_upgrade(move |socket| async move {
-                        if let Err(e) = repo.accept_axum(socket) {
-                            eprintln!("[harness] accept makepad-host WS: {e:?}");
-                        }
-                    })
+        eprintln!("[harness] samod WS listening on 127.0.0.1:{SAMOD_WS_PORT}");
+        let _ = axum::serve(samod_listener, samod_app).await;
+    });
+
+    let bridge_for_ws = bridge.clone();
+    let ws_routes = Router::new().route(
+        "/",
+        get(move |ws: WebSocketUpgrade| {
+            let bridge = bridge_for_ws.clone();
+            async move { ws.on_upgrade(move |socket| handle_pi_ws(socket, bridge)) }
+        }),
+    );
+    let info_routes = Router::new()
+        .route(
+            "/doc_id",
+            get({
+                let doc_id = doc_id.clone();
+                move || {
+                    let body = doc_id.clone();
+                    async move { body }
+                }
+            }),
+        )
+        .route(
+            "/ingress_doc_id",
+            get({
+                let ingress_doc_id = ingress_doc_id.clone();
+                move || {
+                    let body = ingress_doc_id.clone();
+                    async move { body }
                 }
             }),
         );
-        let addr = SocketAddr::from(([127, 0, 0, 1], SAMOD_WS_PORT));
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => {
-                eprintln!("[harness] samod WS listening on 127.0.0.1:{SAMOD_WS_PORT}");
-                let _ = axum::serve(listener, ws_app).await;
-            }
-            Err(e) => eprintln!("[harness] samod WS bind: {e}"),
-        }
+    let json_app = Router::new().merge(ws_routes).merge(info_routes);
+    tokio::spawn(async move {
+        eprintln!("[harness] JSON WS listening on 127.0.0.1:{JSON_WS_PORT}");
+        let _ = axum::serve(json_listener, json_app).await;
     });
 
-    // ── 3. Spawn makepad-host (unless headless) ──────────────────────
+    // Spawn makepad-host only after both serve tasks have been installed.
     let mut makepad_child: Option<Child> = None;
     if !headless {
         let ready_marker = format!("/tmp/makepad-host-ready-{}.marker", std::process::id());
@@ -553,76 +719,19 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    // ── 4. Set up JSON WS server for pi extension ────────────────────
-    // Wrap doc_handle in a shared state for the WS handler
-    let pending_interaction = Arc::new(AtomicBool::new(false));
-    let bridge_state = BridgeState {
-        doc: doc_handle.clone(),
-        ingress_doc: ingress_doc_handle.clone(),
-        pi_tx: tokio::sync::broadcast::channel(16).0,
-        pending_interaction: pending_interaction.clone(),
-        ingress_runtime,
-        authority_delivery,
-        projection_retry_active: false,
-    };
-    let bridge = std::sync::Arc::new(tokio::sync::Mutex::new(bridge_state));
-
+    // External loops start only after policy/recovery, projections, both
+    // binds/serve tasks, and Host spawn have completed.
+    tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
+    if initial_projection_failed {
+        schedule_authority_projection_retry(bridge.clone());
+    }
     tokio::spawn(run_ingress_change_loop(
         ingress_doc_handle.clone(),
         bridge.clone(),
     ));
+    schedule_execution(bridge.clone());
 
-    let bridge_for_ws = bridge.clone();
-    let doc_id_for_http = doc_id.clone();
-    let ingress_doc_id_for_http = ingress_doc_id.clone();
-    tokio::spawn(async move {
-        // Serve the JSON WS endpoint and both document-ID HTTP endpoints.
-        let ws_routes = Router::new().route(
-            "/",
-            get(move |ws: WebSocketUpgrade| {
-                let bridge = bridge_for_ws.clone();
-                async move {
-                    ws.on_upgrade(move |socket| async move {
-                        handle_pi_ws(socket, bridge).await;
-                    })
-                }
-            }),
-        );
-        let info_routes = Router::new()
-            .route(
-                "/doc_id",
-                get({
-                    let doc_id = doc_id_for_http.clone();
-                    move || {
-                        let body = doc_id.clone();
-                        async move { body }
-                    }
-                }),
-            )
-            .route(
-                "/ingress_doc_id",
-                get({
-                    let doc_id = ingress_doc_id_for_http.clone();
-                    move || {
-                        let body = doc_id.clone();
-                        async move { body }
-                    }
-                }),
-            );
-        let json_app = Router::new().merge(ws_routes).merge(info_routes);
-        let addr = SocketAddr::from(([127, 0, 0, 1], JSON_WS_PORT));
-        // Kill stale processes on port
-        kill_process_on_port(JSON_WS_PORT);
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => {
-                eprintln!("[harness] JSON WS listening on 127.0.0.1:{JSON_WS_PORT}");
-                let _ = axum::serve(listener, json_app).await;
-            }
-            Err(e) => eprintln!("[harness] JSON WS bind: {e}"),
-        }
-    });
-
-    // ── 5. Bridge loop: doc changes → push to pi ────────────────────
+    // Bridge loop: RuntimeDoc changes → typed adapters/correlated executors.
     // We also need to handle writes FROM pi in the WS handler above.
     // Here we watch for doc changes (from makepad-host) and push to pi.
     let mut doc_changes = doc_handle.changes();
@@ -692,37 +801,96 @@ async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error
 
         // Push user_response to pi if version changed
         if version != 0 && version != last_user_response_version {
-            if let Some(ref response) = has_response {
+            let suppressed = {
+                let mut bridge = bridge.lock().await;
+                bridge.suppressed_user_response_versions.remove(&version)
+            };
+            if !suppressed && let Some(ref response) = has_response {
                 if let Some(ref id) = app_id {
-                    let msg = HarnessToPiMsg::UserResponse {
-                        app_id: id.clone(),
-                        response: response.clone(),
+                    let (incarnation, pi_tx) = {
+                        let bridge = bridge.lock().await;
+                        (bridge.runtime_doc_incarnation.clone(), bridge.pi_tx.clone())
                     };
-                    let json = serde_json::to_string(&msg).unwrap_or_default();
-                    let _ = bridge.lock().await.pi_tx.send(json);
+                    let source_event_id =
+                        legacy_response_source_id(&incarnation, id, version, response);
+                    match legacy_agent_command(&source_event_id, id, response) {
+                        Ok(Some(command)) => {
+                            let body = serde_json::to_string(&HarnessToPiMsg::UserResponse {
+                                app_id: id.clone(),
+                                response: response.clone(),
+                                source_event_id: source_event_id.clone(),
+                            })
+                            .unwrap_or_default();
+                            let admission = {
+                                let mut bridge = bridge.lock().await;
+                                let admission = accept_command(&mut bridge, command);
+                                if let Ok(
+                                    admission @ (CommandAdmission::Durable { .. }
+                                    | CommandAdmission::Observe { .. }),
+                                ) = &admission
+                                {
+                                    let execution_id = match admission {
+                                        CommandAdmission::Durable { execution_id, .. } => {
+                                            Some(execution_id.clone())
+                                        }
+                                        CommandAdmission::Observe { work } => {
+                                            work_identity(work).ok().map(|(id, _)| id)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(execution_id) = execution_id {
+                                        bridge.pi_delivery_contexts.insert(
+                                            execution_id,
+                                            PiDeliveryContext {
+                                                external_source_event_id: source_event_id.clone(),
+                                                body,
+                                            },
+                                        );
+                                    }
+                                }
+                                admission
+                            };
+                            match admission {
+                                Ok(admission) => {
+                                    dispatch_admission(bridge.clone(), admission).await
+                                }
+                                Err(error) => eprintln!(
+                                    "[harness] legacy agent admission failed closed: {error}"
+                                ),
+                            }
+                        }
+                        Ok(None) => {
+                            let message = HarnessToPiMsg::UserResponse {
+                                app_id: id.clone(),
+                                response: response.clone(),
+                                source_event_id,
+                            };
+                            if let Ok(json) = serde_json::to_string(&message) {
+                                let _ = pi_tx.send(json);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("[harness] invalid legacy response ignored: {error}")
+                        }
+                    }
                 }
             }
             last_user_response_version = version;
         }
 
-        // Push debug_response to pi if present
+        // A debug response completes only the one active debug executor.
         if let Some(ref result) = debug_response {
             if let Some(ref id) = app_id {
-                let msg = HarnessToPiMsg::DebugResponse {
-                    app_id: id.clone(),
-                    result: result.clone(),
+                let sender = {
+                    let bridge = bridge.lock().await;
+                    bridge.active_waiter.as_ref().and_then(|waiter| {
+                        (waiter.app_id == *id && waiter.action.starts_with("host.debug."))
+                            .then(|| waiter.sender.clone())
+                    })
                 };
-                let json = serde_json::to_string(&msg).unwrap_or_default();
-                let _ = bridge.lock().await.pi_tx.send(json);
-                // Clear the debug_response after forwarding
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    agent.debug_response = None;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
+                if let Some(sender) = sender {
+                    let _ = sender.send(CorrelatedEvent::DebugResponse(result.clone()));
+                }
             }
         }
 
@@ -807,6 +975,41 @@ enum PiForwardItem {
     },
 }
 
+#[derive(Clone, Debug)]
+enum CorrelatedEvent {
+    AgentResponse {
+        data: String,
+        code: Option<String>,
+    },
+    StreamingDelta(String),
+    StreamingEnd {
+        final_text: String,
+        code: Option<String>,
+    },
+    DebugResponse(String),
+    ConnectionLost,
+}
+
+#[derive(Clone)]
+struct ActiveExecutionWaiter {
+    execution_id: String,
+    authority_source_event_id: String,
+    external_source_event_id: String,
+    app_id: String,
+    action: String,
+    execution_epoch: u64,
+    observe: bool,
+    pi_connection_epoch: Option<u64>,
+    write_succeeded: bool,
+    sender: tokio::sync::mpsc::UnboundedSender<CorrelatedEvent>,
+}
+
+#[derive(Clone, Debug)]
+struct PiDeliveryContext {
+    external_source_event_id: String,
+    body: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TypedWriteError {
     Socket(String),
@@ -824,6 +1027,42 @@ struct TypedDeliveryAttempt {
 struct PendingTypedDelivery {
     attempt: TypedDeliveryAttempt,
     completion: tokio::sync::oneshot::Receiver<Result<(), TypedWriteError>>,
+}
+
+#[derive(Debug)]
+struct PreparedTypedDelivery {
+    attempt: TypedDeliveryAttempt,
+    body: String,
+    sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
+    completion: tokio::sync::oneshot::Sender<Result<(), TypedWriteError>>,
+    completion_rx: tokio::sync::oneshot::Receiver<Result<(), TypedWriteError>>,
+}
+
+impl PreparedTypedDelivery {
+    fn enqueue(self) -> Result<PendingTypedDelivery, TypedDeliveryWriteResult> {
+        let attempt = self.attempt.clone();
+        if self
+            .sender
+            .send(PiForwardItem::TypedDelivery {
+                body: self.body,
+                delivery_id: attempt.delivery_id.clone(),
+                event_id: attempt.event_id.clone(),
+                completion: self.completion,
+            })
+            .is_err()
+        {
+            return Err(TypedDeliveryWriteResult {
+                attempt,
+                result: Err(TypedWriteError::Socket(
+                    "Pi writer closed before enqueue".into(),
+                )),
+            });
+        }
+        Ok(PendingTypedDelivery {
+            attempt,
+            completion: self.completion_rx,
+        })
+    }
 }
 
 impl PendingTypedDelivery {
@@ -845,6 +1084,7 @@ struct TypedDeliveryWriteResult {
     result: Result<(), TypedWriteError>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum PrepareTypedDelivery {
     NoSender,
@@ -852,6 +1092,14 @@ enum PrepareTypedDelivery {
     AlreadyInFlight,
     ClosedSender,
     Enqueued(PendingTypedDelivery),
+}
+
+#[derive(Debug)]
+enum PrepareTypedDeliveryDispatch {
+    NoSender,
+    Empty,
+    AlreadyInFlight,
+    Prepared(PreparedTypedDelivery),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -872,7 +1120,6 @@ struct AuthorityDeliveryRuntime {
     typed_sender: Option<RegisteredTypedSender>,
     in_flight: Option<TypedDeliveryAttempt>,
     next_connection_epoch: u64,
-    removal_retry_generation: Option<u64>,
 }
 
 impl AuthorityDeliveryRuntime {
@@ -882,7 +1129,6 @@ impl AuthorityDeliveryRuntime {
             typed_sender: None,
             in_flight: None,
             next_connection_epoch: 0,
-            removal_retry_generation: None,
         }
     }
 
@@ -894,13 +1140,16 @@ impl AuthorityDeliveryRuntime {
         &mut self.store
     }
 
-    fn register_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
+    fn register_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
+    ) -> u64 {
         self.next_connection_epoch = self.next_connection_epoch.wrapping_add(1).max(1);
         self.typed_sender = Some(RegisteredTypedSender {
             connection_epoch: self.next_connection_epoch,
             sender,
         });
-        self.removal_retry_generation = None;
+        self.next_connection_epoch
     }
 
     fn unregister_sender(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
@@ -920,15 +1169,31 @@ impl AuthorityDeliveryRuntime {
             .map(|attempt| attempt.delivery_id.as_str())
     }
 
+    #[cfg(test)]
     fn prepare_typed_delivery(&mut self) -> PrepareTypedDelivery {
+        match self.prepare_typed_delivery_dispatch() {
+            PrepareTypedDeliveryDispatch::NoSender => PrepareTypedDelivery::NoSender,
+            PrepareTypedDeliveryDispatch::Empty => PrepareTypedDelivery::Empty,
+            PrepareTypedDeliveryDispatch::AlreadyInFlight => PrepareTypedDelivery::AlreadyInFlight,
+            PrepareTypedDeliveryDispatch::Prepared(prepared) => match prepared.enqueue() {
+                Ok(pending) => PrepareTypedDelivery::Enqueued(pending),
+                Err(write) => {
+                    let _ = self.finish_typed_delivery(write);
+                    PrepareTypedDelivery::ClosedSender
+                }
+            },
+        }
+    }
+
+    fn prepare_typed_delivery_dispatch(&mut self) -> PrepareTypedDeliveryDispatch {
         if self.in_flight.is_some() {
-            return PrepareTypedDelivery::AlreadyInFlight;
+            return PrepareTypedDeliveryDispatch::AlreadyInFlight;
         }
         let Some(entry) = self.store.state().pi_outbox.first().cloned() else {
-            return PrepareTypedDelivery::Empty;
+            return PrepareTypedDeliveryDispatch::Empty;
         };
         let Some(registered) = self.typed_sender.clone() else {
-            return PrepareTypedDelivery::NoSender;
+            return PrepareTypedDeliveryDispatch::NoSender;
         };
 
         let attempt = TypedDeliveryAttempt {
@@ -938,45 +1203,22 @@ impl AuthorityDeliveryRuntime {
         };
         let (completion, completion_rx) = tokio::sync::oneshot::channel();
         self.in_flight = Some(attempt.clone());
-        if registered
-            .sender
-            .send(PiForwardItem::TypedDelivery {
-                body: entry.body,
-                delivery_id: entry.delivery_id,
-                event_id: entry.event_id,
-                completion,
-            })
-            .is_err()
-        {
-            self.in_flight = None;
-            if self
-                .typed_sender
-                .as_ref()
-                .is_some_and(|current| current.connection_epoch == registered.connection_epoch)
-            {
-                self.typed_sender = None;
-            }
-            return PrepareTypedDelivery::ClosedSender;
-        }
-
-        PrepareTypedDelivery::Enqueued(PendingTypedDelivery {
+        PrepareTypedDeliveryDispatch::Prepared(PreparedTypedDelivery {
             attempt,
-            completion: completion_rx,
+            body: entry.body,
+            sender: registered.sender,
+            completion,
+            completion_rx,
         })
     }
 
+    #[cfg(test)]
     fn has_typed_sender(&self) -> bool {
         self.typed_sender.is_some()
     }
 
-    fn arm_one_removal_retry(&mut self) -> bool {
-        let generation = self.store.state().generation;
-        if self.removal_retry_generation == Some(generation) {
-            false
-        } else {
-            self.removal_retry_generation = Some(generation);
-            true
-        }
+    fn registered_sender(&self) -> Option<RegisteredTypedSender> {
+        self.typed_sender.clone()
     }
 
     fn finish_typed_delivery(
@@ -986,9 +1228,8 @@ impl AuthorityDeliveryRuntime {
         if self.in_flight.as_ref() != Some(&write.attempt) {
             return Ok(FinishTypedDelivery::IgnoredStaleAttempt);
         }
-        self.in_flight = None;
-
         if let Err(error) = write.result {
+            self.in_flight = None;
             if self
                 .typed_sender
                 .as_ref()
@@ -1009,8 +1250,31 @@ impl AuthorityDeliveryRuntime {
         let fence = self.store.fence();
         self.store
             .remove_pi_delivery(&fence, &write.attempt.delivery_id)?;
-        self.removal_retry_generation = None;
+        self.in_flight = None;
         Ok(FinishTypedDelivery::DurablyRemoved)
+    }
+
+    fn retry_typed_delivery_removal(
+        &mut self,
+    ) -> Result<FinishTypedDelivery, authority_store::AuthorityStoreError> {
+        let Some(attempt) = self.in_flight.clone() else {
+            return Ok(FinishTypedDelivery::IgnoredStaleAttempt);
+        };
+        let fence = self.store.fence();
+        self.store
+            .remove_pi_delivery(&fence, &attempt.delivery_id)?;
+        self.in_flight = None;
+        Ok(FinishTypedDelivery::DurablyRemoved)
+    }
+
+    fn abandon_in_flight_after_connection_loss(&mut self, connection_epoch: u64) {
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|attempt| attempt.connection_epoch == connection_epoch)
+        {
+            self.in_flight = None;
+        }
     }
 }
 
@@ -1028,11 +1292,1303 @@ struct BridgeState {
     ingress_runtime: ingress::IngressRuntime,
     /// Harness-only durable state plus the process-local typed-delivery marker.
     authority_delivery: AuthorityDeliveryRuntime,
+    capability_runtime: capability::CapabilityRuntime,
+    execution_runtime: execution::ExecutionRuntime,
+    execution_sender: tokio::sync::mpsc::UnboundedSender<execution::ExecutionWork>,
+    active_waiter: Option<ActiveExecutionWaiter>,
+    pi_delivery_contexts: BTreeMap<String, PiDeliveryContext>,
+    /// Process-local execution idempotency for RuntimeDoc effects. The doc is
+    /// in-memory, so restart recovery intentionally rebuilds this set empty.
+    applied_runtime_executions: BTreeSet<String>,
+    applied_runtime_execution_order: VecDeque<String>,
+    /// Response versions written by an executor must not be re-admitted as
+    /// legacy user commands by the RuntimeDoc change loop.
+    suppressed_user_response_versions: BTreeSet<u64>,
+    pi_sender_notify: Arc<tokio::sync::Notify>,
+    runtime_doc_incarnation: String,
     projection_retry_active: bool,
+}
+
+#[derive(Debug)]
+enum RuntimeError {
+    Capability(capability::CapabilityError),
+    Authority(authority_store::AuthorityStoreError),
+    Execution(execution::ExecutionRuntimeError),
+    InvalidCommand(&'static str),
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capability(error) => error.fmt(formatter),
+            Self::Authority(error) => error.fmt(formatter),
+            Self::Execution(error) => error.fmt(formatter),
+            Self::InvalidCommand(message) => write!(formatter, "invalid command: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+impl From<capability::CapabilityError> for RuntimeError {
+    fn from(error: capability::CapabilityError) -> Self {
+        Self::Capability(error)
+    }
+}
+
+impl From<authority_store::AuthorityStoreError> for RuntimeError {
+    fn from(error: authority_store::AuthorityStoreError) -> Self {
+        Self::Authority(error)
+    }
+}
+
+impl From<execution::ExecutionRuntimeError> for RuntimeError {
+    fn from(error: execution::ExecutionRuntimeError) -> Self {
+        Self::Execution(error)
+    }
+}
+
+#[derive(Debug)]
+enum CommandAdmission {
+    Durable {
+        execution_id: String,
+        projection_failed: bool,
+    },
+    Observe {
+        work: execution::ExecutionWork,
+    },
+    Parked {
+        projection_failed: bool,
+    },
+    Refused {
+        projection_failed: bool,
+    },
+    Rejected,
+}
+
+fn decision_name(decision: shared::cfp_lite::EffectiveDecision) -> &'static str {
+    match decision {
+        shared::cfp_lite::EffectiveDecision::Query => "query",
+        shared::cfp_lite::EffectiveDecision::Dispatch => "dispatch",
+        shared::cfp_lite::EffectiveDecision::CompatibilityDispatch => "compatibility_dispatch",
+        shared::cfp_lite::EffectiveDecision::Park => "park",
+        shared::cfp_lite::EffectiveDecision::Refuse => "refuse",
+    }
+}
+
+fn send_gate_status(
+    bridge: &BridgeState,
+    binding: &GateBindingV1,
+    execution_id: Option<String>,
+    code: Option<&str>,
+) {
+    let message = HarnessToPiMsg::GateStatus {
+        source_event_id: binding.source_event_id().to_owned(),
+        execution_id,
+        action: binding.intent().action().to_owned(),
+        decision: decision_name(binding.effective_decision()).to_owned(),
+        code: code.map(str::to_owned),
+    };
+    if let Ok(json) = serde_json::to_string(&message) {
+        let _ = bridge.pi_tx.send(json);
+    }
+}
+
+fn accept_command(
+    bridge: &mut BridgeState,
+    command: capability::CommandIntent,
+) -> Result<CommandAdmission, RuntimeError> {
+    let plan = bridge.capability_runtime.plan(command.clone())?;
+    match plan {
+        capability::GatePlan::RejectBeforeAuthority { .. } => {
+            let source_event_id = command.source_event_id;
+            let message = HarnessToPiMsg::GateStatus {
+                source_event_id,
+                execution_id: None,
+                action: command.intent.action().to_owned(),
+                decision: "refuse".into(),
+                code: Some("invalid_command".into()),
+            };
+            if let Ok(json) = serde_json::to_string(&message) {
+                let _ = bridge.pi_tx.send(json);
+            }
+            Ok(CommandAdmission::Rejected)
+        }
+        capability::GatePlan::ObserveCompatibility { binding } => {
+            let execution_id =
+                stable_execution_id(binding.source_event_id(), binding.intent_hash())
+                    .map_err(|_| RuntimeError::InvalidCommand("observe execution identity"))?;
+            let work = execution::execution_work(execution_id, binding.to_snapshot())?;
+            send_gate_status(bridge, &binding, None, None);
+            Ok(CommandAdmission::Observe { work })
+        }
+        capability::GatePlan::Persist {
+            binding,
+            disposition,
+        } => {
+            let persisted_plan = capability::GatePlan::Persist {
+                binding: binding.clone(),
+                disposition,
+            };
+            let fence = bridge.authority_delivery.store().fence();
+            let execution_id = bridge.authority_delivery.store_mut().commit_gated_command(
+                &fence,
+                command,
+                persisted_plan,
+            )?;
+            let projection_failed = !project_authority_views(bridge);
+            match disposition {
+                capability::GateDisposition::Query
+                | capability::GateDisposition::Dispatch
+                | capability::GateDisposition::DispatchCompatibility => {
+                    send_gate_status(bridge, &binding, Some(execution_id.clone()), None);
+                    Ok(CommandAdmission::Durable {
+                        execution_id,
+                        projection_failed,
+                    })
+                }
+                capability::GateDisposition::Park => {
+                    send_gate_status(bridge, &binding, None, Some("confirmation_required"));
+                    Ok(CommandAdmission::Parked { projection_failed })
+                }
+                capability::GateDisposition::Refuse => {
+                    send_gate_status(bridge, &binding, None, Some("action_refused"));
+                    Ok(CommandAdmission::Refused { projection_failed })
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_admission(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    admission: CommandAdmission,
+) {
+    match admission {
+        CommandAdmission::Durable {
+            execution_id,
+            projection_failed,
+        } => {
+            let _ = execution_id;
+            if projection_failed {
+                schedule_authority_projection_retry(bridge.clone());
+            }
+            schedule_execution(bridge);
+        }
+        CommandAdmission::Observe { work } => {
+            let sender = { bridge.lock().await.execution_sender.clone() };
+            let _ = sender.send(work);
+        }
+        CommandAdmission::Parked { projection_failed }
+        | CommandAdmission::Refused { projection_failed } => {
+            if projection_failed {
+                schedule_authority_projection_retry(bridge);
+            }
+        }
+        CommandAdmission::Rejected => {}
+    }
+}
+
+#[derive(Debug)]
+enum PiAdapterInput {
+    Command(capability::CommandIntent),
+    StreamingDelta {
+        app_id: String,
+        external_source_event_id: String,
+        delta: String,
+    },
+    CorrelatedResponse {
+        app_id: String,
+        external_source_event_id: String,
+        data: String,
+        code: Option<String>,
+    },
+    CorrelatedEnd {
+        app_id: String,
+        external_source_event_id: String,
+        final_text: String,
+        code: Option<String>,
+    },
+}
+
+fn validate_transport_id(value: &str) -> Result<(), RuntimeError> {
+    if value.is_empty() || value.len() > 128 || value.starts_with("execution:") {
+        Err(RuntimeError::InvalidCommand("transport identity"))
+    } else {
+        Ok(())
+    }
+}
+
+fn pi_command_source(
+    command_id: Option<String>,
+    connection_epoch: u64,
+    sequence: &mut u64,
+) -> Result<String, RuntimeError> {
+    if let Some(command_id) = command_id {
+        validate_transport_id(&command_id)?;
+        return Ok(command_id);
+    }
+    *sequence = sequence.checked_add(1).ok_or(RuntimeError::InvalidCommand(
+        "Pi command sequence exhausted",
+    ))?;
+    Ok(format!("pi:{connection_epoch}:{sequence}"))
+}
+
+fn pi_command(
+    source_event_id: String,
+    app_id: String,
+    action: &str,
+    payload: serde_json::Value,
+) -> Result<PiAdapterInput, RuntimeError> {
+    let intent = ExecutionIntent::try_new(action, payload)
+        .map_err(|_| RuntimeError::InvalidCommand("Pi execution intent"))?;
+    Ok(PiAdapterInput::Command(capability::CommandIntent {
+        source_event_id,
+        app_id,
+        principal: Principal {
+            id: capability::PI_LOOPBACK_PRINCIPAL.to_owned(),
+        },
+        intent,
+    }))
+}
+
+fn adapt_pi_message(
+    message: PiToHarnessMsg,
+    connection_epoch: u64,
+    sequence: &mut u64,
+) -> Result<PiAdapterInput, RuntimeError> {
+    match message {
+        PiToHarnessMsg::Launch {
+            app_id,
+            splash_body,
+            command_id,
+        } => pi_command(
+            pi_command_source(command_id, connection_epoch, sequence)?,
+            app_id,
+            "app.launch",
+            serde_json::json!({"splash_body": splash_body}),
+        ),
+        PiToHarnessMsg::Clear { app_id, command_id } => pi_command(
+            pi_command_source(command_id, connection_epoch, sequence)?,
+            app_id,
+            "app.clear",
+            serde_json::json!({}),
+        ),
+        PiToHarnessMsg::Debug {
+            app_id,
+            command,
+            params,
+            command_id,
+        } => {
+            if !matches!(
+                command.as_str(),
+                "widget_dump" | "widget_snapshot" | "widget_query" | "click" | "type_text"
+            ) {
+                return Err(RuntimeError::InvalidCommand("unknown debug command"));
+            }
+            pi_command(
+                pi_command_source(command_id, connection_epoch, sequence)?,
+                app_id,
+                &format!("host.debug.{command}"),
+                serde_json::json!({"params": params}),
+            )
+        }
+        PiToHarnessMsg::SendPiResponse {
+            app_id,
+            data,
+            source_event_id,
+            code,
+            command_id,
+        } => {
+            if let Some(command_id) = command_id.as_deref() {
+                validate_transport_id(command_id)?;
+            }
+            match (source_event_id, code) {
+                (Some(source_event_id), FieldPresence::Present(code)) => {
+                    validate_transport_id(&source_event_id)?;
+                    Ok(PiAdapterInput::CorrelatedResponse {
+                        app_id,
+                        external_source_event_id: source_event_id,
+                        data,
+                        code,
+                    })
+                }
+                (None, FieldPresence::Missing) => pi_command(
+                    pi_command_source(command_id, connection_epoch, sequence)?,
+                    app_id,
+                    "agent.response.deliver",
+                    serde_json::json!({"data": data}),
+                ),
+                _ => Err(RuntimeError::InvalidCommand(
+                    "partial send_pi_response correlation",
+                )),
+            }
+        }
+        PiToHarnessMsg::SendStreamingDelta {
+            app_id,
+            source_event_id,
+            delta,
+        } => {
+            validate_transport_id(&source_event_id)?;
+            if app_id.is_empty() || app_id.len() > 128 || delta.len() > 65_536 {
+                return Err(RuntimeError::InvalidCommand("streaming delta bounds"));
+            }
+            Ok(PiAdapterInput::StreamingDelta {
+                app_id,
+                external_source_event_id: source_event_id,
+                delta,
+            })
+        }
+        PiToHarnessMsg::SendStreamingEnd {
+            app_id,
+            final_text,
+            source_event_id,
+            code,
+            command_id,
+        } => {
+            if let Some(command_id) = command_id.as_deref() {
+                validate_transport_id(command_id)?;
+            }
+            match (source_event_id, code) {
+                (Some(source_event_id), FieldPresence::Present(code)) => {
+                    validate_transport_id(&source_event_id)?;
+                    Ok(PiAdapterInput::CorrelatedEnd {
+                        app_id,
+                        external_source_event_id: source_event_id,
+                        final_text,
+                        code,
+                    })
+                }
+                (None, FieldPresence::Missing) => pi_command(
+                    pi_command_source(command_id, connection_epoch, sequence)?,
+                    app_id,
+                    "agent.response.completed",
+                    serde_json::json!({"final_text": final_text}),
+                ),
+                _ => Err(RuntimeError::InvalidCommand(
+                    "partial send_streaming_end correlation",
+                )),
+            }
+        }
+        PiToHarnessMsg::GetDoc { command_id } => pi_command(
+            pi_command_source(command_id, connection_epoch, sequence)?,
+            "runtime".into(),
+            "runtime.get_doc",
+            serde_json::json!({}),
+        ),
+        PiToHarnessMsg::Exit { command_id } => pi_command(
+            pi_command_source(command_id, connection_epoch, sequence)?,
+            "harness".into(),
+            "harness.exit",
+            serde_json::json!({}),
+        ),
+    }
+}
+
+fn legacy_response_source_id(
+    runtime_doc_incarnation: &str,
+    app_id: &str,
+    version: u64,
+    response: &str,
+) -> String {
+    let canonical_response =
+        shared::cfp_lite::canonical_json(&serde_json::Value::String(response.to_owned()));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"a2app:legacy-runtime-doc:v1\0");
+    for value in [
+        runtime_doc_incarnation,
+        app_id,
+        &version.to_string(),
+        &canonical_response,
+    ] {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    format!("legacy-runtime-doc:{}", hasher.finalize().to_hex())
+}
+
+fn legacy_agent_command(
+    source_event_id: &str,
+    app_id: &str,
+    response: &str,
+) -> Result<Option<capability::CommandIntent>, RuntimeError> {
+    let (action, payload) = if let Some(message) = response.strip_prefix("ai:ask:") {
+        ("agent.ask", serde_json::json!({"message": message}))
+    } else if let Some(system_prompt) = response.strip_prefix("ai:init:") {
+        (
+            "agent.session.init",
+            serde_json::json!({"system_prompt": system_prompt}),
+        )
+    } else {
+        return Ok(None);
+    };
+    let intent = ExecutionIntent::try_new(action, payload)
+        .map_err(|_| RuntimeError::InvalidCommand("legacy execution intent"))?;
+    Ok(Some(capability::CommandIntent {
+        source_event_id: source_event_id.to_owned(),
+        app_id: app_id.to_owned(),
+        principal: Principal {
+            id: "transport:legacy-runtime-doc".into(),
+        },
+        intent,
+    }))
+}
+
+fn work_identity(
+    work: &execution::ExecutionWork,
+) -> Result<(String, GateBindingV1), execution::ExecutionFailure> {
+    let (execution_id, snapshot) = match work {
+        execution::ExecutionWork::Query {
+            execution_id,
+            binding,
+        }
+        | execution::ExecutionWork::Effect {
+            execution_id,
+            binding,
+        }
+        | execution::ExecutionWork::Control {
+            execution_id,
+            binding,
+        } => (execution_id.clone(), binding.clone()),
+    };
+    let binding = GateBindingV1::try_from_snapshot(snapshot)
+        .map_err(|_| execution::ExecutionFailure::new("invalid-gate-binding"))?;
+    Ok((execution_id, binding))
+}
+
+fn payload_string(
+    binding: &GateBindingV1,
+    field: &str,
+) -> Result<String, execution::ExecutionFailure> {
+    binding
+        .intent()
+        .payload()
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| execution::ExecutionFailure::new("invalid-executor-payload"))
+}
+
+fn pending_app_matches(agent: &AgentDoc, app_id: &str) -> bool {
+    agent
+        .pending_app
+        .as_ref()
+        .is_some_and(|pending| pending.id == app_id)
+}
+
+fn execute_launch(
+    document: &DocHandle,
+    binding: &GateBindingV1,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    let app_id = binding.scope().app_id.clone();
+    let splash_body = payload_string(binding, "splash_body")?;
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        agent.user_response = None;
+        agent.error_message = None;
+        agent.pi_response = None;
+        agent.streaming_text = None;
+        agent.debug_command = None;
+        agent.debug_response = None;
+        agent.pending_app = Some(shared::PendingApp {
+            id: app_id.clone(),
+            splash_body: splash_body.clone(),
+            status: shared::AppStatus::Pending,
+        });
+        agent.extension_requests = true;
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+    });
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if let Some(ref mut pending) = agent.pending_app
+            && pending.id == app_id
+        {
+            pending.status = shared::AppStatus::Launched;
+        }
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+    });
+    Ok(None)
+}
+
+fn execute_clear(
+    document: &DocHandle,
+    binding: &GateBindingV1,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    let app_id = binding.scope().app_id.clone();
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if agent
+            .pending_app
+            .as_ref()
+            .is_some_and(|pending| pending.id != app_id)
+        {
+            return Err(execution::ExecutionFailure::new("app-scope-mismatch"));
+        }
+        agent.pending_app = None;
+        agent.extension_requests = true;
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+        Ok(None)
+    })
+}
+
+fn execute_get_doc(
+    document: &DocHandle,
+    pi_tx: &tokio::sync::broadcast::Sender<String>,
+    binding: &GateBindingV1,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    if binding.scope().app_id != "runtime" {
+        return Err(execution::ExecutionFailure::new("runtime-scope-mismatch"));
+    }
+    let message = document.with_document(|document| {
+        use autosurgeon::hydrate;
+        let agent: AgentDoc = hydrate(document).unwrap_or_default();
+        HarnessToPiMsg::DocState {
+            app_id: agent.pending_app.as_ref().map(|app| app.id.clone()),
+            user_response: agent.user_response,
+            error_message: agent.error_message,
+            status: agent.pending_app.as_ref().map(|app| match app.status {
+                shared::AppStatus::Pending => "Pending".to_owned(),
+                shared::AppStatus::Launched => "Launched".to_owned(),
+            }),
+            pi_response: agent.pi_response,
+            panic_backtrace: agent.panic_backtrace,
+        }
+    });
+    let json = serde_json::to_string(&message)
+        .map_err(|_| execution::ExecutionFailure::new("doc-state-encode"))?;
+    let _ = pi_tx.send(json);
+    Ok(None)
+}
+
+fn execute_pi_response(
+    document: &DocHandle,
+    app_id: &str,
+    data: &str,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if !pending_app_matches(&agent, app_id) {
+            return Err(execution::ExecutionFailure::new("app-scope-mismatch"));
+        }
+        agent.pi_response = Some(data.to_owned());
+        agent.streaming_text = None;
+        agent.extension_requests = true;
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+        Ok(None)
+    })
+}
+
+fn execute_streaming_delta(
+    document: &DocHandle,
+    app_id: &str,
+    delta: &str,
+) -> Result<(), execution::ExecutionFailure> {
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if !pending_app_matches(&agent, app_id) {
+            return Err(execution::ExecutionFailure::new("app-scope-mismatch"));
+        }
+        let existing = agent.streaming_text.unwrap_or_default();
+        agent.streaming_text = Some(existing + delta);
+        agent.extension_requests = true;
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+        Ok(())
+    })
+}
+
+async fn execute_streaming_end(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    execution_id: &str,
+    app_id: &str,
+    final_text: &str,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    loop {
+        let (document, observed_version) = {
+            let bridge = bridge.lock().await;
+            let document = bridge.doc.clone();
+            let version = document.with_document(|document| {
+                use autosurgeon::hydrate;
+                let agent: AgentDoc = hydrate(document).unwrap_or_default();
+                agent.user_response_version
+            });
+            (document, version)
+        };
+        let next_version = observed_version
+            .checked_add(1)
+            .ok_or_else(|| execution::ExecutionFailure::new("user-response-version-exhausted"))?;
+        {
+            let mut bridge = bridge.lock().await;
+            if !bridge.record_runtime_execution(execution_id) {
+                return Ok(None);
+            }
+            bridge.suppress_user_response_version(next_version);
+        }
+
+        let mutation = document.with_document(|document| {
+            use autosurgeon::{hydrate, reconcile};
+            let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+            if !pending_app_matches(&agent, app_id) {
+                return Err("app-scope-mismatch");
+            }
+            if agent.user_response_version != observed_version {
+                return Err("version-raced");
+            }
+            agent.pi_response = Some(final_text.to_owned());
+            agent.streaming_text = None;
+            agent.extension_requests = true;
+            agent.user_response = Some(final_text.to_owned());
+            agent.user_response_version = next_version;
+            let mut tx = document.transaction();
+            let _ = reconcile(&mut tx, &agent);
+            tx.commit();
+            Ok(())
+        });
+        if mutation.is_ok() {
+            return Ok(None);
+        }
+        {
+            let mut bridge = bridge.lock().await;
+            bridge.rollback_runtime_execution(execution_id);
+            bridge
+                .suppressed_user_response_versions
+                .remove(&next_version);
+        }
+        if mutation == Err("version-raced") {
+            continue;
+        }
+        return Err(execution::ExecutionFailure::new("app-scope-mismatch"));
+    }
+}
+
+fn execute_exit(
+    document: &DocHandle,
+    binding: &GateBindingV1,
+    apply_control: bool,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    if binding.scope().app_id != "harness" {
+        return Err(execution::ExecutionFailure::new("harness-scope-mismatch"));
+    }
+    if apply_control {
+        document.with_document(|document| {
+            use autosurgeon::{hydrate, reconcile};
+            let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+            agent.should_exit = true;
+            let mut tx = document.transaction();
+            let _ = reconcile(&mut tx, &agent);
+            tx.commit();
+        });
+    }
+    Ok(None)
+}
+
+async fn execute_debug(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    execution_id: &str,
+    execution_epoch: u64,
+    observe: bool,
+    binding: &GateBindingV1,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    let command = binding
+        .intent()
+        .action()
+        .strip_prefix("host.debug.")
+        .ok_or_else(|| execution::ExecutionFailure::new("invalid-debug-action"))?
+        .to_owned();
+    let params = payload_string(binding, "params")?;
+    let app_id = binding.scope().app_id.clone();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (document, pending_interaction) = {
+        let mut bridge = bridge.lock().await;
+        if bridge.active_waiter.is_some() {
+            return Err(execution::ExecutionFailure::new("execution-waiter-busy"));
+        }
+        bridge.active_waiter = Some(ActiveExecutionWaiter {
+            execution_id: execution_id.to_owned(),
+            authority_source_event_id: binding.source_event_id().to_owned(),
+            external_source_event_id: binding.source_event_id().to_owned(),
+            app_id: app_id.clone(),
+            action: binding.intent().action().to_owned(),
+            execution_epoch,
+            observe,
+            pi_connection_epoch: None,
+            write_succeeded: false,
+            sender: event_tx,
+        });
+        (bridge.doc.clone(), bridge.pending_interaction.clone())
+    };
+
+    let written = document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if !pending_app_matches(&agent, &app_id) {
+            return false;
+        }
+        agent.debug_response = None;
+        agent.debug_command = Some(shared::DebugCommand {
+            command: command.clone(),
+            params: params.clone(),
+        });
+        let mut tx = document.transaction();
+        let _ = reconcile(&mut tx, &agent);
+        tx.commit();
+        true
+    });
+    if !written {
+        let mut bridge = bridge.lock().await;
+        bridge.active_waiter = None;
+        return Err(execution::ExecutionFailure::new("app-scope-mismatch"));
+    }
+    if matches!(command.as_str(), "click" | "type_text") {
+        pending_interaction.store(true, Ordering::SeqCst);
+    }
+
+    let result = loop {
+        match event_rx.recv().await {
+            Some(CorrelatedEvent::DebugResponse(result)) => break Ok(result),
+            Some(CorrelatedEvent::ConnectionLost) => {
+                break Err(execution::ExecutionFailure::reconcile("debug-channel-lost"));
+            }
+            Some(_) => continue,
+            None => {
+                break Err(execution::ExecutionFailure::reconcile(
+                    "debug-waiter-closed",
+                ));
+            }
+        }
+    };
+    let mut bridge_guard = bridge.lock().await;
+    if bridge_guard
+        .active_waiter
+        .as_ref()
+        .is_some_and(|waiter| waiter.execution_id == execution_id)
+    {
+        bridge_guard.active_waiter = None;
+    }
+    drop(bridge_guard);
+    let result = result?;
+    if result.len() > 1_048_576 {
+        return Err(execution::ExecutionFailure::new("debug-response-oversize"));
+    }
+    document.with_document(|document| {
+        use autosurgeon::{hydrate, reconcile};
+        let mut agent: AgentDoc = hydrate(document).unwrap_or_default();
+        if pending_app_matches(&agent, &app_id) {
+            agent.debug_response = None;
+            let mut tx = document.transaction();
+            let _ = reconcile(&mut tx, &agent);
+            tx.commit();
+        }
+    });
+    let pi_tx = { bridge.lock().await.pi_tx.clone() };
+    let message = HarnessToPiMsg::DebugResponse {
+        app_id,
+        result: result.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&message) {
+        let _ = pi_tx.send(json);
+    }
+    Ok(Some(format!(
+        "debug:{}",
+        blake3::hash(result.as_bytes()).to_hex()
+    )))
+}
+
+async fn send_legacy_pi_effect(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    execution_id: &str,
+    body: String,
+) -> Result<u64, execution::ExecutionFailure> {
+    loop {
+        let (registered, notify) = {
+            let bridge = bridge.lock().await;
+            (
+                bridge.authority_delivery.registered_sender(),
+                bridge.pi_sender_notify.clone(),
+            )
+        };
+        let Some(registered) = registered else {
+            notify.notified().await;
+            continue;
+        };
+        let (completion, completion_rx) = tokio::sync::oneshot::channel();
+        let item = PiForwardItem::TypedDelivery {
+            body: body.clone(),
+            delivery_id: execution_id.to_owned(),
+            event_id: execution_id.to_owned(),
+            completion,
+        };
+        if registered.sender.send(item).is_err() {
+            notify.notified().await;
+            continue;
+        }
+        match completion_rx.await {
+            Ok(Ok(())) => return Ok(registered.connection_epoch),
+            // Re-check immediately: a replacement sender may already have
+            // registered before the old completion reported failure.
+            Ok(Err(_)) | Err(_) => continue,
+        }
+    }
+}
+
+async fn send_linked_pi_effect(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+) -> Result<u64, execution::ExecutionFailure> {
+    loop {
+        let (prepared, notify) = {
+            let mut bridge = bridge.lock().await;
+            let notify = bridge.pi_sender_notify.clone();
+            let prepared = bridge.authority_delivery.prepare_typed_delivery_dispatch();
+            (prepared, notify)
+        };
+        match prepared {
+            PrepareTypedDeliveryDispatch::NoSender => notify.notified().await,
+            PrepareTypedDeliveryDispatch::Empty => {
+                return Err(execution::ExecutionFailure::new(
+                    "linked-pi-delivery-missing",
+                ));
+            }
+            PrepareTypedDeliveryDispatch::AlreadyInFlight => {
+                let (attempt_epoch, retry, projection_failed) = {
+                    let mut bridge = bridge.lock().await;
+                    let attempt_epoch = bridge
+                        .authority_delivery
+                        .in_flight
+                        .as_ref()
+                        .map(|attempt| attempt.connection_epoch);
+                    let current_epoch = bridge
+                        .authority_delivery
+                        .registered_sender()
+                        .map(|sender| sender.connection_epoch);
+                    if attempt_epoch.is_some() && current_epoch != attempt_epoch {
+                        bridge
+                            .authority_delivery
+                            .abandon_in_flight_after_connection_loss(
+                                attempt_epoch.expect("checked as present"),
+                            );
+                        return Err(execution::ExecutionFailure::reconcile(
+                            "pi-connection-lost-with-removal-pending",
+                        ));
+                    }
+                    let retry = bridge.authority_delivery.retry_typed_delivery_removal();
+                    let projection_failed =
+                        matches!(&retry, Ok(FinishTypedDelivery::DurablyRemoved))
+                            && !project_authority_views(&mut bridge);
+                    (attempt_epoch, retry, projection_failed)
+                };
+                if projection_failed {
+                    schedule_authority_projection_retry(bridge.clone());
+                }
+                match retry {
+                    Ok(FinishTypedDelivery::DurablyRemoved) => {
+                        return attempt_epoch.ok_or_else(|| {
+                            execution::ExecutionFailure::reconcile(
+                                "linked-removal-attempt-epoch-missing",
+                            )
+                        });
+                    }
+                    Ok(_) => notify.notified().await,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+            PrepareTypedDeliveryDispatch::Prepared(prepared) => {
+                let connection_epoch = prepared.attempt.connection_epoch;
+                let pending = match prepared.enqueue() {
+                    Ok(pending) => pending,
+                    Err(write) => {
+                        let mut bridge = bridge.lock().await;
+                        let _ = bridge.authority_delivery.finish_typed_delivery(write);
+                        drop(bridge);
+                        continue;
+                    }
+                };
+                let write = pending.wait().await;
+                let (finish, projection_failed) = {
+                    let mut bridge = bridge.lock().await;
+                    let finish = bridge.authority_delivery.finish_typed_delivery(write);
+                    let projection_failed =
+                        matches!(&finish, Ok(FinishTypedDelivery::DurablyRemoved))
+                            && !project_authority_views(&mut bridge);
+                    (finish, projection_failed)
+                };
+                if projection_failed {
+                    schedule_authority_projection_retry(bridge.clone());
+                }
+                match finish {
+                    Ok(FinishTypedDelivery::DurablyRemoved) => return Ok(connection_epoch),
+                    Ok(FinishTypedDelivery::RetainedAfterWriteFailure) => continue,
+                    Ok(FinishTypedDelivery::IgnoredStaleAttempt) => {
+                        return Err(execution::ExecutionFailure::reconcile(
+                            "stale-pi-write-completion",
+                        ));
+                    }
+                    Err(_) => {
+                        {
+                            let mut bridge = bridge.lock().await;
+                            if let Some(waiter) = bridge.active_waiter.as_mut() {
+                                waiter.pi_connection_epoch = Some(connection_epoch);
+                                waiter.write_succeeded = true;
+                            }
+                        }
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let (retry, projection_failed) = {
+                                let mut bridge = bridge.lock().await;
+                                let current_epoch = bridge
+                                    .authority_delivery
+                                    .registered_sender()
+                                    .map(|sender| sender.connection_epoch);
+                                if current_epoch != Some(connection_epoch) {
+                                    bridge
+                                        .authority_delivery
+                                        .abandon_in_flight_after_connection_loss(connection_epoch);
+                                    return Err(execution::ExecutionFailure::reconcile(
+                                        "pi-connection-lost-with-removal-pending",
+                                    ));
+                                }
+                                let retry =
+                                    bridge.authority_delivery.retry_typed_delivery_removal();
+                                let projection_failed =
+                                    matches!(&retry, Ok(FinishTypedDelivery::DurablyRemoved))
+                                        && !project_authority_views(&mut bridge);
+                                (retry, projection_failed)
+                            };
+                            if projection_failed {
+                                schedule_authority_projection_retry(bridge.clone());
+                            }
+                            match retry {
+                                Ok(FinishTypedDelivery::DurablyRemoved) => {
+                                    return Ok(connection_epoch);
+                                }
+                                Ok(_) => continue,
+                                Err(_) => continue,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_pi_agent_delivery(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    execution_id: &str,
+    execution_epoch: u64,
+    observe: bool,
+    binding: &GateBindingV1,
+) -> Result<Option<String>, execution::ExecutionFailure> {
+    let app_id = binding.scope().app_id.clone();
+    let action = binding.intent().action().to_owned();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (linked, body, external_source_event_id) = {
+        let mut bridge = bridge.lock().await;
+        if bridge.active_waiter.is_some() {
+            return Err(execution::ExecutionFailure::new("execution-waiter-busy"));
+        }
+        let linked_entry = bridge
+            .authority_delivery
+            .store()
+            .state()
+            .pi_outbox
+            .first()
+            .filter(|entry| entry.execution_id.as_deref() == Some(execution_id))
+            .cloned();
+        let context = bridge.pi_delivery_contexts.remove(execution_id);
+        let (linked, body, external_source_event_id) = if let Some(entry) = linked_entry {
+            (true, entry.body, entry.event_id)
+        } else if let Some(context) = context {
+            (false, context.body, context.external_source_event_id)
+        } else {
+            return Err(execution::ExecutionFailure::new(
+                "Pi delivery context missing",
+            ));
+        };
+        bridge.active_waiter = Some(ActiveExecutionWaiter {
+            execution_id: execution_id.to_owned(),
+            authority_source_event_id: binding.source_event_id().to_owned(),
+            external_source_event_id: external_source_event_id.clone(),
+            app_id: app_id.clone(),
+            action: action.clone(),
+            execution_epoch,
+            observe,
+            pi_connection_epoch: None,
+            write_succeeded: false,
+            sender: event_tx,
+        });
+        (linked, body, external_source_event_id)
+    };
+
+    let connection_epoch_result = if linked {
+        send_linked_pi_effect(bridge.clone()).await
+    } else {
+        send_legacy_pi_effect(bridge.clone(), execution_id, body).await
+    };
+    let connection_epoch = match connection_epoch_result {
+        Ok(connection_epoch) => connection_epoch,
+        Err(error) => {
+            let mut bridge = bridge.lock().await;
+            if bridge
+                .active_waiter
+                .as_ref()
+                .is_some_and(|waiter| waiter.execution_id == execution_id)
+            {
+                bridge.active_waiter = None;
+            }
+            return Err(error);
+        }
+    };
+    {
+        let mut bridge = bridge.lock().await;
+        let current_epoch = bridge
+            .authority_delivery
+            .registered_sender()
+            .map(|sender| sender.connection_epoch);
+        let Some(waiter) = bridge.active_waiter.as_mut() else {
+            return Err(execution::ExecutionFailure::reconcile(
+                "Pi waiter disappeared",
+            ));
+        };
+        waiter.pi_connection_epoch = Some(connection_epoch);
+        waiter.write_succeeded = true;
+        if current_epoch != Some(connection_epoch) {
+            let _ = waiter.sender.send(CorrelatedEvent::ConnectionLost);
+        }
+    }
+
+    let document = { bridge.lock().await.doc.clone() };
+    let result = loop {
+        match event_rx.recv().await {
+            Some(CorrelatedEvent::AgentResponse { data, code }) => {
+                if let Err(error) = execute_pi_response(&document, &app_id, &data) {
+                    break Err(error);
+                }
+                if action == "agent.session.init" {
+                    break match code {
+                        None => Ok(None),
+                        Some(code) => Err(execution::ExecutionFailure::new(code)),
+                    };
+                }
+                if action != "agent.ask" {
+                    break Err(execution::ExecutionFailure::new("response-action-mismatch"));
+                }
+                if let Some(code) = code {
+                    break Err(execution::ExecutionFailure::new(code));
+                }
+            }
+            Some(CorrelatedEvent::StreamingDelta(delta)) => {
+                if action != "agent.ask" {
+                    continue;
+                }
+                if let Err(error) = execute_streaming_delta(&document, &app_id, &delta) {
+                    break Err(error);
+                }
+            }
+            Some(CorrelatedEvent::StreamingEnd { final_text, code }) => {
+                if action != "agent.ask" {
+                    continue;
+                }
+                if let Err(error) =
+                    execute_streaming_end(bridge.clone(), execution_id, &app_id, &final_text).await
+                {
+                    break Err(error);
+                }
+                break match code {
+                    None => Ok(None),
+                    Some(code) => Err(execution::ExecutionFailure::new(code)),
+                };
+            }
+            Some(CorrelatedEvent::ConnectionLost) => {
+                break Err(execution::ExecutionFailure::reconcile(
+                    "pi-connection-lost-after-write",
+                ));
+            }
+            Some(CorrelatedEvent::DebugResponse(_)) => continue,
+            None => {
+                break Err(execution::ExecutionFailure::reconcile(
+                    "pi-correlation-channel-closed",
+                ));
+            }
+        }
+    };
+    let mut bridge = bridge.lock().await;
+    if bridge.active_waiter.as_ref().is_some_and(|waiter| {
+        waiter.execution_id == execution_id
+            && waiter.external_source_event_id == external_source_event_id
+    }) {
+        bridge.active_waiter = None;
+    }
+    result
+}
+
+async fn execute_work(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    work: execution::ExecutionWork,
+) -> execution::ExecutionCompletion {
+    let (execution_id, binding) = match work_identity(&work) {
+        Ok(parts) => parts,
+        Err(error) => {
+            return execution::ExecutionCompletion {
+                execution_id: "execution:invalid".into(),
+                epoch: 0,
+                result: Err(error),
+            };
+        }
+    };
+    let (document, pi_tx, execution_epoch, observe) = {
+        let bridge = bridge.lock().await;
+        let epoch = bridge
+            .execution_runtime
+            .in_flight()
+            .filter(|(active_id, _)| *active_id == execution_id)
+            .map(|(_, epoch)| epoch)
+            .unwrap_or(0);
+        (bridge.doc.clone(), bridge.pi_tx.clone(), epoch, epoch == 0)
+    };
+    let action = binding.intent().action();
+    let result = match action {
+        "app.launch" => execute_launch(&document, &binding),
+        "app.clear" => execute_clear(&document, &binding),
+        "runtime.get_doc" => execute_get_doc(&document, &pi_tx, &binding),
+        "agent.response.deliver" => payload_string(&binding, "data")
+            .and_then(|data| execute_pi_response(&document, &binding.scope().app_id, &data)),
+        "agent.response.completed" => match payload_string(&binding, "final_text") {
+            Ok(text) => {
+                execute_streaming_end(
+                    bridge.clone(),
+                    &execution_id,
+                    &binding.scope().app_id,
+                    &text,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        },
+        "harness.exit" => execute_exit(&document, &binding, false),
+        action if action.starts_with("host.debug.") => {
+            execute_debug(
+                bridge.clone(),
+                &execution_id,
+                execution_epoch,
+                observe,
+                &binding,
+            )
+            .await
+        }
+        _ if binding.executor_kind() == Some(ExecutorKind::PiAgent) => {
+            execute_pi_agent_delivery(bridge, &execution_id, execution_epoch, observe, &binding)
+                .await
+        }
+        _ => Err(execution::ExecutionFailure::new("executor-not-registered")),
+    };
+    execution::ExecutionCompletion {
+        execution_id,
+        epoch: execution_epoch,
+        result,
+    }
+}
+
+fn schedule_execution(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
+    tokio::spawn(async move {
+        let prepared = {
+            let mut bridge = bridge.lock().await;
+            let BridgeState {
+                execution_runtime,
+                authority_delivery,
+                ..
+            } = &mut *bridge;
+            execution_runtime.prepare(authority_delivery.store_mut())
+        };
+        let prepared = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[harness] execution scheduling failed: {error}");
+                return;
+            }
+        };
+        let result = prepared.send();
+        let mut bridge = bridge.lock().await;
+        bridge.execution_runtime.finish_send(result);
+    });
+}
+
+async fn run_execution_worker(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
+) {
+    while let Some(work) = receiver.recv().await {
+        let exit_binding = work_identity(&work)
+            .ok()
+            .filter(|(_, binding)| binding.intent().action() == "harness.exit")
+            .map(|(_, binding)| binding);
+        let completion = execute_work(bridge.clone(), work).await;
+        let observe = completion.epoch == 0;
+        let execution_succeeded = completion.result.is_ok();
+        let (completed, projection_failed) = if observe {
+            (execution_succeeded, false)
+        } else {
+            loop {
+                let committed = {
+                    let mut bridge = bridge.lock().await;
+                    let BridgeState {
+                        execution_runtime,
+                        authority_delivery,
+                        ..
+                    } = &mut *bridge;
+                    execution_runtime.complete(authority_delivery.store_mut(), completion.clone())
+                };
+                match committed {
+                    Ok(committed) => {
+                        let projection_failed = if committed {
+                            let mut bridge = bridge.lock().await;
+                            !project_authority_views(&mut bridge)
+                        } else {
+                            false
+                        };
+                        break (committed, projection_failed);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[harness] terminal execution commit failed; retrying without re-execution: {error}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        };
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
+        }
+        if completed {
+            if execution_succeeded && let Some(binding) = exit_binding {
+                let document = { bridge.lock().await.doc.clone() };
+                let _ = execute_exit(&document, &binding, true);
+            }
+            if !observe {
+                schedule_execution(bridge.clone());
+            }
+        }
+    }
 }
 
 fn project_authority_views(bridge: &mut BridgeState) -> bool {
     let head_result = project_authority_head(&bridge.doc, bridge.authority_delivery.store());
+    let gate_result = project_gate_execution_views(&bridge.doc, bridge.authority_delivery.store());
     let ack_result = bridge
         .ingress_runtime
         .project_authority_state(bridge.authority_delivery.store(), &bridge.ingress_doc);
@@ -1042,7 +2598,10 @@ fn project_authority_views(bridge: &mut BridgeState) -> bool {
     if let Err(error) = &ack_result {
         eprintln!("[harness] rebuildable durable-ack projection failed: {error}");
     }
-    head_result.is_ok() && ack_result.is_ok()
+    if let Err(error) = &gate_result {
+        eprintln!("[harness] rebuildable gate/execution projection failed: {error}");
+    }
+    head_result.is_ok() && ack_result.is_ok() && gate_result.is_ok()
 }
 
 const PROJECTION_RETRY_ATTEMPTS: usize = 8;
@@ -1083,8 +2642,47 @@ fn schedule_authority_projection_retry(bridge: Arc<tokio::sync::Mutex<BridgeStat
 }
 
 impl BridgeState {
-    fn register_typed_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
-        self.authority_delivery.register_sender(sender);
+    fn record_runtime_execution(&mut self, execution_id: &str) -> bool {
+        const MAX_RUNTIME_EXECUTION_IDS: usize = 1_024;
+        if !self
+            .applied_runtime_executions
+            .insert(execution_id.to_owned())
+        {
+            return false;
+        }
+        self.applied_runtime_execution_order
+            .push_back(execution_id.to_owned());
+        while self.applied_runtime_execution_order.len() > MAX_RUNTIME_EXECUTION_IDS {
+            if let Some(evicted) = self.applied_runtime_execution_order.pop_front() {
+                self.applied_runtime_executions.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn rollback_runtime_execution(&mut self, execution_id: &str) {
+        self.applied_runtime_executions.remove(execution_id);
+        self.applied_runtime_execution_order
+            .retain(|candidate| candidate != execution_id);
+    }
+
+    fn suppress_user_response_version(&mut self, version: u64) {
+        const MAX_SUPPRESSED_VERSIONS: usize = 1_024;
+        self.suppressed_user_response_versions.insert(version);
+        while self.suppressed_user_response_versions.len() > MAX_SUPPRESSED_VERSIONS {
+            let _ = self.suppressed_user_response_versions.pop_first();
+        }
+    }
+
+    fn register_typed_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
+    ) -> u64 {
+        let epoch = self.authority_delivery.register_sender(sender);
+        // One active execution owns Pi delivery; notify_one retains a permit
+        // when registration races just before the waiter is installed.
+        self.pi_sender_notify.notify_one();
+        epoch
     }
 
     fn unregister_typed_sender(
@@ -1092,55 +2690,8 @@ impl BridgeState {
         sender: &tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
     ) {
         self.authority_delivery.unregister_sender(sender);
+        self.pi_sender_notify.notify_one();
     }
-}
-
-fn schedule_typed_outbound(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
-    tokio::spawn(async move {
-        let pending = {
-            let mut bridge = bridge.lock().await;
-            match bridge.authority_delivery.prepare_typed_delivery() {
-                PrepareTypedDelivery::Enqueued(pending) => Some(pending),
-                PrepareTypedDelivery::NoSender
-                | PrepareTypedDelivery::Empty
-                | PrepareTypedDelivery::AlreadyInFlight
-                | PrepareTypedDelivery::ClosedSender => None,
-            }
-        };
-        let Some(pending) = pending else {
-            return;
-        };
-
-        // Never hold the Bridge mutex while awaiting the WebSocket writer.
-        let write = pending.wait().await;
-        let (schedule_next, projection_failed) = {
-            let mut bridge = bridge.lock().await;
-            match bridge.authority_delivery.finish_typed_delivery(write) {
-                Ok(FinishTypedDelivery::DurablyRemoved) => {
-                    let projection_failed = !project_authority_views(&mut bridge);
-                    (true, projection_failed)
-                }
-                Ok(FinishTypedDelivery::RetainedAfterWriteFailure)
-                | Ok(FinishTypedDelivery::IgnoredStaleAttempt) => {
-                    (bridge.authority_delivery.has_typed_sender(), false)
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[harness] durable Pi outbox removal failed; stable delivery remains for retry: {error}"
-                    );
-                    let retry = bridge.authority_delivery.has_typed_sender()
-                        && bridge.authority_delivery.arm_one_removal_retry();
-                    (retry, false)
-                }
-            }
-        };
-        if projection_failed {
-            schedule_authority_projection_retry(bridge.clone());
-        }
-        if schedule_next {
-            schedule_typed_outbound(bridge);
-        }
-    });
 }
 
 async fn run_ingress_change_loop(
@@ -1153,6 +2704,7 @@ async fn run_ingress_change_loop(
     let mut ingress_changes = ingress_document.changes();
     loop {
         let projection_failed;
+        let mut admissions = Vec::new();
         {
             let mut bridge = bridge.lock().await;
             let BridgeState {
@@ -1167,16 +2719,225 @@ async fn run_ingress_change_loop(
                     "[harness] ingress change rejected after preserving durable partial progress: {error}"
                 );
             }
+            let observe_commands = bridge.ingress_runtime.take_observe_commands();
+            for observed in observe_commands {
+                match accept_command(&mut bridge, observed.command) {
+                    Ok(admission @ CommandAdmission::Observe { .. }) => {
+                        if let CommandAdmission::Observe { work } = &admission
+                            && let Ok((execution_id, _)) = work_identity(work)
+                        {
+                            bridge.pi_delivery_contexts.insert(
+                                execution_id,
+                                PiDeliveryContext {
+                                    external_source_event_id: observed.external_source_event_id,
+                                    body: observed.body,
+                                },
+                            );
+                        }
+                        admissions.push(admission);
+                    }
+                    Ok(admission) => admissions.push(admission),
+                    Err(error) => eprintln!("[harness] observe admission failed: {error}"),
+                }
+            }
             projection_failed = !project_authority_views(&mut bridge);
         }
         if projection_failed {
             schedule_authority_projection_retry(bridge.clone());
         }
-        schedule_typed_outbound(bridge.clone());
+        for admission in admissions {
+            dispatch_admission(bridge.clone(), admission).await;
+        }
+        schedule_execution(bridge.clone());
 
         if ingress_changes.next().await.is_none() {
             break;
         }
+    }
+}
+
+async fn route_correlated_pi_input(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    connection_epoch: u64,
+    input: PiAdapterInput,
+) -> Result<(), RuntimeError> {
+    let (external_source_event_id, app_id, event) = match input {
+        PiAdapterInput::StreamingDelta {
+            app_id,
+            external_source_event_id,
+            delta,
+        } => (
+            external_source_event_id,
+            app_id,
+            CorrelatedEvent::StreamingDelta(delta),
+        ),
+        PiAdapterInput::CorrelatedResponse {
+            app_id,
+            external_source_event_id,
+            data,
+            code,
+        } => (
+            external_source_event_id,
+            app_id,
+            CorrelatedEvent::AgentResponse { data, code },
+        ),
+        PiAdapterInput::CorrelatedEnd {
+            app_id,
+            external_source_event_id,
+            final_text,
+            code,
+        } => (
+            external_source_event_id,
+            app_id,
+            CorrelatedEvent::StreamingEnd { final_text, code },
+        ),
+        PiAdapterInput::Command(_) => {
+            return Err(RuntimeError::InvalidCommand(
+                "authority command reached correlation router",
+            ));
+        }
+    };
+
+    let sender = {
+        let mut bridge = bridge.lock().await;
+        let current_connection = bridge
+            .authority_delivery
+            .registered_sender()
+            .map(|sender| sender.connection_epoch);
+        if current_connection != Some(connection_epoch) {
+            return Err(RuntimeError::InvalidCommand("stale Pi connection"));
+        }
+        let (observe, authority_source, execution_id, execution_epoch, sender) = {
+            let waiter = bridge
+                .active_waiter
+                .as_ref()
+                .cloned()
+                .ok_or(RuntimeError::InvalidCommand("late correlated Pi input"))?;
+            if waiter.external_source_event_id != external_source_event_id
+                || waiter.app_id != app_id
+            {
+                return Err(RuntimeError::InvalidCommand("Pi correlation mismatch"));
+            }
+            if let Some(waiter_epoch) = waiter.pi_connection_epoch {
+                if waiter_epoch != connection_epoch {
+                    return Err(RuntimeError::InvalidCommand("Pi connection epoch mismatch"));
+                }
+            }
+            validate_correlated_event(&waiter.action, &event)?;
+            (
+                waiter.observe,
+                waiter.authority_source_event_id.clone(),
+                waiter.execution_id.clone(),
+                waiter.execution_epoch,
+                waiter.sender.clone(),
+            )
+        };
+        if !observe {
+            if bridge.execution_runtime.in_flight() != Some((&execution_id, execution_epoch)) {
+                return Err(RuntimeError::InvalidCommand("Pi execution epoch mismatch"));
+            }
+            let state = bridge.authority_delivery.store().state();
+            if state.source_execution_index.get(&authority_source) != Some(&execution_id) {
+                return Err(RuntimeError::InvalidCommand(
+                    "Pi authoritative source mismatch",
+                ));
+            }
+            let execution = state
+                .projection
+                .executions
+                .get(&execution_id)
+                .ok_or(RuntimeError::InvalidCommand("Pi execution missing"))?;
+            if execution.state != ExecutionState::DispatchStarted {
+                return Err(RuntimeError::InvalidCommand("Pi execution is terminal"));
+            }
+        }
+        if let Some(waiter) = bridge.active_waiter.as_mut()
+            && waiter.pi_connection_epoch.is_none()
+        {
+            waiter.pi_connection_epoch = Some(connection_epoch);
+        }
+        sender
+    };
+    sender
+        .send(event)
+        .map_err(|_| RuntimeError::InvalidCommand("correlation waiter closed"))
+}
+
+fn validate_correlated_event(action: &str, event: &CorrelatedEvent) -> Result<(), RuntimeError> {
+    const MAX_FINAL_BYTES: usize = 1_048_576;
+    match (action, event) {
+        ("agent.ask", CorrelatedEvent::StreamingDelta(delta)) if delta.len() <= 65_536 => Ok(()),
+        ("agent.ask", CorrelatedEvent::AgentResponse { data, code })
+            if data.len() <= MAX_FINAL_BYTES && code.is_none() =>
+        {
+            Ok(())
+        }
+        (
+            "agent.ask",
+            CorrelatedEvent::StreamingEnd {
+                final_text,
+                code: None,
+            },
+        ) if final_text.len() <= MAX_FINAL_BYTES => Ok(()),
+        (
+            "agent.ask",
+            CorrelatedEvent::StreamingEnd {
+                final_text,
+                code: Some(code),
+            },
+        ) if code == "AgentExecutionFailed"
+            && final_text == "[Agent execution failed]"
+            && final_text.len() <= MAX_FINAL_BYTES =>
+        {
+            Ok(())
+        }
+        ("agent.session.init", CorrelatedEvent::AgentResponse { data, code: None })
+            if data == "[Session initialized with app-provided system prompt]"
+                && data.len() <= MAX_FINAL_BYTES =>
+        {
+            Ok(())
+        }
+        (
+            "agent.session.init",
+            CorrelatedEvent::AgentResponse {
+                data,
+                code: Some(code),
+            },
+        ) if code == "AgentInitializationFailed"
+            && data == "[Agent initialization failed]"
+            && data.len() <= MAX_FINAL_BYTES =>
+        {
+            Ok(())
+        }
+        ("agent.ask", CorrelatedEvent::StreamingDelta(_)) => {
+            Err(RuntimeError::InvalidCommand("streaming delta bounds"))
+        }
+        ("agent.ask", CorrelatedEvent::AgentResponse { .. }) => Err(RuntimeError::InvalidCommand(
+            "invalid agent.ask intermediate response",
+        )),
+        ("agent.ask", CorrelatedEvent::StreamingEnd { .. }) => Err(RuntimeError::InvalidCommand(
+            "invalid agent.ask terminal response",
+        )),
+        ("agent.session.init", CorrelatedEvent::AgentResponse { .. }) => Err(
+            RuntimeError::InvalidCommand("invalid agent.session.init response"),
+        ),
+        _ => Err(RuntimeError::InvalidCommand("Pi action-family mismatch")),
+    }
+}
+
+async fn notify_pi_connection_lost(
+    bridge: Arc<tokio::sync::Mutex<BridgeState>>,
+    connection_epoch: u64,
+) {
+    let sender = {
+        let bridge = bridge.lock().await;
+        bridge.active_waiter.as_ref().and_then(|waiter| {
+            (waiter.write_succeeded && waiter.pi_connection_epoch == Some(connection_epoch))
+                .then(|| waiter.sender.clone())
+        })
+    };
+    if let Some(sender) = sender {
+        let _ = sender.send(CorrelatedEvent::ConnectionLost);
     }
 }
 
@@ -1231,8 +2992,22 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     send_to_pi(HarnessToPiMsg::Welcome);
     eprintln!("[harness] pi connected");
 
-    bridge.lock().await.register_typed_sender(fwd_tx.clone());
-    schedule_typed_outbound(bridge.clone());
+    let (connection_epoch, replaced_waiter) = {
+        let mut bridge = bridge.lock().await;
+        let old_epoch = bridge
+            .authority_delivery
+            .registered_sender()
+            .map(|sender| sender.connection_epoch);
+        let replaced_waiter = bridge.active_waiter.as_ref().and_then(|waiter| {
+            (waiter.write_succeeded && waiter.pi_connection_epoch == old_epoch)
+                .then(|| waiter.sender.clone())
+        });
+        let connection_epoch = bridge.register_typed_sender(fwd_tx.clone());
+        (connection_epoch, replaced_waiter)
+    };
+    if let Some(sender) = replaced_waiter {
+        let _ = sender.send(CorrelatedEvent::ConnectionLost);
+    }
 
     // Subscribe to the broadcast channel for doc changes
     let mut pi_rx = bridge.lock().await.pi_tx.subscribe();
@@ -1245,8 +3020,8 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
         }
     });
 
-    // Read messages from pi
-    let doc_handle = bridge.lock().await.doc.clone();
+    // Read messages from pi. Fallback command identity is connection-local.
+    let mut command_sequence = 0_u64;
     while let Some(Ok(msg)) = ws_rx.next().await {
         let text = match msg {
             Message::Text(t) => t.to_string(),
@@ -1262,223 +3037,124 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
             }
         };
 
-        match parsed {
-            PiToHarnessMsg::Launch {
-                app_id,
-                splash_body,
-            } => {
-                eprintln!(
-                    "[harness] pi: launch app '{app_id}' ({} chars)",
-                    splash_body.len()
-                );
-
-                // First write: set Pending status
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    // Clear stale state
-                    agent.user_response = None;
-                    agent.error_message = None;
-                    agent.pi_response = None;
-                    agent.streaming_text = None;
-                    agent.debug_command = None;
-                    agent.debug_response = None;
-                    agent.pending_app = Some(shared::PendingApp {
-                        id: app_id.clone(),
-                        splash_body: splash_body.clone(),
-                        status: shared::AppStatus::Pending,
-                    });
-                    agent.extension_requests = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-
-                // Second write: immediately advance to Launched so the pi extension
-                // receives "Launched" status (not "Pending") and starts its debounce
-                // window during which errors from makepad-host can arrive.
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    if let Some(ref mut app) = agent.pending_app {
-                        app.status = shared::AppStatus::Launched;
-                    }
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
+        let input = match adapt_pi_message(parsed, connection_epoch, &mut command_sequence) {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("[harness] rejected Pi input before authority: {error}");
+                continue;
             }
-            PiToHarnessMsg::Debug {
-                app_id,
-                command,
-                params,
-            } => {
-                eprintln!("[harness] pi: debug '{command}' on app '{app_id}'");
-
-                // For interactive commands, signal the bridge loop to clear
-                // user_response tracking so the response is forwarded even if
-                // its value hasn't changed (e.g. toggle stays "true").
-                if command == "click" || command == "type_text" {
-                    bridge
-                        .lock()
-                        .await
-                        .pending_interaction
-                        .store(true, Ordering::SeqCst);
+        };
+        match input {
+            PiAdapterInput::Command(command) => {
+                let admission = {
+                    let mut bridge = bridge.lock().await;
+                    accept_command(&mut bridge, command)
+                };
+                match admission {
+                    Ok(admission) => dispatch_admission(bridge.clone(), admission).await,
+                    Err(error) => eprintln!("[harness] Pi command admission failed: {error}"),
                 }
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    // Clear any stale debug response before setting new command
-                    agent.debug_response = None;
-                    agent.debug_command = Some(shared::DebugCommand {
-                        command: command.clone(),
-                        params: params.clone(),
-                    });
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
             }
-            PiToHarnessMsg::GetDoc => {
-                eprintln!("[harness] pi: get_doc");
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::hydrate;
-                    let agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    let app_id = agent.pending_app.as_ref().map(|a| a.id.clone());
-                    let status = agent.pending_app.as_ref().map(|a| match &a.status {
-                        shared::AppStatus::Pending => "Pending".to_string(),
-                        shared::AppStatus::Launched => "Launched".to_string(),
-                    });
-                    let msg = HarnessToPiMsg::DocState {
-                        app_id,
-                        user_response: agent.user_response,
-                        error_message: agent.error_message,
-                        status,
-                        pi_response: agent.pi_response,
-                        panic_backtrace: agent.panic_backtrace,
-                    };
-                    let json = serde_json::to_string(&msg).unwrap_or_default();
-                    let _ = fwd_tx.send(PiForwardItem::Legacy(json));
-                });
-            }
-            PiToHarnessMsg::SendStreamingDelta { app_id: _, delta } => {
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    // The extension sends individual deltas (just new chars),
-                    // so we APPEND each to the running streaming_text.
-                    let existing = agent.streaming_text.unwrap_or_default();
-                    agent.streaming_text = Some(existing + &delta);
-                    agent.extension_requests = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-            }
-
-            PiToHarnessMsg::SendStreamingEnd { app_id, final_text } => {
-                eprintln!(
-                    "[harness] pi: streaming end to app '{app_id}': {} chars",
-                    final_text.len()
-                );
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    // Move final text to pi_response and clear streaming
-                    agent.pi_response = Some(final_text.clone());
-                    // Also set user_response so wait_for_response fires
-                    // (bridge loop checks user_response_version changes)
-                    agent.user_response = Some(final_text.clone());
-                    agent.user_response_version += 1;
-                    agent.streaming_text = None;
-                    agent.extension_requests = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-            }
-
-            PiToHarnessMsg::SendPiResponse { app_id, data } => {
-                eprintln!(
-                    "[harness] pi: send_pi_response to app '{app_id}': {} chars",
-                    data.len()
-                );
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    agent.pi_response = Some(data.clone());
-                    // Clear streaming state if a pi_response arrives (it supersedes streaming)
-                    agent.streaming_text = None;
-                    agent.extension_requests = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-            }
-            PiToHarnessMsg::Clear { app_id } => {
-                eprintln!("[harness] pi: clear app '{app_id}'");
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    agent.pending_app = None;
-                    agent.extension_requests = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-            }
-            PiToHarnessMsg::Exit => {
-                eprintln!("[harness] pi: exit");
-
-                doc_handle.with_document(|doc| {
-                    use autosurgeon::{hydrate, reconcile};
-                    let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-                    agent.should_exit = true;
-                    let mut tx = doc.transaction();
-                    let _ = reconcile(&mut tx, &agent);
-                    tx.commit();
-                });
-
-                break;
+            correlated => {
+                if let Err(error) =
+                    route_correlated_pi_input(bridge.clone(), connection_epoch, correlated).await
+                {
+                    eprintln!("[harness] rejected correlated Pi input: {error}");
+                }
             }
         }
     }
 
     eprintln!("[harness] pi disconnected");
-    bridge.lock().await.unregister_typed_sender(&fwd_tx);
+    {
+        let mut bridge = bridge.lock().await;
+        bridge.unregister_typed_sender(&fwd_tx);
+    }
+    notify_pi_connection_lost(bridge.clone(), connection_epoch).await;
     fwd_handle.abort();
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-fn kill_process_on_port(port: u16) {
-    use std::process::Command;
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{port}")])
-        .output();
-    if let Ok(output) = output {
-        if !output.stdout.is_empty() {
-            let pids = String::from_utf8_lossy(&output.stdout);
-            for pid in pids.lines() {
-                let pid = pid.trim();
-                if !pid.is_empty() {
-                    eprintln!("[harness] Killing stale process {pid} on port {port}");
-                    let _ = Command::new("kill").args(["-9", pid]).status();
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn test_bridge(
+        doc: DocHandle,
+        ingress_doc: DocHandle,
+        ingress_runtime: ingress::IngressRuntime,
+        authority_delivery: AuthorityDeliveryRuntime,
+    ) -> (
+        Arc<tokio::sync::Mutex<BridgeState>>,
+        tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
+    ) {
+        test_bridge_profile(
+            doc,
+            ingress_doc,
+            ingress_runtime,
+            authority_delivery,
+            "shadow",
+        )
+    }
+
+    fn test_bridge_profile(
+        doc: DocHandle,
+        ingress_doc: DocHandle,
+        ingress_runtime: ingress::IngressRuntime,
+        mut authority_delivery: AuthorityDeliveryRuntime,
+        profile: &str,
+    ) -> (
+        Arc<tokio::sync::Mutex<BridgeState>>,
+        tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
+    ) {
+        let capability_runtime =
+            capability::CapabilityRuntime::from_parts(profile, capability::BUILTIN_MANIFEST_JSON)
+                .unwrap();
+        let activation = authority_store::PolicyActivation {
+            profile: capability_runtime.profile(),
+            manifest_hash: capability_runtime.manifest_hash().to_owned(),
+        };
+        let activation_fence = authority_delivery.store().fence();
+        authority_delivery
+            .store_mut()
+            .activate_policy(&activation_fence, activation, |binding| {
+                capability_runtime.replan_binding(binding).map_err(|error| {
+                    authority_store::AuthorityStoreError::policy_regate(error.to_string())
+                })
+            })
+            .unwrap();
+        let mut execution_runtime =
+            execution::ExecutionRuntime::recover(authority_delivery.store_mut()).unwrap();
+        let (execution_sender, execution_receiver) = tokio::sync::mpsc::unbounded_channel();
+        execution_runtime
+            .register_sender(authority_delivery.store_mut(), execution_sender.clone())
+            .unwrap();
+        let bridge = BridgeState {
+            runtime_doc_incarnation: doc.document_id().to_string(),
+            doc,
+            ingress_doc,
+            pi_tx: tokio::sync::broadcast::channel(16).0,
+            pending_interaction: Arc::new(AtomicBool::new(false)),
+            ingress_runtime,
+            authority_delivery,
+            capability_runtime,
+            execution_runtime,
+            execution_sender,
+            active_waiter: None,
+            pi_delivery_contexts: BTreeMap::new(),
+            applied_runtime_executions: BTreeSet::new(),
+            applied_runtime_execution_order: VecDeque::new(),
+            suppressed_user_response_versions: BTreeSet::new(),
+            pi_sender_notify: Arc::new(tokio::sync::Notify::new()),
+            projection_retry_active: false,
+        };
+        (
+            Arc::new(tokio::sync::Mutex::new(bridge)),
+            execution_receiver,
+        )
+    }
 
     fn typed_raw_item(producer_id: &str, sequence: u64) -> shared::cfp_lite::RawIngressItem {
         shared::cfp_lite::RawIngressItem {
@@ -1493,6 +3169,51 @@ mod tests {
             payload_json: r#"{"message":"hello"}"#.into(),
             created_at: format!("1700000000{sequence:03}"),
         }
+    }
+
+    async fn enforce_test_bridge() -> (
+        tempfile::TempDir,
+        Arc<tokio::sync::Mutex<BridgeState>>,
+        tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:enforce", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (bridge, receiver) = test_bridge_profile(
+            runtime_doc,
+            ingress_doc,
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+            "enforce",
+        );
+        (directory, bridge, receiver)
+    }
+
+    fn test_command_intent(
+        source_event_id: &str,
+        app_id: &str,
+        principal_id: &str,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> capability::CommandIntent {
+        capability::CommandIntent {
+            source_event_id: source_event_id.into(),
+            app_id: app_id.into(),
+            principal: Principal {
+                id: principal_id.into(),
+            },
+            intent: ExecutionIntent::try_new(action, payload).unwrap(),
+        }
+    }
+
+    fn without_authority_projection(mut agent: AgentDoc) -> AgentDoc {
+        agent.authority_head = None;
+        agent.gate_execution_views.clear();
+        agent
     }
 
     #[test]
@@ -1571,6 +3292,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(removed_env.contains(&"A2APP_AUTHORITY_DIR".to_owned()));
         assert!(removed_env.contains(&"A2APP_AUTHORITY_FAILPOINT".to_owned()));
+        assert!(removed_env.contains(&"A2APP_CFP_PROFILE".to_owned()));
+        assert!(removed_env.contains(&"A2APP_EXECUTION_FAILPOINT".to_owned()));
+        assert!(removed_env.contains(&"A2APP_EXECUTION_TEST_EFFECT".to_owned()));
         assert!(
             HostSpawnConfig::new(
                 "/workspace/target/debug/makepad-host",
@@ -1583,6 +3307,976 @@ mod tests {
             .is_err(),
             "runtime and ingress document IDs must remain distinct"
         );
+    }
+
+    #[tokio::test]
+    async fn test_startup_second_bind_failure_has_zero_external_effects() {
+        let mut bind_calls = 0_u8;
+        let result = bind_runtime_listeners_with(|_| {
+            bind_calls += 1;
+            std::future::ready(if bind_calls == 2 {
+                Err("injected-second-bind-failure")
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        let mut serve_calls = 0;
+        let mut host_spawn_calls = 0;
+        let mut loop_calls = 0;
+        if result.is_ok() {
+            serve_calls += 2;
+            host_spawn_calls += 1;
+            loop_calls += 1;
+        }
+        assert_eq!(result, Err("injected-second-bind-failure"));
+        assert_eq!(bind_calls, 2);
+        assert_eq!((serve_calls, host_spawn_calls, loop_calls), (0, 0, 0));
+
+        let source = include_str!("main.rs");
+        let stale_process_kill = ["kill_process", "_on_port"].concat();
+        assert!(!source.contains(&stale_process_kill));
+        let startup = source.split_once("async fn background_main").unwrap().1;
+        assert!(
+            startup.find("bind_runtime_listeners_with").unwrap()
+                < startup.find("axum::serve").unwrap()
+        );
+        assert!(
+            startup.find("bind_runtime_listeners_with").unwrap()
+                < startup.find("spawn_config.command().spawn").unwrap()
+        );
+        assert!(
+            startup.find("bind_runtime_listeners_with").unwrap()
+                < startup.find("run_execution_worker").unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_command_adapters_share_one_gate_coordinator() {
+        let source = include_str!("main.rs");
+        for production_interface in [
+            "fn accept_command(",
+            "fn execute_work(",
+            "fn schedule_execution(",
+            "fn execute_launch(",
+            "fn execute_clear(",
+            "fn execute_get_doc(",
+            "fn execute_debug(",
+            "fn execute_pi_response(",
+            "fn execute_streaming_end(",
+            "fn execute_exit(",
+            "fn execute_pi_agent_delivery(",
+        ] {
+            assert!(
+                source.contains(production_interface),
+                "production command graph is missing `{production_interface}`"
+            );
+        }
+
+        let adapter = source
+            .split_once("fn adapt_pi_message(")
+            .expect("Pi normalizer must exist")
+            .1
+            .split_once("fn legacy_response_source_id")
+            .expect("Pi normalizer must have a bounded source region")
+            .0;
+        for variant in [
+            "Launch",
+            "Clear",
+            "Debug",
+            "SendPiResponse",
+            "SendStreamingDelta",
+            "SendStreamingEnd",
+            "GetDoc",
+            "Exit",
+        ] {
+            assert!(
+                adapter.contains(&format!("PiToHarnessMsg::{variant}")),
+                "Pi adapter omits {variant}"
+            );
+        }
+        assert!(
+            source
+                .split_once("async fn handle_pi_ws")
+                .unwrap()
+                .1
+                .split_once("// ── Helpers")
+                .unwrap()
+                .0
+                .contains("accept_command"),
+            "Pi executable/query variants must enter the one gate coordinator"
+        );
+
+        let mut sequence = 0;
+        let mapped = [
+            (
+                PiToHarnessMsg::Launch {
+                    app_id: "app:one".into(),
+                    splash_body: "Label{}".into(),
+                    command_id: Some("launch-1".into()),
+                },
+                "app.launch",
+                "app:one",
+                serde_json::json!({"splash_body":"Label{}"}),
+                "launch-1",
+            ),
+            (
+                PiToHarnessMsg::Clear {
+                    app_id: "app:one".into(),
+                    command_id: Some("clear-1".into()),
+                },
+                "app.clear",
+                "app:one",
+                serde_json::json!({}),
+                "clear-1",
+            ),
+            (
+                PiToHarnessMsg::GetDoc { command_id: None },
+                "runtime.get_doc",
+                "runtime",
+                serde_json::json!({}),
+                "pi:7:1",
+            ),
+            (
+                PiToHarnessMsg::SendPiResponse {
+                    app_id: "app:one".into(),
+                    data: "data".into(),
+                    source_event_id: None,
+                    code: FieldPresence::Missing,
+                    command_id: Some("deliver-1".into()),
+                },
+                "agent.response.deliver",
+                "app:one",
+                serde_json::json!({"data":"data"}),
+                "deliver-1",
+            ),
+            (
+                PiToHarnessMsg::SendStreamingEnd {
+                    app_id: "app:one".into(),
+                    final_text: "done".into(),
+                    source_event_id: None,
+                    code: FieldPresence::Missing,
+                    command_id: Some("end-1".into()),
+                },
+                "agent.response.completed",
+                "app:one",
+                serde_json::json!({"final_text":"done"}),
+                "end-1",
+            ),
+            (
+                PiToHarnessMsg::Exit {
+                    command_id: Some("exit-1".into()),
+                },
+                "harness.exit",
+                "harness",
+                serde_json::json!({}),
+                "exit-1",
+            ),
+        ];
+        for (message, action, scope, payload, source_id) in mapped {
+            let PiAdapterInput::Command(command) =
+                adapt_pi_message(message, 7, &mut sequence).unwrap()
+            else {
+                panic!("expected authority command");
+            };
+            assert_eq!(command.principal.id, capability::PI_LOOPBACK_PRINCIPAL);
+            assert_eq!(command.source_event_id, source_id);
+            assert_eq!(command.app_id, scope);
+            assert_eq!(command.intent.action(), action);
+            assert_eq!(command.intent.payload(), &payload);
+        }
+
+        for debug in [
+            "widget_dump",
+            "widget_snapshot",
+            "widget_query",
+            "click",
+            "type_text",
+        ] {
+            let PiAdapterInput::Command(command) = adapt_pi_message(
+                PiToHarnessMsg::Debug {
+                    app_id: "app:debug".into(),
+                    command: debug.into(),
+                    params: "{}".into(),
+                    command_id: Some(format!("debug-{debug}")),
+                },
+                7,
+                &mut sequence,
+            )
+            .unwrap() else {
+                panic!("debug must be a command");
+            };
+            assert_eq!(command.intent.action(), format!("host.debug.{debug}"));
+        }
+        assert!(
+            adapt_pi_message(
+                PiToHarnessMsg::Debug {
+                    app_id: "app:debug".into(),
+                    command: "unknown".into(),
+                    params: "{}".into(),
+                    command_id: Some("debug-unknown".into()),
+                },
+                7,
+                &mut sequence,
+            )
+            .is_err()
+        );
+
+        let explicit_null: PiToHarnessMsg = serde_json::from_str(
+            r#"{"type":"send_streaming_end","app_id":"app:a","source_event_id":"external:1","final_text":"ok","code":null,"command_id":"ignored-transport"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            adapt_pi_message(explicit_null, 7, &mut sequence).unwrap(),
+            PiAdapterInput::CorrelatedEnd { code: None, .. }
+        ));
+        let missing_code: PiToHarnessMsg = serde_json::from_str(
+            r#"{"type":"send_streaming_end","app_id":"app:a","source_event_id":"external:1","final_text":"ok","command_id":"ignored-transport"}"#,
+        )
+        .unwrap();
+        assert!(adapt_pi_message(missing_code, 7, &mut sequence).is_err());
+        assert!(serde_json::from_str::<PiToHarnessMsg>(
+            r#"{"type":"send_streaming_delta","app_id":"app:a","source_event_id":"external:1","delta":"x","command_id":"forbidden"}"#,
+        )
+        .is_err());
+        assert!(
+            serde_json::from_str::<PiToHarnessMsg>(
+                r#"{"type":"clear","app_id":"app:a","command_id":"x","execution_id":"forged"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            adapt_pi_message(
+                PiToHarnessMsg::SendStreamingDelta {
+                    app_id: "app:a".into(),
+                    source_event_id: "external:1".into(),
+                    delta: "x".repeat(65_536),
+                },
+                7,
+                &mut sequence,
+            )
+            .is_ok()
+        );
+        assert!(
+            adapt_pi_message(
+                PiToHarnessMsg::SendStreamingDelta {
+                    app_id: "app:a".into(),
+                    source_event_id: "external:1".into(),
+                    delta: "x".repeat(65_537),
+                },
+                7,
+                &mut sequence,
+            )
+            .is_err()
+        );
+
+        let handle = source
+            .split_once("async fn handle_pi_ws")
+            .unwrap()
+            .1
+            .split_once("// ── Helpers")
+            .unwrap()
+            .0;
+        assert!(handle.contains("adapt_pi_message"));
+        assert!(handle.contains("accept_command"));
+        assert!(handle.contains("route_correlated_pi_input"));
+        for forbidden in ["with_document", "pending_app =", "should_exit ="] {
+            assert!(
+                !handle.contains(forbidden),
+                "Pi adapter contains direct side effect `{forbidden}`"
+            );
+        }
+
+        let legacy_ask =
+            legacy_agent_command("legacy-runtime-doc:ask", "app:legacy", "ai:ask:hello")
+                .unwrap()
+                .unwrap();
+        assert_eq!(legacy_ask.source_event_id, "legacy-runtime-doc:ask");
+        assert_eq!(legacy_ask.app_id, "app:legacy");
+        assert_eq!(legacy_ask.principal.id, "transport:legacy-runtime-doc");
+        assert_eq!(legacy_ask.intent.action(), "agent.ask");
+        assert_eq!(
+            legacy_ask.intent.payload(),
+            &serde_json::json!({"message":"hello"})
+        );
+        let legacy_init = legacy_agent_command(
+            "legacy-runtime-doc:init",
+            "app:legacy",
+            "ai:init:be concise",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(legacy_init.intent.action(), "agent.session.init");
+        assert_eq!(
+            legacy_init.intent.payload(),
+            &serde_json::json!({"system_prompt":"be concise"})
+        );
+        assert!(
+            legacy_agent_command("legacy-runtime-doc:plain", "app:legacy", "plain response")
+                .unwrap()
+                .is_none(),
+            "non-AI legacy responses remain notifications, not commands"
+        );
+        assert_ne!(
+            legacy_response_source_id("doc:a", "app:legacy", 1, "same"),
+            legacy_response_source_id("doc:b", "app:legacy", 1, "same"),
+            "runtime-doc incarnation prevents restart identity collision"
+        );
+
+        // The real Host typed adapter reaches an Accepted terminal ingress
+        // outcome and atomically creates the linked execution/Pi heads.
+        let host_directory = tempfile::tempdir().unwrap();
+        let mut host_store = authority_store::AuthorityStore::open(host_directory.path()).unwrap();
+        let mut host_ingress =
+            ingress::IngressRuntime::new("transport:makepad-host:adapter", false);
+        host_ingress.test_enable_shadow_gating(&mut host_store);
+        let host_outcomes = host_ingress
+            .process_snapshot(
+                &mut host_store,
+                vec![shared::NotifyInboxItem {
+                    protocol: "cfp-lite/0.1".into(),
+                    producer_id: "makepad-host:adapter".into(),
+                    producer_sequence: 1,
+                    ingress_id: "makepad-host:adapter:1".into(),
+                    request_id: "makepad-host:adapter:1".into(),
+                    app_id: "app:host".into(),
+                    claimed_actor: None,
+                    action: "agent.ask".into(),
+                    payload_json: r#"{"message":"hello"}"#.into(),
+                    created_at: "1700000000000".into(),
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            host_outcomes.as_slice(),
+            [shared::cfp_lite::IngressOutcome::Accepted { .. }]
+        ));
+        assert_eq!(host_store.state().execution_book.ledger.len(), 1);
+        assert_eq!(host_store.state().execution_book.outbox.len(), 1);
+        assert_eq!(host_store.state().pi_outbox.len(), 1);
+        assert_eq!(
+            host_store.state().pi_outbox[0].event_id,
+            "makepad-host:adapter:1"
+        );
+
+        // Exercise the production correlation router with the Observe waiter
+        // proof: session ID, delta, success/failure final, init completion,
+        // mismatch, oversize, and late input.
+        let (_directory, bridge, _receiver) = enforce_test_bridge().await;
+        let (typed_tx, _typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection_epoch = bridge.lock().await.register_typed_sender(typed_tx);
+        let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut bridge = bridge.lock().await;
+            bridge.active_waiter = Some(ActiveExecutionWaiter {
+                execution_id: "execution:observe-ask".into(),
+                authority_source_event_id: "authority:observe-ask".into(),
+                external_source_event_id: "external:observe-ask".into(),
+                app_id: "app:observe".into(),
+                action: "agent.ask".into(),
+                execution_epoch: 0,
+                observe: true,
+                pi_connection_epoch: Some(connection_epoch),
+                write_succeeded: true,
+                sender: ask_tx,
+            });
+        }
+        for (input, expected) in [
+            (
+                PiAdapterInput::CorrelatedResponse {
+                    app_id: "app:observe".into(),
+                    external_source_event_id: "external:observe-ask".into(),
+                    data: "session-123".into(),
+                    code: None,
+                },
+                "session",
+            ),
+            (
+                PiAdapterInput::StreamingDelta {
+                    app_id: "app:observe".into(),
+                    external_source_event_id: "external:observe-ask".into(),
+                    delta: "delta".into(),
+                },
+                "delta",
+            ),
+            (
+                PiAdapterInput::CorrelatedEnd {
+                    app_id: "app:observe".into(),
+                    external_source_event_id: "external:observe-ask".into(),
+                    final_text: "done".into(),
+                    code: None,
+                },
+                "final",
+            ),
+            (
+                PiAdapterInput::CorrelatedEnd {
+                    app_id: "app:observe".into(),
+                    external_source_event_id: "external:observe-ask".into(),
+                    final_text: "[Agent execution failed]".into(),
+                    code: Some("AgentExecutionFailed".into()),
+                },
+                "error",
+            ),
+        ] {
+            route_correlated_pi_input(bridge.clone(), connection_epoch, input)
+                .await
+                .unwrap();
+            let event = ask_rx.recv().await.unwrap();
+            assert!(matches!(
+                (expected, event),
+                ("session", CorrelatedEvent::AgentResponse { code: None, .. })
+                    | ("delta", CorrelatedEvent::StreamingDelta(_))
+                    | ("final", CorrelatedEvent::StreamingEnd { code: None, .. })
+                    | ("error", CorrelatedEvent::StreamingEnd { code: Some(_), .. })
+            ));
+        }
+        assert!(
+            validate_correlated_event(
+                "agent.ask",
+                &CorrelatedEvent::StreamingDelta("x".repeat(65_537))
+            )
+            .is_err()
+        );
+        assert!(
+            validate_correlated_event(
+                "agent.ask",
+                &CorrelatedEvent::StreamingEnd {
+                    final_text: "wrong".into(),
+                    code: Some("AgentExecutionFailed".into()),
+                }
+            )
+            .is_err()
+        );
+
+        let (init_tx, mut init_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut bridge = bridge.lock().await;
+            bridge.active_waiter = Some(ActiveExecutionWaiter {
+                execution_id: "execution:observe-init".into(),
+                authority_source_event_id: "authority:observe-init".into(),
+                external_source_event_id: "external:observe-init".into(),
+                app_id: "app:observe".into(),
+                action: "agent.session.init".into(),
+                execution_epoch: 0,
+                observe: true,
+                pi_connection_epoch: Some(connection_epoch),
+                write_succeeded: true,
+                sender: init_tx,
+            });
+        }
+        route_correlated_pi_input(
+            bridge.clone(),
+            connection_epoch,
+            PiAdapterInput::CorrelatedResponse {
+                app_id: "app:observe".into(),
+                external_source_event_id: "external:observe-init".into(),
+                data: "[Session initialized with app-provided system prompt]".into(),
+                code: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            init_rx.recv().await.unwrap(),
+            CorrelatedEvent::AgentResponse { code: None, .. }
+        ));
+        let (before_generation, before_doc) = {
+            let bridge = bridge.lock().await;
+            (
+                bridge.authority_delivery.store().state().generation,
+                bridge.doc.with_document(|document| {
+                    autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+                }),
+            )
+        };
+        assert!(
+            route_correlated_pi_input(
+                bridge.clone(),
+                connection_epoch,
+                PiAdapterInput::StreamingDelta {
+                    app_id: "app:mismatch".into(),
+                    external_source_event_id: "external:observe-init".into(),
+                    delta: "ignored".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+        bridge.lock().await.active_waiter = None;
+        assert!(
+            route_correlated_pi_input(
+                bridge.clone(),
+                connection_epoch,
+                PiAdapterInput::CorrelatedEnd {
+                    app_id: "app:observe".into(),
+                    external_source_event_id: "external:observe-init".into(),
+                    final_text: "late".into(),
+                    code: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        let bridge = bridge.lock().await;
+        assert_eq!(
+            bridge.authority_delivery.store().state().generation,
+            before_generation
+        );
+        let after_doc = bridge.doc.with_document(|document| {
+            autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+        });
+        assert_eq!(after_doc, before_doc);
+    }
+
+    #[tokio::test]
+    async fn test_enforce_permissions_cannot_dispatch_parked_or_refused_actions() {
+        let source = include_str!("main.rs");
+        let coordinator = source
+            .split_once("fn accept_command(")
+            .expect("the production gate coordinator is not wired")
+            .1
+            .split_once("fn execute_work(")
+            .expect("the coordinator must lead into the execution worker")
+            .0;
+        assert!(coordinator.contains("capability_runtime.plan"));
+        assert!(coordinator.contains("commit_gated_command"));
+        assert!(
+            coordinator.contains("GateDisposition::Park")
+                || coordinator.contains("CommandAdmission::Park")
+        );
+        assert!(
+            coordinator.contains("GateDisposition::Refuse")
+                || coordinator.contains("CommandAdmission::Refuse")
+        );
+
+        // Real ReadOnly and AutoExecutable admissions each create exactly one
+        // durable execution and one executor handoff, without mutating RuntimeDoc
+        // or creating a Pi-agent frame before the selected executor runs.
+        for (source_id, app_id, action, payload, expected_work) in [
+            (
+                "pi:readonly",
+                "runtime",
+                "runtime.get_doc",
+                serde_json::json!({}),
+                "query",
+            ),
+            (
+                "pi:auto",
+                "app:auto",
+                "app.launch",
+                serde_json::json!({"splash_body":"Label{}"}),
+                "effect",
+            ),
+        ] {
+            let (_directory, bridge, mut receiver) = enforce_test_bridge().await;
+            let before_doc = {
+                let bridge = bridge.lock().await;
+                bridge.doc.with_document(|document| {
+                    autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+                })
+            };
+            let admission = {
+                let mut bridge = bridge.lock().await;
+                accept_command(
+                    &mut bridge,
+                    test_command_intent(
+                        source_id,
+                        app_id,
+                        capability::PI_LOOPBACK_PRINCIPAL,
+                        action,
+                        payload,
+                    ),
+                )
+                .unwrap()
+            };
+            assert!(matches!(admission, CommandAdmission::Durable { .. }));
+            {
+                let bridge = bridge.lock().await;
+                let state = bridge.authority_delivery.store().state();
+                assert_eq!(state.execution_book.ledger.len(), 1);
+                assert_eq!(state.execution_book.outbox.len(), 1);
+                assert!(state.parked_bindings.is_empty());
+                assert!(state.pi_outbox.is_empty());
+            }
+            dispatch_admission(bridge.clone(), admission).await;
+            let work = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                (expected_work, work),
+                ("query", execution::ExecutionWork::Query { .. })
+                    | ("effect", execution::ExecutionWork::Effect { .. })
+            ));
+            let after_doc = {
+                let bridge = bridge.lock().await;
+                bridge.doc.with_document(|document| {
+                    autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+                })
+            };
+            assert_eq!(
+                without_authority_projection(after_doc),
+                without_authority_projection(before_doc),
+                "admission is not execution"
+            );
+            assert!(receiver.try_recv().is_err(), "exactly one executor handoff");
+        }
+
+        // Pi interactive, Host agent, and legacy agent confirmations park;
+        // forbidden/unknown actions refuse; malformed/forged commands reject
+        // before authority. None may reach an executor or Pi effect outbox.
+        let cases = [
+            (
+                "pi:park",
+                "app:pi",
+                capability::PI_LOOPBACK_PRINCIPAL,
+                "host.debug.click",
+                serde_json::json!({"params":"{}"}),
+                "park",
+            ),
+            (
+                "host:park",
+                "app:host",
+                "transport:makepad-host:enforce",
+                "agent.ask",
+                serde_json::json!({"message":"hello"}),
+                "park",
+            ),
+            (
+                "legacy:park",
+                "app:legacy",
+                "transport:legacy-runtime-doc",
+                "agent.session.init",
+                serde_json::json!({"system_prompt":"brief"}),
+                "park",
+            ),
+            (
+                "pi:forbidden",
+                "app:pi",
+                capability::PI_LOOPBACK_PRINCIPAL,
+                "fs.write",
+                serde_json::json!({}),
+                "refuse",
+            ),
+            (
+                "host:unknown",
+                "app:host",
+                "transport:makepad-host:enforce",
+                "custom.unknown",
+                serde_json::json!({}),
+                "refuse",
+            ),
+            (
+                "legacy:forbidden",
+                "app:legacy",
+                "transport:legacy-runtime-doc",
+                "process.spawn",
+                serde_json::json!({}),
+                "refuse",
+            ),
+            (
+                "pi:malformed",
+                "app:pi",
+                capability::PI_LOOPBACK_PRINCIPAL,
+                "app.launch",
+                serde_json::json!({}),
+                "reject",
+            ),
+            (
+                "pi:forged",
+                "app:pi",
+                "transport:pi:loopback:forged",
+                "app.clear",
+                serde_json::json!({}),
+                "reject",
+            ),
+        ];
+        for (source_id, app_id, principal, action, payload, expected) in cases {
+            let (_directory, bridge, mut receiver) = enforce_test_bridge().await;
+            let (before_generation, before_doc) = {
+                let bridge = bridge.lock().await;
+                (
+                    bridge.authority_delivery.store().state().generation,
+                    bridge.doc.with_document(|document| {
+                        autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+                    }),
+                )
+            };
+            let admission = {
+                let mut bridge = bridge.lock().await;
+                accept_command(
+                    &mut bridge,
+                    test_command_intent(source_id, app_id, principal, action, payload),
+                )
+                .unwrap()
+            };
+            assert!(match (&admission, expected) {
+                (CommandAdmission::Parked { .. }, "park")
+                | (CommandAdmission::Refused { .. }, "refuse")
+                | (CommandAdmission::Rejected, "reject") => true,
+                _ => false,
+            });
+            {
+                let bridge = bridge.lock().await;
+                let state = bridge.authority_delivery.store().state();
+                assert!(state.execution_book.ledger.is_empty());
+                assert!(state.execution_book.outbox.is_empty());
+                assert!(state.pi_outbox.is_empty());
+                assert_eq!(state.parked_bindings.len(), usize::from(expected == "park"));
+                if expected == "reject" {
+                    assert_eq!(state.generation, before_generation);
+                } else {
+                    assert!(state.generation > before_generation);
+                }
+                let after_doc = bridge.doc.with_document(|document| {
+                    autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+                });
+                assert_eq!(
+                    without_authority_projection(after_doc),
+                    without_authority_projection(before_doc)
+                );
+            }
+            dispatch_admission(bridge.clone(), admission).await;
+            tokio::task::yield_now().await;
+            assert!(
+                receiver.try_recv().is_err(),
+                "blocked case reached executor"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pi_sender_replacement_before_old_failure_has_no_lost_wakeup() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:wakeup", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (bridge, _receiver) = test_bridge(
+            runtime_doc,
+            ingress_doc,
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+        );
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        bridge.lock().await.register_typed_sender(old_tx);
+        let delivery = tokio::spawn(send_legacy_pi_effect(
+            bridge.clone(),
+            "execution:wakeup",
+            "{}".into(),
+        ));
+        let old_completion = match old_rx.recv().await.unwrap() {
+            PiForwardItem::TypedDelivery { completion, .. } => completion,
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let new_epoch = bridge.lock().await.register_typed_sender(new_tx);
+        old_completion
+            .send(Err(TypedWriteError::Socket("old connection closed".into())))
+            .unwrap();
+        let new_completion = match tokio::time::timeout(Duration::from_secs(1), new_rx.recv())
+            .await
+            .expect("replacement must be rechecked without waiting for another notification")
+            .unwrap()
+        {
+            PiForwardItem::TypedDelivery { completion, .. } => completion,
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        new_completion.send(Ok(())).unwrap();
+        assert_eq!(delivery.await.unwrap().unwrap(), new_epoch);
+    }
+
+    #[tokio::test]
+    async fn test_linked_removal_pending_disconnect_reconciles_atomically_and_advances_fifo() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:linked-loss", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        ingress
+            .test_commit_gated_raw(&mut store, typed_raw_item("makepad-host:linked-loss", 1))
+            .unwrap();
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (bridge, mut execution_rx) = test_bridge(
+            runtime_doc,
+            ingress_doc,
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+        );
+        schedule_execution(bridge.clone());
+        let work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (execution_id, binding) = work_identity(&work).unwrap();
+        let execution_epoch = bridge.lock().await.execution_runtime.in_flight().unwrap().1;
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let old_epoch = bridge.lock().await.register_typed_sender(old_tx);
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        bridge.lock().await.active_waiter = Some(ActiveExecutionWaiter {
+            execution_id: execution_id.clone(),
+            authority_source_event_id: binding.source_event_id().into(),
+            external_source_event_id: "makepad-host:linked-loss:1".into(),
+            app_id: binding.scope().app_id.clone(),
+            action: binding.intent().action().into(),
+            execution_epoch,
+            observe: false,
+            pi_connection_epoch: None,
+            write_succeeded: false,
+            sender: event_tx,
+        });
+        let linked = tokio::spawn(send_linked_pi_effect(bridge.clone()));
+        let completion = match old_rx.recv().await.unwrap() {
+            PiForwardItem::TypedDelivery { completion, .. } => completion,
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        bridge
+            .lock()
+            .await
+            .authority_delivery
+            .store_mut()
+            .test_inject_next_prepare_sync_failure();
+        completion.send(Ok(())).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (new_tx, _new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let new_epoch = bridge.lock().await.register_typed_sender(new_tx);
+        assert!(new_epoch > old_epoch);
+        let failure = tokio::time::timeout(Duration::from_secs(1), linked)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        {
+            let mut bridge = bridge.lock().await;
+            assert!(bridge.authority_delivery.in_flight.is_none());
+            assert_eq!(bridge.authority_delivery.store().state().pi_outbox.len(), 1);
+            let completion = execution::ExecutionCompletion {
+                execution_id: execution_id.clone(),
+                epoch: execution_epoch,
+                result: Err(failure),
+            };
+            let BridgeState {
+                execution_runtime,
+                authority_delivery,
+                ..
+            } = &mut *bridge;
+            assert!(
+                execution_runtime
+                    .complete(authority_delivery.store_mut(), completion)
+                    .unwrap()
+            );
+            let state = authority_delivery.store().state();
+            assert!(state.pi_outbox.is_empty());
+            assert!(state.execution_book.outbox.is_empty());
+            assert_eq!(
+                state.execution_book.ledger[0].state,
+                ExecutionState::ReconcileRequired
+            );
+        }
+
+        let next = {
+            let mut bridge = bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:after-linked-loss",
+                    "app:delivery-test",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.clear",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        dispatch_admission(bridge.clone(), next).await;
+        let next_work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .expect("the next FIFO item must dispatch after reconciliation")
+            .unwrap();
+        assert_ne!(work_identity(&next_work).unwrap().0, execution_id);
+    }
+
+    #[tokio::test]
+    async fn test_exit_waits_for_successful_terminal_commit_and_retries_without_reexecution() {
+        let (_directory, bridge, mut scheduled_receiver) = enforce_test_bridge().await;
+        let admission = {
+            let mut bridge = bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:exit-retry",
+                    "harness",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "harness.exit",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        dispatch_admission(bridge.clone(), admission).await;
+        let work = tokio::time::timeout(Duration::from_secs(1), scheduled_receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let mut bridge = bridge.lock().await;
+            assert_eq!(
+                bridge.execution_runtime.in_flight().map(|(id, _)| id),
+                Some(work_identity(&work).unwrap().0.as_str())
+            );
+            bridge
+                .authority_delivery
+                .store_mut()
+                .test_inject_next_prepare_sync_failure();
+        }
+        let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(run_execution_worker(bridge.clone(), worker_rx));
+        worker_tx.send(work).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let exit_before_retry = {
+            let bridge = bridge.lock().await;
+            bridge.doc.with_document(|document| {
+                use autosurgeon::hydrate;
+                let agent: AgentDoc = hydrate(document).unwrap_or_default();
+                agent.should_exit
+            })
+        };
+        assert!(
+            !exit_before_retry,
+            "failed terminal commit must not apply exit"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let exited = {
+                    let bridge = bridge.lock().await;
+                    bridge.doc.with_document(|document| {
+                        use autosurgeon::hydrate;
+                        let agent: AgentDoc = hydrate(document).unwrap_or_default();
+                        agent.should_exit
+                    })
+                };
+                if exited {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("exit applies only after the retried terminal commit succeeds");
+        {
+            let bridge = bridge.lock().await;
+            let state = bridge.authority_delivery.store().state();
+            assert_eq!(state.execution_book.ledger.len(), 1);
+            assert_eq!(
+                state.execution_book.ledger[0].state,
+                ExecutionState::ResultObserved
+            );
+            assert!(state.execution_book.outbox.is_empty());
+        }
+        worker.abort();
     }
 
     #[tokio::test]
@@ -1624,19 +4318,11 @@ mod tests {
             authority_store::AuthorityStore::open(authority_directory.path()).unwrap();
         let mut ingress_runtime = ingress::IngressRuntime::new(principal_id, false);
         ingress_runtime.test_enable_shadow_gating(&mut authority_store);
-        let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
-            doc: runtime_doc,
-            ingress_doc: ingress_doc.clone(),
-            pi_tx: tokio::sync::broadcast::channel(16).0,
-            pending_interaction: Arc::new(AtomicBool::new(false)),
-            ingress_runtime,
-            authority_delivery: {
-                let mut delivery = AuthorityDeliveryRuntime::new(authority_store);
-                delivery.register_sender(typed_tx);
-                delivery
-            },
-            projection_retry_active: false,
-        }));
+        let mut delivery = AuthorityDeliveryRuntime::new(authority_store);
+        delivery.register_sender(typed_tx);
+        let (bridge, execution_receiver) =
+            test_bridge(runtime_doc, ingress_doc.clone(), ingress_runtime, delivery);
+        let worker_task = tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
 
         let loop_task = tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
         let message = tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
@@ -1672,6 +4358,7 @@ mod tests {
             }]
         );
         loop_task.abort();
+        worker_task.abort();
     }
 
     #[tokio::test]
@@ -1855,39 +4542,32 @@ mod tests {
         let write_result = pending.wait().await;
         delivery.store_mut().test_inject_next_prepare_sync_failure();
         assert!(delivery.finish_typed_delivery(write_result).is_err());
-        assert_eq!(delivery.in_flight_delivery_id(), None);
+        assert_eq!(
+            delivery.in_flight_delivery_id(),
+            Some(first_delivery_id.as_str()),
+            "a successful local write remains in-flight while durable removal is retried"
+        );
         assert_eq!(delivery.store().state().pi_outbox.len(), 18);
         assert_eq!(
             delivery.store().state().pi_outbox[0].delivery_id,
             first_delivery_id
         );
 
-        let pending = match delivery.prepare_typed_delivery() {
-            PrepareTypedDelivery::Enqueued(pending) => pending,
-            other => panic!("expected retry after durable removal failure, got {other:?}"),
-        };
-        let completion = match rx.try_recv().unwrap() {
-            PiForwardItem::TypedDelivery {
-                delivery_id,
-                event_id,
-                completion,
-                ..
-            } => {
-                assert_eq!(delivery_id, first_delivery_id);
-                assert_eq!(event_id, first_event_id);
-                completion
-            }
-            PiForwardItem::Legacy(_) => unreachable!(),
-        };
-        completion.send(Ok(())).unwrap();
-        let write_result = pending.wait().await;
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            PrepareTypedDelivery::AlreadyInFlight
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "durable removal retry must not resend a frame that was already written"
+        );
         assert_eq!(
             delivery.store().state().pi_outbox[0].delivery_id,
             first_delivery_id,
             "local WebSocket write success is not removal until the fenced WAL commit"
         );
         assert_eq!(
-            delivery.finish_typed_delivery(write_result).unwrap(),
+            delivery.retry_typed_delivery_removal().unwrap(),
             FinishTypedDelivery::DurablyRemoved
         );
         assert_eq!(delivery.store().state().pi_outbox.len(), 17);
@@ -1990,16 +4670,17 @@ mod tests {
         projection_delivery.register_sender(projection_tx);
         let mut projection_runtime = ingress::IngressRuntime::new(projection_principal_id, false);
         projection_runtime.test_fail_next_projections(1);
-        let projection_bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
-            doc: runtime_doc.clone(),
-            ingress_doc: ingress_doc.clone(),
-            pi_tx: tokio::sync::broadcast::channel(16).0,
-            pending_interaction: Arc::new(AtomicBool::new(false)),
-            ingress_runtime: projection_runtime,
-            authority_delivery: projection_delivery,
-            projection_retry_active: false,
-        }));
-        schedule_typed_outbound(projection_bridge.clone());
+        let (projection_bridge, projection_execution_receiver) = test_bridge(
+            runtime_doc.clone(),
+            ingress_doc.clone(),
+            projection_runtime,
+            projection_delivery,
+        );
+        let _projection_worker = tokio::spawn(run_execution_worker(
+            projection_bridge.clone(),
+            projection_execution_receiver,
+        ));
+        schedule_execution(projection_bridge.clone());
         let completion = match tokio::time::timeout(Duration::from_secs(1), projection_rx.recv())
             .await
             .unwrap()
@@ -2028,7 +4709,7 @@ mod tests {
         }
         let (state_after_removal, wal_after_removal) = {
             let bridge = projection_bridge.lock().await;
-            assert_eq!(bridge.authority_delivery.store().state().generation, 3);
+            assert_eq!(bridge.authority_delivery.store().state().generation, 4);
             assert!(bridge.projection_retry_active);
             (
                 bridge.authority_delivery.store().state().clone(),
@@ -2058,8 +4739,8 @@ mod tests {
                     producer_id: projection_producer_id.into(),
                     through_sequence: 1,
                 }]
-                && head.store_generation == 3
-                && head.head_log_seq == 4
+                && head.store_generation == state_after_removal.generation
+                && head.head_log_seq == state_after_removal.projection.head_log_seq
                 && !projection_bridge.lock().await.projection_retry_active
             {
                 break;
@@ -2487,15 +5168,13 @@ mod tests {
         let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut authority_delivery = AuthorityDeliveryRuntime::new(store);
         authority_delivery.register_sender(typed_tx);
-        let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
-            doc: runtime_doc.clone(),
-            ingress_doc: ingress_doc.clone(),
-            pi_tx: tokio::sync::broadcast::channel(16).0,
-            pending_interaction: Arc::new(AtomicBool::new(false)),
+        let (bridge, execution_receiver) = test_bridge(
+            runtime_doc.clone(),
+            ingress_doc.clone(),
             ingress_runtime,
             authority_delivery,
-            projection_retry_active: false,
-        }));
+        );
+        let worker_task = tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
 
         let loop_task = tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
         let delivery = tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
@@ -2547,10 +5226,12 @@ mod tests {
                 .state()
                 .runtime_events
                 .len(),
-            4
+            5,
+            "the gated partial commit contributes four events and unified execution adds DispatchStarted"
         );
         drop(bridge);
         loop_task.abort();
+        worker_task.abort();
     }
 
     fn assert_agent_legacy_fields_eq(left: &AgentDoc, right: &AgentDoc) {

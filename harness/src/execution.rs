@@ -29,11 +29,22 @@ pub(crate) enum ExecutionWork {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExecutionFailure {
     code: String,
+    reconcile: bool,
 }
 
 impl ExecutionFailure {
     pub(crate) fn new(code: impl Into<String>) -> Self {
-        Self { code: code.into() }
+        Self {
+            code: code.into(),
+            reconcile: false,
+        }
+    }
+
+    pub(crate) fn reconcile(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            reconcile: true,
+        }
     }
 }
 
@@ -79,6 +90,30 @@ pub(crate) struct ExecutionRuntime {
     in_flight: Option<(String, u64)>,
 }
 
+pub(crate) struct PreparedExecution {
+    execution_id: String,
+    epoch: u64,
+    work: ExecutionWork,
+    sender: mpsc::UnboundedSender<ExecutionWork>,
+}
+
+pub(crate) struct ExecutionSendResult {
+    execution_id: String,
+    epoch: u64,
+    sent: bool,
+}
+
+impl PreparedExecution {
+    pub(crate) fn send(self) -> ExecutionSendResult {
+        let sent = self.sender.send(self.work).is_ok();
+        ExecutionSendResult {
+            execution_id: self.execution_id,
+            epoch: self.epoch,
+            sent,
+        }
+    }
+}
+
 impl ExecutionRuntime {
     pub(crate) fn recover(store: &mut AuthorityStore) -> Result<Self, ExecutionRuntimeError> {
         let head = execution_head(store)?;
@@ -86,8 +121,8 @@ impl ExecutionRuntime {
             && head.state == ExecutionState::DispatchStarted
             && head.retry_class == RetryClass::AmbiguousExternalEffect
         {
-            store.commit_execution_transition(
-                &store.fence(),
+            commit_terminal_transition(
+                store,
                 ExecutionTransition::ReconcileRequired {
                     execution_id: head.execution_id,
                     code: "restart-after-ambiguous-dispatch".into(),
@@ -121,8 +156,8 @@ impl ExecutionRuntime {
                 ));
             }
             if head.retry_class == RetryClass::AmbiguousExternalEffect {
-                store.commit_execution_transition(
-                    &store.fence(),
+                commit_terminal_transition(
+                    store,
                     ExecutionTransition::ReconcileRequired {
                         execution_id: head.execution_id,
                         code: "sender-replaced-after-ambiguous-dispatch".into(),
@@ -140,11 +175,22 @@ impl ExecutionRuntime {
         &mut self,
         store: &mut AuthorityStore,
     ) -> Result<(), ExecutionRuntimeError> {
+        if let Some(prepared) = self.prepare(store)? {
+            let result = prepared.send();
+            self.finish_send(result);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        store: &mut AuthorityStore,
+    ) -> Result<Option<PreparedExecution>, ExecutionRuntimeError> {
         if self.in_flight.is_some() || self.sender.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(mut head) = execution_head(store)? else {
-            return Ok(());
+            return Ok(None);
         };
         if head.state == ExecutionState::Requested {
             store.commit_execution_transition(
@@ -163,42 +209,62 @@ impl ExecutionRuntime {
 
         let work = execution_work(head.execution_id.clone(), head.binding)?;
         let epoch = self.connection_epoch;
-        self.in_flight = Some((head.execution_id, epoch));
+        let execution_id = head.execution_id;
+        self.in_flight = Some((execution_id.clone(), epoch));
         let sender = self.sender.as_ref().expect("sender checked above").clone();
         #[cfg(test)]
         store.test_record_execution_enqueue_attempt();
-        if sender.send(work).is_err() {
+        Ok(Some(PreparedExecution {
+            execution_id,
+            epoch,
+            work,
+            sender,
+        }))
+    }
+
+    pub(crate) fn finish_send(&mut self, result: ExecutionSendResult) {
+        if !result.sent
+            && self
+                .in_flight
+                .as_ref()
+                .is_some_and(|(execution_id, epoch)| {
+                    execution_id == &result.execution_id && *epoch == result.epoch
+                })
+        {
             self.in_flight = None;
         }
-        Ok(())
     }
 
     pub(crate) fn complete(
         &mut self,
         store: &mut AuthorityStore,
         completion: ExecutionCompletion,
-    ) -> Result<(), ExecutionRuntimeError> {
+    ) -> Result<bool, ExecutionRuntimeError> {
         if self
             .in_flight
             .as_ref()
             .map(|(execution_id, epoch)| (execution_id.as_str(), *epoch))
             != Some((completion.execution_id.as_str(), completion.epoch))
         {
-            return Ok(());
+            return Ok(false);
         }
         let transition = match completion.result {
             Ok(result_ref) => ExecutionTransition::ResultObserved {
                 execution_id: completion.execution_id,
                 result_ref,
             },
+            Err(failure) if failure.reconcile => ExecutionTransition::ReconcileRequired {
+                execution_id: completion.execution_id,
+                code: failure.code,
+            },
             Err(failure) => ExecutionTransition::Failed {
                 execution_id: completion.execution_id,
                 code: failure.code,
             },
         };
-        store.commit_execution_transition(&store.fence(), transition)?;
+        commit_terminal_transition(store, transition)?;
         self.in_flight = None;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn in_flight(&self) -> Option<(&str, u64)> {
@@ -206,6 +272,29 @@ impl ExecutionRuntime {
             .as_ref()
             .map(|(execution_id, epoch)| (execution_id.as_str(), *epoch))
     }
+}
+
+fn commit_terminal_transition(
+    store: &mut AuthorityStore,
+    transition: ExecutionTransition,
+) -> Result<(), ExecutionRuntimeError> {
+    let execution_id = match &transition {
+        ExecutionTransition::ResultObserved { execution_id, .. }
+        | ExecutionTransition::Failed { execution_id, .. }
+        | ExecutionTransition::ReconcileRequired { execution_id, .. } => execution_id.as_str(),
+        ExecutionTransition::Request { .. } | ExecutionTransition::DispatchStarted { .. } => {
+            return Err(ExecutionRuntimeError::InvalidAuthorityState(
+                "terminal helper received a nonterminal transition",
+            ));
+        }
+    };
+    let linked_delivery = store.linked_pi_delivery_id(execution_id).map(str::to_owned);
+    if let Some(delivery_id) = linked_delivery {
+        store.commit_linked_pi_execution_transition(&store.fence(), &delivery_id, transition)?;
+    } else {
+        store.commit_execution_transition(&store.fence(), transition)?;
+    }
+    Ok(())
 }
 
 struct ExecutionHead {
@@ -249,7 +338,7 @@ fn execution_head(store: &AuthorityStore) -> Result<Option<ExecutionHead>, Execu
     }))
 }
 
-fn execution_work(
+pub(crate) fn execution_work(
     execution_id: String,
     binding: GateBindingSnapshotV1,
 ) -> Result<ExecutionWork, ExecutionRuntimeError> {
@@ -279,7 +368,8 @@ mod tests {
     use std::fs;
 
     use shared::cfp_lite::{
-        ExecutionIntent, ExecutionState, ExecutorKind, GateProfile, Principal, RetryClass,
+        ExecutionIntent, ExecutionState, ExecutionTransition, ExecutorKind, GateProfile, Principal,
+        RetryClass,
     };
 
     use super::{ExecutionCompletion, ExecutionFailure, ExecutionRuntime, ExecutionWork};
@@ -798,6 +888,64 @@ mod tests {
             fs::read(replacement_directory.path().join("authority.wal")).unwrap(),
             replacement_wal,
             "completion from the replaced epoch must have zero durable mutation"
+        );
+
+        let linked_directory = tempfile::tempdir().unwrap();
+        let mut linked_store = AuthorityStore::open(linked_directory.path()).unwrap();
+        let linked_policy = activate_shadow(&mut linked_store);
+        let linked = linked_store
+            .commit_gated_ingress(
+                &linked_store.fence(),
+                Principal {
+                    id: "transport:makepad-host:linked-recovery".into(),
+                },
+                shared::cfp_lite::RawIngressItem {
+                    protocol: "cfp-lite/0.1".into(),
+                    producer_id: "makepad-host:linked-recovery".into(),
+                    producer_sequence: 1,
+                    ingress_id: "makepad-host:linked-recovery:1".into(),
+                    request_id: "makepad-host:linked-recovery:1".into(),
+                    app_id: "app:linked-recovery".into(),
+                    claimed_actor: None,
+                    action: "agent.ask".into(),
+                    payload_json: r#"{"message":"uncertain"}"#.into(),
+                    created_at: "1700000000001".into(),
+                },
+                |accepted| {
+                    Ok(linked_policy
+                        .plan(crate::ingress::command_from_accepted_for_test(accepted))
+                        .unwrap())
+                },
+            )
+            .unwrap();
+        let linked_execution_id = linked.execution_ids[0].clone();
+        linked_store
+            .commit_execution_transition(
+                &linked_store.fence(),
+                ExecutionTransition::DispatchStarted {
+                    execution_id: linked_execution_id.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(linked_store.state().pi_outbox.len(), 1);
+        drop(linked_store);
+
+        let mut linked_store = AuthorityStore::open(linked_directory.path()).unwrap();
+        ExecutionRuntime::recover(&mut linked_store)
+            .expect("linked uncertain Pi delivery must reconcile atomically");
+        assert!(linked_store.state().pi_outbox.is_empty());
+        assert_eq!(
+            ledger_state(&linked_store, &linked_execution_id),
+            ExecutionState::ReconcileRequired
+        );
+        let linked_state = linked_store.state().clone();
+        drop(linked_store);
+        assert_eq!(
+            AuthorityStore::open(linked_directory.path())
+                .unwrap()
+                .state(),
+            &linked_state,
+            "linked removal and reconciliation must replay as one durable frame"
         );
     }
 }

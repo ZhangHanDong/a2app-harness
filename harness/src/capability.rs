@@ -385,6 +385,18 @@ impl CapabilityRuntime {
         })
     }
 
+    pub(crate) fn replan_binding(
+        &self,
+        binding: &GateBindingV1,
+    ) -> Result<GatePlan, CapabilityError> {
+        self.plan(CommandIntent {
+            source_event_id: binding.source_event_id().to_owned(),
+            app_id: binding.scope().app_id.clone(),
+            principal: binding.principal().clone(),
+            intent: binding.intent().clone(),
+        })
+    }
+
     fn validate_command(&self, command: &CommandIntent) -> Result<(), ProtocolError> {
         validate_bounded("source_event_id", &command.source_event_id)?;
         command.intent.validate_integrity()?;
@@ -821,6 +833,48 @@ mod tests {
 
     #[test]
     fn test_builtin_capability_manifest_and_profile_contract() {
+        fn startup_positions(source: &str) -> Option<Vec<usize>> {
+            let background = source.split_once("async fn background_main")?.1;
+            [
+                "AuthorityStore::open_from_env",
+                "CapabilityRuntime::from_env_and_builtin",
+                "activate_policy",
+                "ExecutionRuntime::recover",
+                "Repo::build_tokio",
+                "project_authority_views",
+                "TcpListener::bind",
+                "spawn_config.command().spawn",
+            ]
+            .into_iter()
+            .map(|marker| background.find(marker))
+            .collect()
+        }
+
+        let main_source = include_str!("main.rs");
+        let startup = startup_positions(main_source)
+            .expect("real startup must configure policy/recovery before external visibility");
+        assert!(
+            startup.windows(2).all(|pair| pair[0] < pair[1]),
+            "startup order must be store, capability, activation, recovery, repo, projections, binds, Host"
+        );
+        let synthetic_bad_order = r#"
+            async fn background_main() {
+                AuthorityStore::open_from_env();
+                TcpListener::bind();
+                spawn_config.command().spawn();
+                CapabilityRuntime::from_env_and_builtin();
+                activate_policy();
+                ExecutionRuntime::recover();
+                Repo::build_tokio();
+                project_authority_views();
+            }
+        "#;
+        assert!(
+            startup_positions(synthetic_bad_order)
+                .is_some_and(|positions| !positions.windows(2).all(|pair| pair[0] < pair[1])),
+            "source audit must reject visibility before policy activation/recovery"
+        );
+
         let runtime = CapabilityRuntime::from_parts("shadow", BUILTIN_MANIFEST_JSON)
             .expect("the compiled manifest and default profile must be valid");
         assert_eq!(runtime.profile(), GateProfile::Shadow);
