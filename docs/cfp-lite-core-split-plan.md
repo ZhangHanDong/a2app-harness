@@ -1,6 +1,6 @@
 # CFP-lite Core 切分计划：transport-agnostic 基座库
 
-> 状态：提案
+> 状态：实施完成（S1–S4e；S5 等待 makepad-dev R2 开工）
 >
 > 目标分支：`docs/cfp-crdt-evolution-plan`
 >
@@ -18,6 +18,40 @@
 > - fork `examples/aichat-agent2app/src/main.rs` 已有带单测的闸门纯状态机：
 >   `PermissionLevel`（:1724）、`capability_permission()`（:1784）、
 >   `PendingConfirmation`（:1800）、状态机测试（:3911 起）。
+
+## 0. 实施状态与证据台账（2026-07-14）
+
+S1–S4e 的当前适用范围已经完成；S5 的启动条件尚未触发。下表中的
+终点提交均可从本仓 `docs/cfp-crdt-evolution-plan` 分支历史到达，S2b
+则按 makepad 伴随分支的独立远端身份记录。
+
+| 阶段 | 状态 | agent-spec 合同 | 终点证据 |
+|---|---|---|---|
+| S1 | 完成 | `specs/cfp-lite-core-s1.spec` | `7892f75faecfd1a59dc2b5a121f0a092d0730842` |
+| S2a | 完成 | `specs/cfp-lite-core-s2-gate-review.spec` | `4f798f00c34a3ec1416ae41e549983c226b4cb38` |
+| S2b | 完成（伴随分支） | makepad `specs/cfp-lite-core-s2b-aichat-integration.spec` | `8df0efbb8af452c063a01e75bb08b6d0eda897f2` |
+| S3 | 完成 | `specs/cfp-lite-s3-makepad-fork-notify.spec` | `6c35b050f7e554091d4b396884c917875afa8188` |
+| S4a | 完成 | `specs/cfp-lite-s4a-typed-ingress-kernel.spec` | `d6ad1c3afb51a0cc7d91c65648bbb4539e50ba00` |
+| S4b | 完成 | `specs/cfp-lite-s4b-host-ingress-vertical.spec` | `7e6a43c98f779f363939ef24c5c0eae422f3ead9` |
+| S4c | 完成 | `specs/cfp-lite-s4c-authority-store-runtime-log.spec` | `93832d5b75ee9b2e7e1f65b473f16e1b8283f233` |
+| S4d | 完成 | `specs/cfp-lite-s4d-capability-execution.spec` | `d5e7e2556a123e84a0858b1c724d48a7aec548e8` |
+| S4e | 完成 | `specs/cfp-lite-s4e-persistent-review.spec` | `241c521835b27230ca702f1277512e73c5bfa64d` |
+| S5 | 条件未触发 | 待 makepad-dev R2 开工时另立合同 | `makepad-dev/docs/a2app-realdevice.roadmap.md` 的 R2 仍为待执行路线图 |
+
+**Umbrella S2：完成。** S2a 的 core rev 已推送；S2b 使用同一 rev
+`4f798f00c34a3ec1416ae41e549983c226b4cb38`，删除 aichat 本地治理定义，
+并已发布到以下精确远端身份：
+
+- remote：`git@github.com-makepad:ZhangHanDong/makepad.git`
+- ref：`refs/heads/cfp-lite-core-s2-integration`
+- HEAD：`8df0efbb8af452c063a01e75bb08b6d0eda897f2`
+- 验证：agent-spec strict lifecycle 19/19（18 authored + 1 boundary）、
+  package tests 55/55、独立审查 `Spec PASS / Quality PASS / Push YES`，且
+  远端 SHA 与本地 HEAD 相等。
+
+边界声明：这仍是 CFP-inspired 本地 profile，不是 CFP v0.3 conformance；
+makepad 伴随分支尚未合并，OHOS mobile profile 尚未实现。S5 只有在
+makepad-dev R2 实际开工并建立独立合同后才进入实施。
 
 ## 1. 结论先行
 
