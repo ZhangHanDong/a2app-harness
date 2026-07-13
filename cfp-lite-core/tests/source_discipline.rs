@@ -7,9 +7,9 @@ use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Block, ExprUnsafe, Field, File, ForeignItem, Ident, ImplItem, Item, ItemExternCrate,
-    ItemMacro, ItemMod, ItemUse, Macro, Meta, Path as SynPath, Stmt, Token, TraitItem, UseTree,
-    Variant,
+    Attribute, Block, ExprAsync, ExprClosure, ExprUnsafe, Field, File, ForeignItem, Ident,
+    ImplItem, Item, ItemExternCrate, ItemMacro, ItemMod, ItemUse, Macro, Meta, Path as SynPath,
+    Stmt, Token, TraitItem, UseTree, Variant,
 };
 
 fn ident_text(ident: &Ident) -> String {
@@ -739,6 +739,9 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
             Item::Fn(item) if item.sig.unsafety.is_some() => {
                 self.findings.push("unsafe fn".into());
             }
+            Item::Fn(item) if item.sig.asyncness.is_some() => {
+                self.findings.push("async fn".into());
+            }
             Item::Impl(item) if item.unsafety.is_some() => {
                 self.findings.push("unsafe impl".into());
             }
@@ -781,6 +784,9 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
         if matches!(item, ImplItem::Fn(function) if function.sig.unsafety.is_some()) {
             self.findings.push("unsafe fn".into());
         }
+        if matches!(item, ImplItem::Fn(function) if function.sig.asyncness.is_some()) {
+            self.findings.push("async fn".into());
+        }
         visit::visit_impl_item(self, item);
     }
 
@@ -790,6 +796,9 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
         }
         if matches!(item, TraitItem::Fn(function) if function.sig.unsafety.is_some()) {
             self.findings.push("unsafe fn".into());
+        }
+        if matches!(item, TraitItem::Fn(function) if function.sig.asyncness.is_some()) {
+            self.findings.push("async fn".into());
         }
         visit::visit_trait_item(self, item);
     }
@@ -816,6 +825,22 @@ impl<'ast> Visit<'ast> for SideEffectScanner {
         if !cfg_requires_test(&expression.attrs) {
             self.findings.push("unsafe block".into());
             visit::visit_expr_unsafe(self, expression);
+        }
+    }
+
+    fn visit_expr_async(&mut self, expression: &'ast ExprAsync) {
+        if !cfg_requires_test(&expression.attrs) {
+            self.findings.push("async block".into());
+            visit::visit_expr_async(self, expression);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, expression: &'ast ExprClosure) {
+        if expression.asyncness.is_some() && !cfg_requires_test(&expression.attrs) {
+            self.findings.push("async closure".into());
+        }
+        if !cfg_requires_test(&expression.attrs) {
+            visit::visit_expr_closure(self, expression);
         }
     }
 
@@ -1047,6 +1072,7 @@ fn production_sources() -> Vec<SourceUnit> {
     let expected = [
         "envelope.rs",
         "gate.rs",
+        "ingress.rs",
         "intent.rs",
         "legacy.rs",
         "lib.rs",
@@ -1084,13 +1110,78 @@ fn production_sources() -> Vec<SourceUnit> {
         .collect::<Vec<_>>();
     assert!(
         sources.len() >= expected.len(),
-        "the production scan must include at least the eight known modules"
+        "the production scan must include at least the nine known modules"
     );
     assert!(
         sources.iter().all(|unit| unit.path != canonical_fixture),
         "canonical src/fixtures.rs must be the sole excluded source"
     );
     sources
+}
+
+#[test]
+fn test_ingress_module_preserves_core_purity() {
+    let production = production_sources();
+    assert!(
+        production
+            .iter()
+            .any(|unit| unit.path == Path::new("ingress.rs")),
+        "the production purity set must contain the ingress root"
+    );
+
+    // Scanning every recursively discovered production source is deliberately
+    // conservative: it is a strict superset of all modules reachable from ingress.
+    // This avoids claiming an exact Rust module graph while still failing closed if
+    // ingress gains any forbidden transitive dependency.
+    assert_eq!(
+        scan_source_set(&production),
+        Vec::<String>::new(),
+        "the production superset containing ingress must remain pure and deterministic"
+    );
+
+    let forbidden_oracle = vec![
+        SourceUnit::new("lib.rs", "mod ingress;"),
+        SourceUnit::new(
+            "ingress.rs",
+            r#"
+                mod helper;
+                pub fn plan() { helper::reject(); }
+            "#,
+        ),
+        SourceUnit::new(
+            "ingress/helper.rs",
+            r#"
+                pub async fn reject() {
+                    let _ = std::fs::read("nested-oracle-only");
+                }
+            "#,
+        ),
+    ];
+    assert!(
+        forbidden_oracle
+            .iter()
+            .any(|unit| unit.path == Path::new("ingress/helper.rs")),
+        "the conservative oracle set must include the nested ingress source"
+    );
+    let oracle_findings = scan_source_set(&forbidden_oracle);
+    assert!(
+        oracle_findings
+            .iter()
+            .any(|finding| finding.contains("std::fs::read")),
+        "the conservative ingress superset must reject nested filesystem I/O: {oracle_findings:?}"
+    );
+    assert!(
+        oracle_findings
+            .iter()
+            .any(|finding| finding.contains("async fn")),
+        "the conservative ingress superset must fail closed on nested async syntax: {oracle_findings:?}"
+    );
+    assert!(
+        production
+            .iter()
+            .all(|unit| !unit.source.contains("oracle-only")),
+        "the negative oracle must not be scanned as production"
+    );
 }
 
 #[test]

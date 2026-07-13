@@ -7,6 +7,39 @@ use shared::{
         plan_ingress,
     },
 };
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn ci_workflow_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml")
+}
+
+#[test]
+fn test_s4a_ci_contract_gate_is_present() {
+    let workflow = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
+    let run_commands = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run:"))
+        .map(str::trim)
+        .collect::<BTreeSet<_>>();
+
+    for command in [
+        "agent-spec parse specs/cfp-lite-core-s1.spec",
+        "agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-core-s2-gate-review.spec",
+        "agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec",
+        "agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4a-typed-ingress-kernel.spec",
+        "agent-spec lint specs/cfp-lite-s4a-typed-ingress-kernel.spec --min-score 0.7",
+    ] {
+        assert!(
+            run_commands.contains(command),
+            "CI workflow is missing exact contract command: {command}"
+        );
+    }
+}
 
 #[test]
 fn test_ingress_doc_automerge_round_trip_and_core_conversion() {
