@@ -682,7 +682,7 @@ assert.equal(prepareHarnessMessage(msg, () => "cmd-2").command_id, "cmd-1");
 assert.equal(Object.hasOwn(prepareHarnessMessage({ type: "send_streaming_delta", source_event_id: "src", app_id: "app", delta: "x" }), "command_id"), false);
 ```
 
-Test typed/legacy source propagation, 65536/65537-byte delta, mismatched app/source, final-after-terminal and unknown keys. Test `gate_status`/`execution_status` exact shapes.
+Test typed/legacy source propagation, 65536/65537-byte delta, mismatched app/source, final-after-terminal and unknown keys. Test `gate_status`/`execution_status` exact shapes. Unsupported or payload-invalid typed PiAgent proposals with safe app/source correlation must emit exactly one redacted `PiActionRejected`; malformed correlation emits none.
 
 - [ ] **Step 2: Run Node selectors and confirm RED**
 
@@ -697,7 +697,7 @@ Expected: compile/test failure for missing APIs/types.
 
 Prepare the message inside `sendToHarness` before `JSON.stringify`; do not modify caller objects. Use `crypto.randomUUID()` as the default ID factory; the ID is transport identity only and never an AuthorityStore-generated execution ID.
 
-Extend `typed-ingress.ts` exact-key sets and `NormalizedAutoAction.source`. Pass the source through `dispatchNormalizedAutoAction`; every delta/end/error message generated from a typed action includes `source_event_id`. Legacy auto messages use the Harness source ID rather than inventing authority.
+Extend `typed-ingress.ts` exact-key sets and `NormalizedAutoAction.source`. Pass the source through `dispatchNormalizedAutoAction`; every delta/end/error message generated from a typed action includes `source_event_id`. Legacy auto messages use the Harness source ID rather than inventing authority. Route unsupported typed actions to the bounded refusal callback rather than silently dropping them after Harness has committed `DispatchStarted`.
 
 - [ ] **Step 4: Build and run all Node tests**
 
@@ -871,7 +871,7 @@ Extend `test_builtin_capability_manifest_and_profile_contract` to source-audit t
 
 - [ ] **Step 4: Wire Host and legacy agent paths**
 
-Replace `IngressRuntime::consume_next` production commit with `commit_gated_ingress`. Accepted Host `agent.ask/session.init` only reaches Pi if the effective decision produces execution work. Shadow compatibility must serialize the exact S4b `interaction.proposed` body.
+Replace `IngressRuntime::consume_next` production commit with `commit_gated_ingress`. Accepted Host `agent.ask/session.init` only reaches Pi if the effective decision produces execution work. Shadow compatibility must serialize the exact S4b `interaction.proposed` body. If an accepted core item fails capability validation, append a redacted `InteractionRejected` and ack it in the same candidate, then continue later sorted items; do not return a retryable whole-batch error.
 
 For RuntimeDoc `user_response`, only `ai:ask:` and `ai:init:` become low-trust legacy commands; other app responses remain non-executable notifications. Add a stable source ID from app ID, response version and canonical response hash. In enforce, Park/Refuse sends only bounded `gate_status`, never the legacy user_response to the auto-agent.
 
@@ -883,9 +883,9 @@ For deltas, require `source_event_id`, app match, an execution in DispatchStarte
 
 - [ ] **Step 6: Implement executors and projections**
 
-Move each existing mutation verbatim into its named executor, then add completion. Runtime set/query/launch/clear/response are ReplaySafe. Pi agent delivery and interactive debug are Ambiguous. `harness.exit` commits its terminal control result before setting the exit projection and is never replayed on startup.
+Move each existing mutation verbatim into its named executor, then add completion. Runtime set/query/launch/clear/response are ReplaySafe. Pi agent delivery and interactive debug are Ambiguous. Dispatch by validated executor kind: only RuntimeQuery/InteractiveDebug enter the local debug executor; a compatibility action whose name collides with `host.debug.*` but whose executor is PiAgent must retain the exact typed Pi path. A correlated `PiActionRejected` is accepted only for PiAgent waiters and terminates before RuntimeDoc mutation. `harness.exit` commits its terminal control result before setting the exit projection and is never replayed on startup.
 
-After every authority commit, best-effort project AuthorityHead, durable ack and GateExecutionView; projection errors schedule retry and never alter store state.
+After every authority commit, best-effort project AuthorityHead, durable ack and GateExecutionView; projection errors schedule retry and never alter store state. Broadcast gate/execution status only from newly committed RuntimeEvents and locate the new suffix with ordered-log `partition_point`. On Pi registration, subscribe and build the latest-64 current-state snapshot under the same bridge lock, enqueue it after welcome, and reject connection-epoch exhaustion before replacing the sender.
 
 - [ ] **Step 7: Run focused production regressions**
 
@@ -930,7 +930,7 @@ git commit -m "feat(harness): enforce capability execution pipeline"
 Do not add a tokio test or spawn helper. Within `smoke_json_ws_launch_clear_debug_streaming`, keep the existing S4c crash/recovery phase and add sequential phases using the same temporary AuthorityStore:
 
 1. Start Harness with default shadow and `after_effect_before_result` targeted at ReplaySafe `app.clear`; observe the RuntimeDoc effect, require SIGABRT, restart, and require the same execution ID to reach one ResultObserved.
-2. Start Harness with the failpoint targeted at shadow `agent.ask`; connect a Pi socket, inject stable Host typed ingress, receive the one exact Pi frame, require SIGABRT, restart, and require ReconcileRequired with no second Pi frame.
+2. Start Harness with the failpoint targeted at shadow `agent.ask`; connect a Pi socket, inject stable Host typed ingress, receive the one exact Pi frame, require SIGABRT, restart, and require ReconcileRequired with no second Pi frame. Reconnect Pi and require an exact `execution_status` snapshot whose stable IDs/state and redacted code match the AuthorityStore-derived RuntimeDoc view.
 3. Parse framed WAL and assert one ExecutionRequested per source, continuous log sequence, exact dispatch/result/reconcile counts and profile/manifest bindings.
 4. Continue all existing launch/clear/debug/streaming and S4c ingress replay assertions.
 

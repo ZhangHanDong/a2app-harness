@@ -857,6 +857,63 @@ mod tests {
     }
 
     #[test]
+    fn test_capability_invalid_host_item_is_durably_rejected_without_poisoning_stream() {
+        let principal = "transport:makepad-host:capability-rejection";
+        let producer = "makepad-host:capability-rejection";
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let capability = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: capability.profile(),
+                    manifest_hash: capability.manifest_hash().to_owned(),
+                },
+                |_| unreachable!("initial policy activation has no parked bindings"),
+            )
+            .unwrap();
+        let mut runtime = IngressRuntime::with_capability(principal, false, capability);
+
+        let mut invalid = wire_item(producer, 1);
+        invalid.payload_json = "{}".into();
+        let mut valid = wire_item(producer, 2);
+        valid.action = "agent.session.init".into();
+        valid.payload_json = r#"{"system_prompt":"continue safely"}"#.into();
+        let outcomes = runtime
+            .process_snapshot(&mut store, vec![valid, invalid])
+            .expect("capability refusal must not poison later sorted ingress");
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            store.state().ack_cursors[principal][producer],
+            2,
+            "the rejected capability item and later valid item are atomically acknowledged"
+        );
+        let rejected = store
+            .state()
+            .runtime_events
+            .iter()
+            .find_map(|event| match &event.body {
+                shared::cfp_lite::RuntimeEventBodyV2::InteractionRejected(fact) => Some(fact),
+                _ => None,
+            })
+            .expect("capability-invalid accepted ingress needs a durable redacted rejection");
+        assert_eq!(
+            rejected.code,
+            shared::cfp_lite::ProtocolErrorCode::InvalidField
+        );
+        assert_eq!(rejected.field.as_deref(), Some("payload"));
+        assert_eq!(rejected.action.as_deref(), Some("agent.ask"));
+        assert_eq!(store.state().execution_book.ledger.len(), 0);
+        assert_eq!(store.state().execution_book.outbox.len(), 0);
+        assert_eq!(store.state().parked_bindings.len(), 1);
+        assert_eq!(store.state().projection.requests["app:chat"].len(), 2);
+        let encoded = serde_json::to_string(&store.state().runtime_events).unwrap();
+        assert!(!encoded.contains("payload_json"));
+    }
+
+    #[test]
     fn test_partial_ingress_projection_failure_precedes_process_error() {
         let principal_id = "transport:makepad-host:partial-projection";
         let producer_id = "makepad-host:partial-projection";
@@ -1033,7 +1090,7 @@ mod tests {
 
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         drop(closed_rx);
-        delivery.register_sender(closed_tx);
+        delivery.register_sender(closed_tx).unwrap();
         assert!(matches!(
             delivery.prepare_typed_delivery(),
             crate::PrepareTypedDelivery::ClosedSender
@@ -1041,7 +1098,7 @@ mod tests {
         assert_eq!(delivery.store().state().pi_outbox.len(), 18);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        delivery.register_sender(tx);
+        delivery.register_sender(tx).unwrap();
         for index in 0..18 {
             let pending = match delivery.prepare_typed_delivery() {
                 crate::PrepareTypedDelivery::Enqueued(pending) => pending,

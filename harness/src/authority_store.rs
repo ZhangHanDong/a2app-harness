@@ -14,9 +14,9 @@ use shared::cfp_lite::{
     AcceptedIngress, EffectiveDecision, ExecutionBook, ExecutionBookSnapshotV1, ExecutionOutcome,
     ExecutionTransition, ExecutorKind, GateBindingSnapshotV1, GateBindingV1, GateProfile,
     IngressOutcome, IngressState, IngressStateSnapshotV1, IngressTerminalFact, Principal,
-    ProtocolError, RUNTIME_REDUCER_VERSION, RawIngressItem, RuntimeEvent, RuntimeEventBodyV2,
-    RuntimeProjection, RuntimeProjectionSnapshotV2, canonical_json, plan_ingress,
-    stable_execution_id,
+    ProtocolError, ProtocolErrorCode, RUNTIME_REDUCER_VERSION, RawIngressItem, RejectedIngressFact,
+    RuntimeEvent, RuntimeEventBodyV2, RuntimeProjection, RuntimeProjectionSnapshotV2,
+    canonical_json, plan_ingress, stable_execution_id,
 };
 use uuid::Uuid;
 
@@ -632,17 +632,24 @@ impl AuthorityStore {
             });
         }
 
+        enum PlannedAccepted {
+            Gate(GatePlan),
+            Reject {
+                code: ProtocolErrorCode,
+                field: Option<String>,
+            },
+        }
+
         let mut planned = Vec::new();
         for fact in &transition.terminal_facts {
             if let IngressTerminalFact::Accepted(accepted) = fact {
                 let gate_plan = plan(accepted)?;
-                if matches!(gate_plan, GatePlan::RejectBeforeAuthority { .. }) {
-                    return Err(invalid_candidate(
-                        "gate.plan",
-                        "gate rejected command before authority",
-                    ));
-                }
-                planned.push(gate_plan);
+                planned.push(match gate_plan {
+                    GatePlan::RejectBeforeAuthority { code, field } => {
+                        PlannedAccepted::Reject { code, field }
+                    }
+                    gate_plan => PlannedAccepted::Gate(gate_plan),
+                });
             }
         }
 
@@ -683,6 +690,33 @@ impl AuthorityStore {
                     appended_events.push(event);
                 }
                 IngressTerminalFact::Accepted(accepted) => {
+                    let gate_plan = accepted_plans.next().expect("accepted plan count matches");
+                    let gate_plan = match gate_plan {
+                        PlannedAccepted::Gate(gate_plan) => gate_plan,
+                        PlannedAccepted::Reject { code, field } => {
+                            let rejected = capability_rejection_fact(
+                                &candidate.ingress_state_after,
+                                accepted,
+                                code,
+                                field,
+                            )?;
+                            let event = RuntimeEvent::interaction_rejected(
+                                next_log_seq(last_log_seq)?,
+                                &rejected,
+                                parent_event_id.clone(),
+                            )
+                            .map_err(|_| {
+                                invalid_candidate(
+                                    "runtime.interaction_rejected",
+                                    "invalid capability rejection event",
+                                )
+                            })?;
+                            last_log_seq = event.log_seq;
+                            parent_event_id = Some(event.event_id.clone());
+                            appended_events.push(event);
+                            continue;
+                        }
+                    };
                     let interaction = RuntimeEvent::interaction_proposed(
                         next_log_seq(last_log_seq)?,
                         accepted,
@@ -698,7 +732,6 @@ impl AuthorityStore {
                     parent_event_id = Some(interaction.event_id.clone());
                     appended_events.push(interaction.clone());
 
-                    let gate_plan = accepted_plans.next().expect("accepted plan count matches");
                     let (binding, disposition) = persisted_gate_plan(gate_plan)?;
                     validate_ingress_binding(accepted, &binding)?;
                     let execution_id = append_initial_gate(
@@ -1689,6 +1722,59 @@ fn validate_ingress_binding(
     Ok(())
 }
 
+fn capability_rejection_fact(
+    ingress: &IngressStateSnapshotV1,
+    accepted: &AcceptedIngress,
+    code: ProtocolErrorCode,
+    field: Option<String>,
+) -> Result<RejectedIngressFact, AuthorityStoreError> {
+    if code != ProtocolErrorCode::InvalidField {
+        return Err(invalid_candidate(
+            "gate.plan.code",
+            "capability rejection must use a redacted invalid-field fact",
+        ));
+    }
+    let field = match field.as_deref() {
+        Some("payload") | Some("intent_hash") => "payload",
+        Some("scope.app_id") => "app_id",
+        Some("principal.id") | Some("source_event_id") => "action",
+        _ => {
+            return Err(invalid_candidate(
+                "gate.plan.field",
+                "capability rejection field cannot be safely persisted",
+            ));
+        }
+    };
+    let item = accepted.item();
+    let fingerprint = ingress
+        .ingress_ids
+        .get(item.ingress_id())
+        .filter(|binding| {
+            binding.stream_key == *accepted.stream_key()
+                && binding.producer_sequence == item.producer_sequence()
+        })
+        .map(|binding| binding.fingerprint.clone())
+        .ok_or_else(|| {
+            invalid_candidate(
+                "ingress.fingerprint",
+                "capability rejection is missing its accepted ingress fingerprint",
+            )
+        })?;
+
+    Ok(RejectedIngressFact {
+        stream_key: accepted.stream_key().clone(),
+        producer_sequence: item.producer_sequence(),
+        ingress_id: item.ingress_id().to_owned(),
+        fingerprint,
+        request_id: Some(item.request_id().to_owned()),
+        app_id: (field != "app_id").then(|| item.app_id().to_owned()),
+        action: (field != "action").then(|| item.action().to_owned()),
+        created_at: Some(item.created_at().to_owned()),
+        code,
+        field: Some(field.to_owned()),
+    })
+}
+
 fn validate_regated_binding(
     previous: &GateBindingV1,
     replacement: &GateBindingV1,
@@ -1733,9 +1819,10 @@ fn append_capability_event(
     parent_event_id: &mut Option<String>,
     binding: &GateBindingV1,
 ) -> Result<(), AuthorityStoreError> {
+    let parent = parent_event_id.as_deref().unwrap_or("authority-root");
     let event_id = derived_event_id(
         "capability",
-        &[binding.source_event_id(), binding.manifest_hash()],
+        &[binding.source_event_id(), binding.manifest_hash(), parent],
     );
     let event = RuntimeEvent::capability_evaluated(
         next_log_seq(*last_log_seq)?,
@@ -3938,6 +4025,81 @@ mod tests {
             AuthorityStore::open(directory.path()).unwrap().state(),
             &state_at_enforce
         );
+    }
+
+    #[test]
+    fn test_manifest_rollback_regate_uses_unique_capability_fact_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let runtime = CapabilityRuntime::from_parts("enforce", BUILTIN_MANIFEST_JSON).unwrap();
+        let manifest_a = runtime.manifest_hash().to_owned();
+        store
+            .activate_policy(
+                &store.fence(),
+                PolicyActivation {
+                    profile: GateProfile::Enforce,
+                    manifest_hash: manifest_a.clone(),
+                },
+                |_| unreachable!("initial activation has no parked binding"),
+            )
+            .unwrap();
+        let parked = command(
+            "park-rollback",
+            "agent.ask",
+            serde_json::json!({"message":"rollback"}),
+            "app:rollback",
+            "transport:makepad-host:rollback",
+        );
+        store
+            .commit_gated_command(
+                &store.fence(),
+                parked.clone(),
+                runtime.plan(parked).unwrap(),
+            )
+            .unwrap();
+
+        let manifest_b = "d".repeat(64);
+        for manifest_hash in [&manifest_b, &manifest_a] {
+            store
+                .activate_policy(
+                    &store.fence(),
+                    PolicyActivation {
+                        profile: GateProfile::Enforce,
+                        manifest_hash: manifest_hash.clone(),
+                    },
+                    |previous| Ok(regated_plan(previous, manifest_hash, GateDisposition::Park)),
+                )
+                .unwrap();
+        }
+
+        let capability_events = store
+            .state()
+            .runtime_events
+            .iter()
+            .filter(|event| event.event_type == "capability.evaluated")
+            .collect::<Vec<_>>();
+        assert_eq!(capability_events.len(), 3);
+        assert_eq!(
+            capability_events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3,
+            "A→B→A re-gates are distinct authoritative facts"
+        );
+        for adjacent in capability_events.windows(2) {
+            assert_eq!(
+                adjacent[1].parent_event_id.as_deref(),
+                Some(adjacent[0].event_id.as_str()),
+                "each re-gate fact must extend the preceding authority fact"
+            );
+        }
+        assert_eq!(
+            store.state().projection.gates["park-rollback"].manifest_hash,
+            manifest_a
+        );
+        assert_eq!(store.state().parked_bindings.len(), 1);
     }
 
     #[test]

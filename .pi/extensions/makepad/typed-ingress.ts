@@ -271,9 +271,28 @@ export function normalizeHarnessAutoAction(value: unknown): AutoActionNormalizat
 export function routeHarnessAutoAction(
   value: unknown,
   callback: (action: NormalizedAutoAction) => void,
+  refusalCallback?: (response: Record<string, unknown>) => void,
 ): AutoActionNormalization {
   const normalized = normalizeHarnessAutoAction(value);
-  if (normalized.ok) callback(normalized.value);
+  if (normalized.ok) {
+    callback(normalized.value);
+  } else if (
+    refusalCallback !== undefined &&
+    isRecord(value) &&
+    value.type === "interaction.proposed" &&
+    (normalized.error.code === "UnsupportedAction" ||
+      normalized.error.code === "InvalidPayload") &&
+    isNonemptyString(value.app_id) &&
+    isNonemptyString(value.event_id)
+  ) {
+    refusalCallback({
+      type: "send_pi_response",
+      app_id: value.app_id,
+      source_event_id: value.event_id,
+      data: "[Pi action rejected]",
+      code: "PiActionRejected",
+    });
+  }
   return normalized;
 }
 

@@ -641,14 +641,29 @@ async fn run_ambiguous_agent_crash_cycle(
         .connect_tungstenite(restarted_socket, ConnDirection::Outgoing)
         .map_err(|error| format!("attach ambiguous restart to samod repo: {error:?}"))?;
     let restarted_runtime = wait_for_doc_handle(&restarted_repo, restarted_runtime_id).await?;
-    wait_for_doc_state(&restarted_runtime, "Ambiguous ReconcileRequired", |agent| {
-        agent.gate_execution_views.iter().any(|view| {
-            view.execution_id.as_deref() == Some(execution_id.as_str())
-                && view.action == "agent.ask"
-                && view.state == "reconcile_required"
+    let reconciled =
+        wait_for_doc_state(&restarted_runtime, "Ambiguous ReconcileRequired", |agent| {
+            agent.gate_execution_views.iter().any(|view| {
+                view.execution_id.as_deref() == Some(execution_id.as_str())
+                    && view.action == "agent.ask"
+                    && view.state == "reconcile_required"
+            })
         })
-    })
-    .await?;
+        .await?;
+    let reconcile_code = reconciled
+        .gate_execution_views
+        .iter()
+        .find(|view| view.execution_id.as_deref() == Some(execution_id.as_str()))
+        .and_then(|view| view.code.clone())
+        .ok_or_else(|| "Ambiguous ReconcileRequired projection is missing its code".to_owned())?;
+    if !reconcile_code
+        .strip_prefix("error:")
+        .is_some_and(is_lower_hex_hash)
+    {
+        return Err(format!(
+            "Ambiguous ReconcileRequired code is not redacted: {reconcile_code}"
+        ));
+    }
     let mut restarted_json = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
     wait_for_ws_json(
         &mut restarted_json,
@@ -656,6 +671,28 @@ async fn run_ambiguous_agent_crash_cycle(
         |message| message == &json!({"type":"welcome"}),
     )
     .await?;
+    let reconcile_status = wait_for_ws_json(
+        &mut restarted_json,
+        "ambiguous restart execution status snapshot",
+        |message| {
+            message.get("type").and_then(Value::as_str) == Some("execution_status")
+                && message.get("execution_id").and_then(Value::as_str)
+                    == Some(execution_id.as_str())
+        },
+    )
+    .await?;
+    let expected_reconcile_status = json!({
+        "type":"execution_status",
+        "source_event_id":authority_source_event_id,
+        "execution_id":execution_id,
+        "state":"reconcile_required",
+        "code":reconcile_code,
+    });
+    if reconcile_status != expected_reconcile_status {
+        return Err(format!(
+            "ambiguous restart status mismatch\nexpected: {expected_reconcile_status}\nactual:   {reconcile_status}"
+        ));
+    }
     assert_no_ws_json_matching(
         &mut restarted_json,
         "ambiguous Pi resend after restart",

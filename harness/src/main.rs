@@ -446,7 +446,13 @@ fn gate_execution_views_from_projection(
                 manifest_hash: gate.manifest_hash.clone(),
                 retry_class: execution
                     .map(|execution| retry_class_name(execution.retry_class).into()),
-                code: execution.and_then(|execution| execution.code.clone()),
+                code: execution.and_then(|execution| execution.code.clone()).or_else(|| {
+                    match gate.effective_decision {
+                        EffectiveDecision::Park => Some("confirmation_required".into()),
+                        EffectiveDecision::Refuse => Some("action_refused".into()),
+                        _ => None,
+                    }
+                }),
                 result_ref: execution.and_then(|execution| execution.result_ref.clone()),
             })
         })
@@ -999,6 +1005,7 @@ struct ActiveExecutionWaiter {
     action: String,
     execution_epoch: u64,
     observe: bool,
+    allow_pi_refusal: bool,
     pi_connection_epoch: Option<u64>,
     write_succeeded: bool,
     sender: tokio::sync::mpsc::UnboundedSender<CorrelatedEvent>,
@@ -1143,13 +1150,19 @@ impl AuthorityDeliveryRuntime {
     fn register_sender(
         &mut self,
         sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
-    ) -> u64 {
-        self.next_connection_epoch = self.next_connection_epoch.wrapping_add(1).max(1);
+    ) -> Result<u64, RuntimeError> {
+        let next_connection_epoch =
+            self.next_connection_epoch
+                .checked_add(1)
+                .ok_or(RuntimeError::InvalidCommand(
+                    "Pi connection epoch exhausted",
+                ))?;
+        self.next_connection_epoch = next_connection_epoch;
         self.typed_sender = Some(RegisteredTypedSender {
             connection_epoch: self.next_connection_epoch,
             sender,
         });
-        self.next_connection_epoch
+        Ok(self.next_connection_epoch)
     }
 
     fn unregister_sender(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
@@ -1394,6 +1407,111 @@ fn send_gate_status(
     }
 }
 
+fn broadcast_authority_events_since(bridge: &BridgeState, after_log_seq: u64) {
+    use shared::cfp_lite::RuntimeEventBodyV2;
+
+    let runtime_events = &bridge.authority_delivery.store().state().runtime_events;
+    let first_new = runtime_events.partition_point(|event| event.log_seq <= after_log_seq);
+    for event in &runtime_events[first_new..] {
+        let message = match &event.body {
+            RuntimeEventBodyV2::InteractionRejected(fact) => Some(HarnessToPiMsg::GateStatus {
+                source_event_id: event.event_id.clone(),
+                execution_id: None,
+                action: fact
+                    .action
+                    .clone()
+                    .unwrap_or_else(|| "redacted.invalid".into()),
+                decision: "refuse".into(),
+                code: Some("invalid_command".into()),
+            }),
+            RuntimeEventBodyV2::CapabilityEvaluated(fact) => {
+                let code = match fact.effective_decision {
+                    shared::cfp_lite::EffectiveDecision::Park => {
+                        Some("confirmation_required".into())
+                    }
+                    shared::cfp_lite::EffectiveDecision::Refuse => Some("action_refused".into()),
+                    _ => None,
+                };
+                Some(HarnessToPiMsg::GateStatus {
+                    source_event_id: fact.source_event_id.clone(),
+                    execution_id: bridge
+                        .authority_delivery
+                        .store()
+                        .state()
+                        .source_execution_index
+                        .get(&fact.source_event_id)
+                        .cloned(),
+                    action: fact.action.clone(),
+                    decision: decision_name(fact.effective_decision).into(),
+                    code,
+                })
+            }
+            RuntimeEventBodyV2::ExecutionRequested(fact)
+            | RuntimeEventBodyV2::ExecutionDispatchStarted(fact) => {
+                Some(HarnessToPiMsg::ExecutionStatus {
+                    source_event_id: fact.source_event_id.clone(),
+                    execution_id: fact.execution_id.clone(),
+                    state: execution_state_name(fact.state).into(),
+                    code: None,
+                })
+            }
+            RuntimeEventBodyV2::ExecutionResultObserved(fact)
+            | RuntimeEventBodyV2::ExecutionFailed(fact)
+            | RuntimeEventBodyV2::ExecutionReconcileRequired(fact) => {
+                Some(HarnessToPiMsg::ExecutionStatus {
+                    source_event_id: fact.source_event_id.clone(),
+                    execution_id: fact.execution_id.clone(),
+                    state: execution_state_name(fact.state).into(),
+                    code: fact.code.clone(),
+                })
+            }
+            RuntimeEventBodyV2::InteractionProposed(_) | RuntimeEventBodyV2::CommandReceived(_) => {
+                None
+            }
+        };
+        if let Some(message) = message
+            && let Ok(json) = serde_json::to_string(&message)
+        {
+            let _ = bridge.pi_tx.send(json);
+        }
+    }
+}
+
+fn current_authority_status_messages(
+    bridge: &BridgeState,
+) -> Result<Vec<HarnessToPiMsg>, AuthorityProjectionError> {
+    let views = gate_execution_views_from_projection(
+        &bridge.authority_delivery.store().state().projection,
+    )?;
+    let mut messages = Vec::with_capacity(views.len() * 2);
+    for view in views {
+        let gate_code = match view.effective_decision.as_str() {
+            "park" => Some("confirmation_required".into()),
+            "refuse" => Some("action_refused".into()),
+            _ => None,
+        };
+        messages.push(HarnessToPiMsg::GateStatus {
+            source_event_id: view.source_event_id.clone(),
+            execution_id: view.execution_id.clone(),
+            action: view.action,
+            decision: view.effective_decision,
+            code: gate_code,
+        });
+        if let Some(execution_id) = view.execution_id {
+            let code = matches!(view.state.as_str(), "failed" | "reconcile_required")
+                .then_some(view.code)
+                .flatten();
+            messages.push(HarnessToPiMsg::ExecutionStatus {
+                source_event_id: view.source_event_id,
+                execution_id,
+                state: view.state,
+                code,
+            });
+        }
+    }
+    Ok(messages)
+}
+
 fn accept_command(
     bridge: &mut BridgeState,
     command: capability::CommandIntent,
@@ -1430,29 +1548,33 @@ fn accept_command(
                 binding: binding.clone(),
                 disposition,
             };
+            let before_log_seq = bridge
+                .authority_delivery
+                .store()
+                .state()
+                .projection
+                .head_log_seq;
             let fence = bridge.authority_delivery.store().fence();
             let execution_id = bridge.authority_delivery.store_mut().commit_gated_command(
                 &fence,
                 command,
                 persisted_plan,
             )?;
+            broadcast_authority_events_since(bridge, before_log_seq);
             let projection_failed = !project_authority_views(bridge);
             match disposition {
                 capability::GateDisposition::Query
                 | capability::GateDisposition::Dispatch
                 | capability::GateDisposition::DispatchCompatibility => {
-                    send_gate_status(bridge, &binding, Some(execution_id.clone()), None);
                     Ok(CommandAdmission::Durable {
                         execution_id,
                         projection_failed,
                     })
                 }
                 capability::GateDisposition::Park => {
-                    send_gate_status(bridge, &binding, None, Some("confirmation_required"));
                     Ok(CommandAdmission::Parked { projection_failed })
                 }
                 capability::GateDisposition::Refuse => {
-                    send_gate_status(bridge, &binding, None, Some("action_refused"));
                     Ok(CommandAdmission::Refused { projection_failed })
                 }
             }
@@ -2051,6 +2173,7 @@ async fn execute_debug(
             action: binding.intent().action().to_owned(),
             execution_epoch,
             observe,
+            allow_pi_refusal: false,
             pi_connection_epoch: None,
             write_succeeded: false,
             sender: event_tx,
@@ -2354,6 +2477,7 @@ async fn execute_pi_agent_delivery(
             action: action.clone(),
             execution_epoch,
             observe,
+            allow_pi_refusal: true,
             pi_connection_epoch: None,
             write_succeeded: false,
             sender: event_tx,
@@ -2402,6 +2526,9 @@ async fn execute_pi_agent_delivery(
     let result = loop {
         match event_rx.recv().await {
             Some(CorrelatedEvent::AgentResponse { data, code }) => {
+                if data == "[Pi action rejected]" && code.as_deref() == Some("PiActionRejected") {
+                    break Err(execution::ExecutionFailure::new("PiActionRejected"));
+                }
                 if let Err(error) = execute_pi_response(&document, &app_id, &data) {
                     break Err(error);
                 }
@@ -2507,7 +2634,13 @@ async fn execute_work(
             Err(error) => Err(error),
         },
         "harness.exit" => execute_exit(&document, &binding, false),
-        action if action.starts_with("host.debug.") => {
+        action
+            if action.starts_with("host.debug.")
+                && matches!(
+                    binding.executor_kind(),
+                    Some(ExecutorKind::InteractiveDebug | ExecutorKind::RuntimeQuery)
+                ) =>
+        {
             execute_debug(
                 bridge.clone(),
                 &execution_id,
@@ -2534,6 +2667,12 @@ fn schedule_execution(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
     tokio::spawn(async move {
         let (prepared, projection_failed) = {
             let mut bridge = bridge.lock().await;
+            let before_log_seq = bridge
+                .authority_delivery
+                .store()
+                .state()
+                .projection
+                .head_log_seq;
             let BridgeState {
                 execution_runtime,
                 authority_delivery,
@@ -2542,6 +2681,7 @@ fn schedule_execution(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
             let prepared = execution_runtime.prepare(authority_delivery.store_mut());
             match prepared {
                 Ok(Some(prepared)) => {
+                    broadcast_authority_events_since(&bridge, before_log_seq);
                     let projection_failed = !project_authority_views(&mut bridge);
                     (Some(prepared), projection_failed)
                 }
@@ -2580,19 +2720,30 @@ async fn run_execution_worker(
             (execution_succeeded, false)
         } else {
             loop {
-                let committed = {
+                let (committed, before_log_seq) = {
                     let mut bridge = bridge.lock().await;
+                    let before_log_seq = bridge
+                        .authority_delivery
+                        .store()
+                        .state()
+                        .projection
+                        .head_log_seq;
                     let BridgeState {
                         execution_runtime,
                         authority_delivery,
                         ..
                     } = &mut *bridge;
-                    execution_runtime.complete(authority_delivery.store_mut(), completion.clone())
+                    (
+                        execution_runtime
+                            .complete(authority_delivery.store_mut(), completion.clone()),
+                        before_log_seq,
+                    )
                 };
                 match committed {
                     Ok(committed) => {
                         let projection_failed = if committed {
                             let mut bridge = bridge.lock().await;
+                            broadcast_authority_events_since(&bridge, before_log_seq);
                             !project_authority_views(&mut bridge)
                         } else {
                             false
@@ -2714,12 +2865,12 @@ impl BridgeState {
     fn register_typed_sender(
         &mut self,
         sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
-    ) -> u64 {
-        let epoch = self.authority_delivery.register_sender(sender);
+    ) -> Result<u64, RuntimeError> {
+        let epoch = self.authority_delivery.register_sender(sender)?;
         // One active execution owns Pi delivery; notify_one retains a permit
         // when registration races just before the waiter is installed.
         self.pi_sender_notify.notify_one();
-        epoch
+        Ok(epoch)
     }
 
     fn unregister_typed_sender(
@@ -2744,6 +2895,12 @@ async fn run_ingress_change_loop(
         let mut admissions = Vec::new();
         {
             let mut bridge = bridge.lock().await;
+            let before_log_seq = bridge
+                .authority_delivery
+                .store()
+                .state()
+                .projection
+                .head_log_seq;
             let BridgeState {
                 ingress_runtime,
                 authority_delivery,
@@ -2756,6 +2913,7 @@ async fn run_ingress_change_loop(
                     "[harness] ingress change rejected after preserving durable partial progress: {error}"
                 );
             }
+            broadcast_authority_events_since(&bridge, before_log_seq);
             let observe_commands = bridge.ingress_runtime.take_observe_commands();
             for observed in observe_commands {
                 match accept_command(&mut bridge, observed.command) {
@@ -2860,7 +3018,7 @@ async fn route_correlated_pi_input(
                     return Err(RuntimeError::InvalidCommand("Pi connection epoch mismatch"));
                 }
             }
-            validate_correlated_event(&waiter.action, &event)?;
+            validate_correlated_event(&waiter.action, &event, waiter.allow_pi_refusal)?;
             (
                 waiter.observe,
                 waiter.authority_source_event_id.clone(),
@@ -2900,8 +3058,21 @@ async fn route_correlated_pi_input(
         .map_err(|_| RuntimeError::InvalidCommand("correlation waiter closed"))
 }
 
-fn validate_correlated_event(action: &str, event: &CorrelatedEvent) -> Result<(), RuntimeError> {
+fn validate_correlated_event(
+    action: &str,
+    event: &CorrelatedEvent,
+    allow_pi_refusal: bool,
+) -> Result<(), RuntimeError> {
     const MAX_FINAL_BYTES: usize = 1_048_576;
+    if allow_pi_refusal
+        && matches!(
+            event,
+            CorrelatedEvent::AgentResponse { data, code }
+                if data == "[Pi action rejected]" && code.as_deref() == Some("PiActionRejected")
+        )
+    {
+        return Ok(());
+    }
     match (action, event) {
         ("agent.ask", CorrelatedEvent::StreamingDelta(delta)) if delta.len() <= 65_536 => Ok(()),
         ("agent.ask", CorrelatedEvent::AgentResponse { data, code })
@@ -3029,7 +3200,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     send_to_pi(HarnessToPiMsg::Welcome);
     eprintln!("[harness] pi connected");
 
-    let (connection_epoch, replaced_waiter) = {
+    let registration = {
         let mut bridge = bridge.lock().await;
         let old_epoch = bridge
             .authority_delivery
@@ -3039,15 +3210,36 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
             (waiter.write_succeeded && waiter.pi_connection_epoch == old_epoch)
                 .then(|| waiter.sender.clone())
         });
-        let connection_epoch = bridge.register_typed_sender(fwd_tx.clone());
-        (connection_epoch, replaced_waiter)
+        let pi_rx = bridge.pi_tx.subscribe();
+        bridge
+            .register_typed_sender(fwd_tx.clone())
+            .map(|connection_epoch| {
+                match current_authority_status_messages(&bridge) {
+                    Ok(messages) => {
+                        for message in messages {
+                            if let Ok(json) = serde_json::to_string(&message) {
+                                let _ = fwd_tx.send(PiForwardItem::Legacy(json));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[harness] authority status snapshot failed: {error}");
+                    }
+                }
+                (connection_epoch, replaced_waiter, pi_rx)
+            })
+    };
+    let (connection_epoch, replaced_waiter, mut pi_rx) = match registration {
+        Ok(registration) => registration,
+        Err(error) => {
+            eprintln!("[harness] Pi connection registration failed: {error}");
+            fwd_handle.abort();
+            return;
+        }
     };
     if let Some(sender) = replaced_waiter {
         let _ = sender.send(CorrelatedEvent::ConnectionLost);
     }
-
-    // Subscribe to the broadcast channel for doc changes
-    let mut pi_rx = bridge.lock().await.pi_tx.subscribe();
 
     // Spawn a task to forward broadcast messages → fwd_tx
     let fwd_tx2 = fwd_tx.clone();
@@ -3214,9 +3406,13 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<execution::ExecutionWork>,
     ) {
         let directory = tempfile::tempdir().unwrap();
-        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
-        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:enforce", false);
-        ingress.test_enable_shadow_gating(&mut store);
+        let store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let ingress = ingress::IngressRuntime::with_capability(
+            "transport:makepad-host:enforce",
+            false,
+            capability::CapabilityRuntime::from_parts("enforce", capability::BUILTIN_MANIFEST_JSON)
+                .unwrap(),
+        );
         let repo = samod::Repo::build_tokio().load().await;
         let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
         let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
@@ -3419,7 +3615,7 @@ mod tests {
         );
         assert!(bridge.lock().await.pi_delivery_contexts.is_empty());
         let (pi_tx, mut pi_rx) = tokio::sync::mpsc::unbounded_channel();
-        let connection_epoch = bridge.lock().await.register_typed_sender(pi_tx);
+        let connection_epoch = bridge.lock().await.register_typed_sender(pi_tx).unwrap();
         let worker = tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
         schedule_execution(bridge.clone());
 
@@ -3946,7 +4142,7 @@ mod tests {
         // mismatch, oversize, and late input.
         let (_directory, bridge, _receiver) = enforce_test_bridge().await;
         let (typed_tx, _typed_rx) = tokio::sync::mpsc::unbounded_channel();
-        let connection_epoch = bridge.lock().await.register_typed_sender(typed_tx);
+        let connection_epoch = bridge.lock().await.register_typed_sender(typed_tx).unwrap();
         let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel();
         {
             let mut bridge = bridge.lock().await;
@@ -3958,6 +4154,7 @@ mod tests {
                 action: "agent.ask".into(),
                 execution_epoch: 0,
                 observe: true,
+                allow_pi_refusal: true,
                 pi_connection_epoch: Some(connection_epoch),
                 write_succeeded: true,
                 sender: ask_tx,
@@ -4015,7 +4212,8 @@ mod tests {
         assert!(
             validate_correlated_event(
                 "agent.ask",
-                &CorrelatedEvent::StreamingDelta("x".repeat(65_537))
+                &CorrelatedEvent::StreamingDelta("x".repeat(65_537)),
+                true,
             )
             .is_err()
         );
@@ -4025,10 +4223,17 @@ mod tests {
                 &CorrelatedEvent::StreamingEnd {
                     final_text: "wrong".into(),
                     code: Some("AgentExecutionFailed".into()),
-                }
+                },
+                true,
             )
             .is_err()
         );
+        let pi_refusal = CorrelatedEvent::AgentResponse {
+            data: "[Pi action rejected]".into(),
+            code: Some("PiActionRejected".into()),
+        };
+        assert!(validate_correlated_event("host.debug.click", &pi_refusal, false).is_err());
+        assert!(validate_correlated_event("host.debug.vendor", &pi_refusal, true).is_ok());
 
         let (init_tx, mut init_rx) = tokio::sync::mpsc::unbounded_channel();
         {
@@ -4041,6 +4246,7 @@ mod tests {
                 action: "agent.session.init".into(),
                 execution_epoch: 0,
                 observe: true,
+                allow_pi_refusal: true,
                 pi_connection_epoch: Some(connection_epoch),
                 write_succeeded: true,
                 sender: init_tx,
@@ -4328,6 +4534,356 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_shadow_pi_refusal_fails_execution_and_advances_fifo() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress = ingress::IngressRuntime::new("transport:makepad-host:refusal", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        let mut refused = typed_raw_item("makepad-host:refusal", 1);
+        refused.action = "fs.write".into();
+        refused.payload_json = "{}".into();
+        refused.app_id = "app:shadow-refusal".into();
+        ingress.test_commit_gated_raw(&mut store, refused).unwrap();
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (bridge, mut execution_rx) = test_bridge(
+            runtime_doc,
+            ingress_doc,
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+        );
+        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection_epoch = bridge.lock().await.register_typed_sender(typed_tx).unwrap();
+        schedule_execution(bridge.clone());
+        let work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (execution_id, binding) = work_identity(&work).unwrap();
+        assert_eq!(binding.intent().action(), "fs.write");
+
+        let effect = tokio::spawn(execute_work(bridge.clone(), work));
+        let (body, write_completion) =
+            match tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                PiForwardItem::TypedDelivery {
+                    body, completion, ..
+                } => (body, completion),
+                PiForwardItem::Legacy(_) => panic!("shadow typed command used a legacy frame"),
+            };
+        let proposed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(proposed["action"], "fs.write");
+        let external_source_event_id = proposed["event_id"].as_str().unwrap().to_owned();
+        write_completion.send(Ok(())).unwrap();
+        let runtime_before_refusal = bridge.lock().await.doc.with_document(|document| {
+            autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+        });
+
+        route_correlated_pi_input(
+            bridge.clone(),
+            connection_epoch,
+            PiAdapterInput::CorrelatedResponse {
+                app_id: "app:shadow-refusal".into(),
+                external_source_event_id,
+                data: "[Pi action rejected]".into(),
+                code: Some("PiActionRejected".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(1), effect)
+            .await
+            .expect("Pi refusal must terminate the active waiter")
+            .unwrap();
+        assert_eq!(completion.execution_id, execution_id);
+        assert_eq!(
+            completion.result,
+            Err(execution::ExecutionFailure::new("PiActionRejected"))
+        );
+        let runtime_after_refusal = bridge.lock().await.doc.with_document(|document| {
+            autosurgeon::hydrate::<_, AgentDoc>(document).unwrap_or_default()
+        });
+        assert_eq!(
+            without_authority_projection(runtime_after_refusal),
+            without_authority_projection(runtime_before_refusal),
+            "Pi refusal must terminate before any RuntimeDoc mutation"
+        );
+        {
+            let mut bridge = bridge.lock().await;
+            let BridgeState {
+                execution_runtime,
+                authority_delivery,
+                ..
+            } = &mut *bridge;
+            assert!(
+                execution_runtime
+                    .complete(authority_delivery.store_mut(), completion)
+                    .unwrap()
+            );
+            let state = authority_delivery.store().state();
+            assert_eq!(state.execution_book.ledger[0].state, ExecutionState::Failed);
+            assert!(state.execution_book.outbox.is_empty());
+        }
+
+        let next = {
+            let mut bridge = bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:after-shadow-refusal",
+                    "app:shadow-refusal",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.clear",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        dispatch_admission(bridge.clone(), next).await;
+        let next_work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .expect("the next FIFO item must be dispatched after refusal")
+            .unwrap();
+        assert_eq!(
+            work_identity(&next_work).unwrap().1.intent().action(),
+            "app.clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shadow_unknown_debug_namespace_routes_to_typed_pi_executor() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress =
+            ingress::IngressRuntime::new("transport:makepad-host:vendor-debug", false);
+        ingress.test_enable_shadow_gating(&mut store);
+        let mut proposed = typed_raw_item("makepad-host:vendor-debug", 1);
+        proposed.action = "host.debug.vendor".into();
+        proposed.payload_json = "{}".into();
+        proposed.app_id = "app:vendor-debug".into();
+        ingress.test_commit_gated_raw(&mut store, proposed).unwrap();
+
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        let (bridge, mut execution_rx) = test_bridge(
+            runtime_doc,
+            ingress_doc,
+            ingress,
+            AuthorityDeliveryRuntime::new(store),
+        );
+        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connection_epoch = bridge.lock().await.register_typed_sender(typed_tx).unwrap();
+        schedule_execution(bridge.clone());
+        let work = tokio::time::timeout(Duration::from_secs(1), execution_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            work_identity(&work).unwrap().1.executor_kind(),
+            Some(ExecutorKind::PiAgent)
+        );
+
+        let effect = tokio::spawn(execute_work(bridge.clone(), work));
+        let (body, write_completion) =
+            match tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
+                .await
+                .expect("compatibility dispatch must use the typed Pi executor")
+                .unwrap()
+            {
+                PiForwardItem::TypedDelivery {
+                    body, completion, ..
+                } => (body, completion),
+                PiForwardItem::Legacy(_) => panic!("compatibility dispatch used a legacy frame"),
+            };
+        let frame: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(frame["action"], "host.debug.vendor");
+        assert_eq!(frame["payload"], serde_json::json!({}));
+        let source_event_id = frame["event_id"].as_str().unwrap().to_owned();
+        write_completion.send(Ok(())).unwrap();
+
+        route_correlated_pi_input(
+            bridge,
+            connection_epoch,
+            PiAdapterInput::CorrelatedResponse {
+                app_id: "app:vendor-debug".into(),
+                external_source_event_id: source_event_id,
+                data: "[Pi action rejected]".into(),
+                code: Some("PiActionRejected".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            effect.await.unwrap().result,
+            Err(execution::ExecutionFailure::new("PiActionRejected"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_real_host_ingress_broadcasts_gate_execution_lifecycle_and_projection_codes() {
+        let (_directory, bridge, execution_rx) = enforce_test_bridge().await;
+        let ingress_doc = bridge.lock().await.ingress_doc.clone();
+        let producer = "makepad-host:status";
+        let mut park = typed_raw_item(producer, 1);
+        park.app_id = "app:status".into();
+        let mut refuse = typed_raw_item(producer, 2);
+        refuse.app_id = "app:status".into();
+        refuse.action = "fs.write".into();
+        refuse.payload_json = "{}".into();
+        let notify_items = [park, refuse]
+            .into_iter()
+            .map(|raw| shared::NotifyInboxItem {
+                protocol: raw.protocol,
+                producer_id: raw.producer_id,
+                producer_sequence: raw.producer_sequence,
+                ingress_id: raw.ingress_id,
+                request_id: raw.request_id,
+                app_id: raw.app_id,
+                claimed_actor: None,
+                action: raw.action,
+                payload_json: raw.payload_json,
+                created_at: raw.created_at,
+            })
+            .collect::<Vec<_>>();
+        ingress_doc.with_document(|document| {
+            let mut tx = document.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                &shared::IngressDoc {
+                    schema_version: 1,
+                    notify_items,
+                    acks: Vec::new(),
+                },
+            )
+            .unwrap();
+            tx.commit();
+        });
+
+        let mut status_rx = bridge.lock().await.pi_tx.subscribe();
+        let worker = tokio::spawn(run_execution_worker(bridge.clone(), execution_rx));
+        let ingress_loop =
+            tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
+        let mut statuses = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Ok(message)) = tokio::time::timeout(remaining, status_rx.recv()).await else {
+                break;
+            };
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            if matches!(
+                value["type"].as_str(),
+                Some("gate_status" | "execution_status")
+            ) {
+                statuses.push(value);
+            }
+            if statuses
+                .iter()
+                .filter(|value| value["type"] == "gate_status")
+                .count()
+                >= 2
+            {
+                break;
+            }
+        }
+
+        let clear = {
+            let mut bridge = bridge.lock().await;
+            accept_command(
+                &mut bridge,
+                test_command_intent(
+                    "pi:status-clear",
+                    "app:status",
+                    capability::PI_LOOPBACK_PRINCIPAL,
+                    "app.clear",
+                    serde_json::json!({}),
+                ),
+            )
+            .unwrap()
+        };
+        dispatch_admission(bridge.clone(), clear).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Ok(message)) = tokio::time::timeout(remaining, status_rx.recv()).await else {
+                break;
+            };
+            let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+            if matches!(
+                value["type"].as_str(),
+                Some("gate_status" | "execution_status")
+            ) {
+                statuses.push(value);
+            }
+            if statuses.iter().any(|value| {
+                value["type"] == "execution_status" && value["state"] == "result_observed"
+            }) {
+                break;
+            }
+        }
+        ingress_loop.abort();
+        worker.abort();
+
+        let gate = |action: &str| {
+            statuses
+                .iter()
+                .find(|value| value["type"] == "gate_status" && value["action"] == action)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing gate_status for {action}: {statuses:?}"))
+        };
+        assert_eq!(gate("agent.ask")["decision"], "park");
+        assert_eq!(gate("agent.ask")["code"], "confirmation_required");
+        assert_eq!(gate("fs.write")["decision"], "refuse");
+        assert_eq!(gate("fs.write")["code"], "action_refused");
+        assert_eq!(gate("app.clear")["decision"], "dispatch");
+        let execution_states = statuses
+            .iter()
+            .filter(|value| value["type"] == "execution_status")
+            .map(|value| value["state"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            execution_states,
+            ["requested", "dispatch_started", "result_observed"]
+        );
+
+        let projected = bridge.lock().await.doc.with_document(|document| {
+            autosurgeon::hydrate::<_, AgentDoc>(document)
+                .unwrap()
+                .gate_execution_views
+        });
+        let projected_code = |action: &str| {
+            projected
+                .iter()
+                .find(|view| view.action == action)
+                .and_then(|view| view.code.as_deref())
+        };
+        assert_eq!(projected_code("agent.ask"), Some("confirmation_required"));
+        assert_eq!(projected_code("fs.write"), Some("action_refused"));
+    }
+
+    #[test]
+    fn test_pi_connection_epoch_exhaustion_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut delivery = AuthorityDeliveryRuntime::new(store);
+        delivery.next_connection_epoch = u64::MAX;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(matches!(
+            delivery.register_sender(sender),
+            Err(RuntimeError::InvalidCommand(
+                "Pi connection epoch exhausted"
+            ))
+        ));
+        assert!(delivery.typed_sender.is_none());
+        assert_eq!(delivery.next_connection_epoch, u64::MAX);
+    }
+
+    #[tokio::test]
     async fn test_pi_sender_replacement_before_old_failure_has_no_lost_wakeup() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
@@ -4343,7 +4899,7 @@ mod tests {
             AuthorityDeliveryRuntime::new(store),
         );
         let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
-        bridge.lock().await.register_typed_sender(old_tx);
+        bridge.lock().await.register_typed_sender(old_tx).unwrap();
         let delivery = tokio::spawn(send_legacy_pi_effect(
             bridge.clone(),
             "execution:wakeup",
@@ -4354,7 +4910,7 @@ mod tests {
             PiForwardItem::Legacy(_) => unreachable!(),
         };
         let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
-        let new_epoch = bridge.lock().await.register_typed_sender(new_tx);
+        let new_epoch = bridge.lock().await.register_typed_sender(new_tx).unwrap();
         old_completion
             .send(Err(TypedWriteError::Socket("old connection closed".into())))
             .unwrap();
@@ -4396,7 +4952,7 @@ mod tests {
         let (execution_id, binding) = work_identity(&work).unwrap();
         let execution_epoch = bridge.lock().await.execution_runtime.in_flight().unwrap().1;
         let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
-        let old_epoch = bridge.lock().await.register_typed_sender(old_tx);
+        let old_epoch = bridge.lock().await.register_typed_sender(old_tx).unwrap();
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         bridge.lock().await.active_waiter = Some(ActiveExecutionWaiter {
             execution_id: execution_id.clone(),
@@ -4406,6 +4962,7 @@ mod tests {
             action: binding.intent().action().into(),
             execution_epoch,
             observe: false,
+            allow_pi_refusal: true,
             pi_connection_epoch: None,
             write_succeeded: false,
             sender: event_tx,
@@ -4424,7 +4981,7 @@ mod tests {
         completion.send(Ok(())).unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
         let (new_tx, _new_rx) = tokio::sync::mpsc::unbounded_channel();
-        let new_epoch = bridge.lock().await.register_typed_sender(new_tx);
+        let new_epoch = bridge.lock().await.register_typed_sender(new_tx).unwrap();
         assert!(new_epoch > old_epoch);
         let failure = tokio::time::timeout(Duration::from_secs(1), linked)
             .await
@@ -4601,7 +5158,7 @@ mod tests {
         let mut ingress_runtime = ingress::IngressRuntime::new(principal_id, false);
         ingress_runtime.test_enable_shadow_gating(&mut authority_store);
         let mut delivery = AuthorityDeliveryRuntime::new(authority_store);
-        delivery.register_sender(typed_tx);
+        delivery.register_sender(typed_tx).unwrap();
         let (bridge, execution_receiver) =
             test_bridge(runtime_doc, ingress_doc.clone(), ingress_runtime, delivery);
         let worker_task = tokio::spawn(run_execution_worker(bridge.clone(), execution_receiver));
@@ -4674,7 +5231,7 @@ mod tests {
 
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         drop(closed_rx);
-        delivery.register_sender(closed_tx);
+        delivery.register_sender(closed_tx).unwrap();
         assert!(matches!(
             delivery.prepare_typed_delivery(),
             PrepareTypedDelivery::ClosedSender
@@ -4683,7 +5240,7 @@ mod tests {
         assert_eq!(delivery.in_flight_delivery_id(), None);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        delivery.register_sender(tx);
+        delivery.register_sender(tx).unwrap();
         let pending = match delivery.prepare_typed_delivery() {
             PrepareTypedDelivery::Enqueued(pending) => pending,
             other => panic!("expected one enqueued FIFO head, got {other:?}"),
@@ -4736,7 +5293,7 @@ mod tests {
 
         let (completion_closed_tx, mut completion_closed_rx) =
             tokio::sync::mpsc::unbounded_channel();
-        delivery.register_sender(completion_closed_tx);
+        delivery.register_sender(completion_closed_tx).unwrap();
         let pending = match delivery.prepare_typed_delivery() {
             PrepareTypedDelivery::Enqueued(pending) => pending,
             other => panic!("expected completion-close attempt, got {other:?}"),
@@ -4756,7 +5313,7 @@ mod tests {
         assert_eq!(delivery.store().state().pi_outbox.len(), 18);
 
         let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
-        delivery.register_sender(old_tx);
+        delivery.register_sender(old_tx).unwrap();
         let old_pending = match delivery.prepare_typed_delivery() {
             PrepareTypedDelivery::Enqueued(pending) => pending,
             other => panic!("expected old-connection attempt, got {other:?}"),
@@ -4774,7 +5331,7 @@ mod tests {
             PiForwardItem::Legacy(_) => unreachable!(),
         };
         let (new_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        delivery.register_sender(new_tx);
+        delivery.register_sender(new_tx).unwrap();
         drop(old_completion);
         assert_eq!(
             delivery
@@ -4883,7 +5440,7 @@ mod tests {
         let retry_id = retry_store.state().pi_outbox[0].delivery_id.clone();
         let mut before_restart = AuthorityDeliveryRuntime::new(retry_store);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        before_restart.register_sender(tx);
+        before_restart.register_sender(tx).unwrap();
         assert!(matches!(
             before_restart.prepare_typed_delivery(),
             PrepareTypedDelivery::Enqueued(_)
@@ -4898,7 +5455,7 @@ mod tests {
         let mut after_restart = AuthorityDeliveryRuntime::new(reopened);
         assert_eq!(after_restart.in_flight_delivery_id(), None);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        after_restart.register_sender(tx);
+        after_restart.register_sender(tx).unwrap();
         assert!(matches!(
             after_restart.prepare_typed_delivery(),
             PrepareTypedDelivery::Enqueued(_)
@@ -4949,7 +5506,7 @@ mod tests {
         });
         let (projection_tx, mut projection_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut projection_delivery = AuthorityDeliveryRuntime::new(projection_store);
-        projection_delivery.register_sender(projection_tx);
+        projection_delivery.register_sender(projection_tx).unwrap();
         let mut projection_runtime = ingress::IngressRuntime::new(projection_principal_id, false);
         projection_runtime.test_fail_next_projections(1);
         let (projection_bridge, projection_execution_receiver) = test_bridge(
@@ -5287,7 +5844,13 @@ mod tests {
                     manifest_hash: gate.manifest_hash.clone(),
                     retry_class: execution
                         .map(|execution| retry_name(execution.retry_class).into()),
-                    code: execution.and_then(|execution| execution.code.clone()),
+                    code: execution
+                        .and_then(|execution| execution.code.clone())
+                        .or_else(|| match gate.effective_decision {
+                            EffectiveDecision::Park => Some("confirmation_required".into()),
+                            EffectiveDecision::Refuse => Some("action_refused".into()),
+                            _ => None,
+                        }),
                     result_ref: execution.and_then(|execution| execution.result_ref.clone()),
                 }
             })
@@ -5449,7 +6012,7 @@ mod tests {
         ingress_runtime.test_fail_on_item(2);
         let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut authority_delivery = AuthorityDeliveryRuntime::new(store);
-        authority_delivery.register_sender(typed_tx);
+        authority_delivery.register_sender(typed_tx).unwrap();
         let (bridge, execution_receiver) = test_bridge(
             runtime_doc.clone(),
             ingress_doc.clone(),

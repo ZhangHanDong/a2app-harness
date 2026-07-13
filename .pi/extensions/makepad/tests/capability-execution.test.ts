@@ -25,6 +25,11 @@ const typedIngressModule: {
   normalizeHarnessAutoAction(value: unknown): ValidationResult;
   normalizeCapabilityStatus(value: unknown): ValidationResult;
   createAutoResponseCorrelation(value: unknown): AutoResponseCorrelation;
+  routeHarnessAutoAction(
+    value: unknown,
+    callback: (value: Record<string, unknown>) => void,
+    refusalCallback?: (value: Record<string, unknown>) => void,
+  ): ValidationResult;
 } = await import(new URL("../typed-ingress.ts", import.meta.url).href);
 
 const { prepareHarnessMessage } = docBridgeModule;
@@ -32,6 +37,7 @@ const {
   createAutoResponseCorrelation,
   normalizeCapabilityStatus,
   normalizeHarnessAutoAction,
+  routeHarnessAutoAction,
 } = typedIngressModule;
 
 const typedAsk = {
@@ -179,6 +185,54 @@ test("typed and legacy actions retain the harness source event", () => {
       "type",
     ]);
   }
+});
+
+test("typed action refusals emit one redacted correlated terminal response", () => {
+  const dispatched: Record<string, unknown>[] = [];
+  const refused: Record<string, unknown>[] = [];
+
+  for (const action of ["fs.write", "vendor.unknown"]) {
+    const message = {
+      ...typedAsk,
+      event_id: `makepad-host:fixed:${action}`,
+      request_id: `makepad-host:fixed:${action}`,
+      action,
+      payload: {},
+      intent_hash: "e".repeat(64),
+    };
+    const result = routeHarnessAutoAction(
+      message,
+      (value) => dispatched.push(value),
+      (value) => refused.push(value),
+    );
+    requireInvalid(result, "action");
+  }
+
+  routeHarnessAutoAction(
+    { ...typedAsk, action: "vendor.unknown", event_id: "", payload: {} },
+    (value) => dispatched.push(value),
+    (value) => refused.push(value),
+  );
+
+  assert.deepEqual(dispatched, []);
+  assert.deepEqual(refused, [
+    {
+      type: "send_pi_response",
+      app_id: typedAsk.app_id,
+      source_event_id: "makepad-host:fixed:fs.write",
+      data: "[Pi action rejected]",
+      code: "PiActionRejected",
+    },
+    {
+      type: "send_pi_response",
+      app_id: typedAsk.app_id,
+      source_event_id: "makepad-host:fixed:vendor.unknown",
+      data: "[Pi action rejected]",
+      code: "PiActionRejected",
+    },
+  ]);
+
+  assert.equal(refused.length, 2, "unsafe correlation fields must not emit a terminal");
 });
 
 test("auto response correlation enforces exact app source shape byte limits and terminal state", () => {

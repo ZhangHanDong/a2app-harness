@@ -26,6 +26,7 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
 - stable execution_id 必须由 source event ID与canonical intent hash确定性计算，不包含时钟、随机、writer epoch或manifest hash；同一source重新gate或重放不得得到第二个execution ID，不同source即使payload相同也不得合并
 - RuntimeEvent 增加版本化 command/capability/execution fact；持久事件只含稳定 identity、action、intent/payload hash、principal/scope、manifest hash、profile/permission/decision、retry class与脱敏result/error ref，不含完整payload、prompt、Splash body、模型输出、debug params、secret或错误栈
 - accepted Host ingress 终态 reduction、InteractionProposed、capability decision、durable ack与park或ExecutionRequested/ledger/outbox必须在同一个WAL frame；S4c 的无条件 Pi delivery enqueue 必须移除。Buffered 仅持久next state，Rejected不gate，Duplicate/Conflict/unbindable不得新增gate/execution事实
+- accepted Host ingress若core可绑定但capability schema/scope/principal校验失败，必须在同一WAL frame持久化脱敏InteractionRejected与ack并继续处理后续有序项；不得因一个RejectBeforeAuthority反复重试或毒化producer stream
 - Pi/legacy command source fact、capability decision与park或ExecutionRequested也必须先durable commit再产生任何RuntimeDoc mutation、Pi frame或进程控制；CRDT/WS投影失败不能回滚已提交事实
 - enforce 下 Park 必须持久保存完整已验证 GateBinding、原 manifest hash 与 source order，但不得产生 execution ledger/outbox/Pi delivery；Refuse 只保存脱敏 code/field/action hash facts且不得产生 effect
 - manifest hash变化时，Harness必须在开放端口前按source order重新gate全部parked bindings：仍Park原子替换binding，Dispatch用原stable execution_id创建唯一request，Refuse移除park且不执行；terminal execution不得重新gate
@@ -35,7 +36,9 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
 - ReplaySafe executor重启可用相同execution_id自动重试，目标必须接受idempotency key或操作本身为确定性set/query；同一completion最多一个ResultObserved
 - AmbiguousExternalEffect在发现durable DispatchStarted但没有terminal result时必须转为ReconcileRequired并停止自动投递；投影明确“effect可能已经发生”，不得宣称exactly-once/effectively-once或自动重试
 - shadow 对Park/Refuse的兼容执行必须仍使用execution ledger/outbox并在事件标记override；observe/shadow的名称、日志与文档不得冒充enforce安全边界
+- shadow/observe compatibility dispatch必须按GateBinding executor kind路由，不能按action前缀抢占；Pi extension拒绝不支持或payload无效的typed PiAgent action时只回传精确关联、脱敏的PiActionRejected终态，Harness仅对PiAgent waiter接受该终态且必须在任何RuntimeDoc mutation前提交Failed并推进FIFO
 - RuntimeDoc只新增最多64项的可覆盖 GateExecutionView 投影，字段限source/execution ID、action、effective decision/state、manifest hash、retry class与脱敏code/result ref；不得携带完整intent/payload、parked binding、outbox、ledger写凭证或authority path
+- 每次durable capability/execution commit后才可广播对应gate_status/execution_status；真实Host Park/Refuse与Requested→DispatchStarted→terminal都必须可见。Pi连接建立时从AuthorityStore最新64项投影重放当前态，确保listener前的ReconcileRequired与断线期间terminal可观察；广播只遍历有序日志新增尾部
 - Pi extension 对非delta可执行消息生成可选stable command_id并在本地重发同一对象时复用；Harness兼容缺少command_id的旧消息但只承诺该连接内身份。typed agent execution的source_event_id必须随delta/final/error回传用于ledger correlation
 - `A2APP_AUTHORITY_FAILPOINT` 新execution seam只在 `HARNESS_HEADLESS=1` 生效；Host child必须移除profile、authority failpoint与测试effect env，不得让Host/Pi选择gate或触发crash
 - 真正kill/restart仍原地扩展唯一fixed-port `smoke_json_ws_launch_clear_debug_streaming`；任一时刻最多一个Harness child，所有child无条件kill/wait/reap，不新增第二个tokio fixed-port test或第二处child-spawn helper
@@ -55,6 +58,7 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
 - S4d park collection不是ReviewChain；只服务enforce阻断与manifest re-gate，S4e用权威RuntimeEvents迁移/扩展为持久ReviewChain
 - 新 Harness→Pi `gate_status`/`execution_status` 消息只含稳定ID与脱敏状态；旧Pi忽略未知消息仍可运行，更新后的types/normalizer对字段做exact-key验证
 - failpoint至少覆盖after_execution_requested、after_dispatch_started与after_effect_before_result；真实smoke使用ReplaySafe app.clear和shadow agent.ask WebSocket effect分别证明自动重试与ReconcileRequired
+- Pi connection epoch必须checked increment；耗尽时拒绝新sender且不得回绕复用source identity
 - `RUNTIME_REDUCER_VERSION` 与Authority schema/reducer version按不兼容持久模型变更递增；旧S4c store必须明确fail closed而非误读，自动migration/dual-version WAL不属于S4d
 
 ## 边界
@@ -190,12 +194,14 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
   测试:
     包: harness
     过滤: test_policy_activation_watermark_and_manifest_regate
+    包: harness
+    过滤: test_manifest_rollback_regate_uses_unique_capability_fact_identity
   Level: integration
   Targets: AuthorityStore policy activation and pre-listener parked re-gate
   假设store先shadow再enforce并park三个bindings，新manifest分别把它们保持Park、改为Auto与改为Forbidden
   当重启使用新manifest并尝试以shadow/observe降级
   那么降级在零端口/零WAL effect前fail closed，re-gate按source order原子更新park、创建原stable execution ID或脱敏Refuse
-  并且每个source只有一个ExecutionRequested，terminal execution不重gate，RuntimeDoc伪造hash/profile不能改变结果
+  并且每个source只有一个ExecutionRequested，A→B→A manifest rollback产生三个不同且parent-linked的capability fact ID，terminal execution不重gate，RuntimeDoc伪造hash/profile不能改变结果
 
 场景: durable dispatcher只按真实completion推进FIFO
   测试:
@@ -230,6 +236,25 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
   那么非delta消息携带/reuse stable command_id，typed delta/final/error携带原source_event_id，旧缺ID消息仍可解析
   并且normalizer exact-key/size/terminal检查拒绝伪造correlation；source与dist行为一致且未修改tools/index业务入口
 
+场景: Host capability拒绝与shadow Pi拒绝均形成可恢复终态
+  测试:
+    包: harness
+    过滤: test_capability_invalid_host_item_is_durably_rejected_without_poisoning_stream
+    包: harness
+    过滤: test_shadow_pi_refusal_fails_execution_and_advances_fifo
+    包: harness
+    过滤: test_shadow_unknown_debug_namespace_routes_to_typed_pi_executor
+    包: harness
+    过滤: test_real_host_ingress_broadcasts_gate_execution_lifecycle_and_projection_codes
+    包: harness
+    过滤: test_pi_connection_epoch_exhaustion_fails_closed
+  Level: integration
+  Targets: Host ingress rejection atomicity, compatibility executor routing, Pi refusal terminal and status projection
+  假设enforce Host同一producer依次提交core可绑定但capability payload无效的agent.ask与合法agent.session.init，shadow Host提交Forbidden及registry外host.debug namespace action
+  当Host snapshot经单一gate transaction处理且Pi normalizer拒绝typed PiAgent action
+  那么无效Host项被脱敏InteractionRejected并与ack原子持久，后续合法项继续Park；unknown debug不误入本地Debug而以原typed body到Pi
+  并且PiActionRejected只被PiAgent waiter接受、不会写RuntimeDoc、对应execution进入Failed且FIFO继续；Host Park/Refuse与execution lifecycle只在durable commit后广播并投影稳定code，epoch耗尽拒绝sender且不回绕
+
 场景: 真正kill restart区分ReplaySafe重试与Ambiguous reconcile
   测试:
     包: harness
@@ -238,7 +263,7 @@ AuthorityStore 中可恢复的 execution ledger/outbox。S4d 默认 shadow 以�
   Targets: sole fixed-port process helper, execution failpoints, samod/JSON WS and WAL inspector
   假设顺序启动的headless Harness共享同一临时AuthorityStore，分别在app.clear ReplaySafe effect后与shadow agent.ask WebSocket effect后、result commit前真实abort
   当每次等待非零SIGABRT并重启恢复
-  那么app.clear以相同execution ID自动重试并仅一个ResultObserved，agent.ask进入ReconcileRequired且不自动发送第二个Pi frame
+  那么app.clear以相同execution ID自动重试并仅一个ResultObserved，agent.ask进入ReconcileRequired且不自动发送第二个Pi frame；重连Pi从AuthorityStore bounded snapshot收到该execution的精确脱敏execution_status
   并且WAL只有一条对应ExecutionRequested；完整legacy launch/clear/debug/streaming、S4c ingress recovery继续通过，任一时刻一个child且全部reap；仓库仍只有该tokio fixed-port test与一处child-spawn helper
 
 场景: S4d authority边界与CI门禁被强制

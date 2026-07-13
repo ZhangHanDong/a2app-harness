@@ -883,7 +883,7 @@ export function startAutoBackgroundHandler(): void {
   autoHandlerStarted = true;
   try {
     onMessage((msg: any) => {
-      routeHarnessAutoAction(msg, dispatchNormalizedAutoAction);
+      routeHarnessAutoAction(msg, dispatchNormalizedAutoAction, sendToHarness);
     });
     console.log("[bg-agent] Auto background handler started");
   } catch (err) {

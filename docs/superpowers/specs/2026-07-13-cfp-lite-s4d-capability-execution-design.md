@@ -72,13 +72,15 @@ All three profiles use the same adapters and gate evaluation. They differ only i
 
 Legacy Label `ai:ask:` / `ai:init:`, Host typed actions, Pi WebSocket commands and all debug variants enter the same coordinator. The adapter may preserve the old wire response shape, but it cannot call an executor directly. Streaming deltas are the only explicit transient exception and cannot create a new stream or finalize a request.
 
+Compatibility execution follows the validated `executor_kind`, not an action-name prefix. Known read-only/interactive `host.debug.*` actions use the local Debug executor, while an unknown `host.debug.vendor` compatibility action remains `PiAgent` and is forwarded as the exact typed proposal. If the Pi extension cannot execute a typed PiAgent action, it returns one bounded correlated `PiActionRejected` terminal. Only a PiAgent waiter accepts that terminal; Harness records `Failed` before advancing FIFO and never writes the rejection marker into RuntimeDoc.
+
 ## Authority facts and atomicity
 
 RuntimeEvent gains versioned bodies for command receipt, capability evaluation, capability refusal, execution request, dispatch start, result observation and reconcile-required. These facts carry stable IDs, action, intent hash, manifest hash, principal ID, app scope, permission/profile flags and redacted result/error references. They do not carry the full payload, prompt, Splash body, file contents or secret-bearing errors.
 
 Payload needed for pending work lives in a validated AuthorityStore outbox DTO, not in RuntimeEvent. As with S4c Pi delivery, old WAL frames can therefore retain bounded pending payload bytes until a future compaction stage; S4d does not claim secure erasure or payload-free storage.
 
-For accepted Host ingress, the S4c transaction is extended so terminal reduction, InteractionProposed, capability decision, durable ack and the resulting park/request/outbox operations share one WAL frame. The unconditional S4c Pi outbox enqueue is removed. Buffered ingress remains durable but is gated only when it becomes terminal. Duplicate/conflict/unbindable input creates neither a second gate decision nor a second execution.
+For accepted Host ingress, the S4c transaction is extended so terminal reduction, InteractionProposed, capability decision, durable ack and the resulting park/request/outbox operations share one WAL frame. The unconditional S4c Pi outbox enqueue is removed. If core ingress validation succeeds but capability validation rejects the payload, scope or principal, the same transaction records a redacted `InteractionRejected` and the ack, then continues later sorted items; one bad item cannot be retried forever or poison its producer stream. Buffered ingress remains durable but is gated only when it becomes terminal. Duplicate/conflict/unbindable input creates neither a second gate decision nor a second execution.
 
 Pi and legacy adapters assign or preserve a stable source command ID before the authority commit. Updated Pi messages carry an optional stable `command_id`; old clients remain parse-compatible but receive a Harness-assigned ID and therefore do not gain a cross-reconnect exactly-once promise. Stable `execution_id` is derived from source event ID plus canonical intent hash, independent of manifest hash, so re-gating the same parked intent cannot create a second execution identity.
 
@@ -99,13 +101,13 @@ Every executor declares one retry class:
 
 This gives effectively-once behavior only to executors whose target honors the stable key or whose state transition is intrinsically replay-safe. Other targets are explicitly “at least once only after operator reconciliation” and may have acted before the crash; the project never labels them exactly-once.
 
-Manifest changes are checked before listeners open. Every persisted parked item stores its original manifest hash and full validated gate binding. If the compiled hash changes, Harness atomically re-evaluates each parked item in source order: still-Park replaces the binding, Dispatch creates the same stable execution ID, and Refuse removes the park without executing. Already terminal executions are never re-gated or repeated.
+Manifest changes are checked before listeners open. Every persisted parked item stores its original manifest hash and full validated gate binding. If the compiled hash changes, Harness atomically re-evaluates each parked item in source order: still-Park replaces the binding, Dispatch creates the same stable execution ID, and Refuse removes the park without executing. Capability fact identity includes the previous authority event, so an A→B→A manifest rollback remains deterministic without colliding with the first A fact. Already terminal executions are never re-gated or repeated.
 
 ## Projection and user-visible errors
 
 RuntimeDoc remains untrusted and rebuildable. It gains only a bounded execution/gate projection suitable for diagnostics: source ID, execution ID, action, effective decision, state, manifest hash prefix and redacted code. It contains no full intent payload, manifest authority, outbox bytes or write handle. Clearing or forging this projection changes no policy or execution state; Harness overwrites it from AuthorityStore.
 
-In `shadow`, existing Pi/Host success responses remain compatible. In `enforce`, Park and Refuse return a stable typed error/status to Pi and project the same redacted code to Host. A forged “approved” string, RuntimeDoc field or direct execution-shaped WebSocket object has no adapter and cannot create an outbox item.
+In `shadow`, existing Pi/Host success responses remain compatible. In `enforce`, Park and Refuse return a stable typed error/status to Pi and project the same redacted code to Host. Gate and execution messages are emitted only after their RuntimeEvent commit; Host ingress and Pi commands therefore share the same `requested → dispatch_started → terminal` observable order. On every Pi connection, Harness subscribes while holding the bridge lock and replays the latest 64 store-derived current states before releasing it, so a pre-listener `ReconcileRequired` or a terminal committed while Pi was offline is visible after reconnect without trusting RuntimeDoc. The append broadcaster locates the first new ordered event rather than rescanning history. Connection epochs use checked increment and reject registration on exhaustion. A forged “approved” string, RuntimeDoc field or direct execution-shaped WebSocket object has no adapter and cannot create an outbox item.
 
 ## Verification strategy
 
@@ -115,8 +117,11 @@ The implementation is accepted only with deterministic evidence for:
 - exact manifest bytes/hash, invalid-profile startup failure, shadow default and irreversible enforce watermark;
 - four permissions, unknown actions, principal/app scope and payload schema validation;
 - one atomic ingress/gate/ack/park-or-execution frame and no unconditional Pi enqueue;
+- capability-invalid accepted Host ingress producing one redacted rejection+ack without blocking the next producer sequence;
 - stable execution identity and exactly one ExecutionRequested across duplicate delivery, restart and re-gate;
+- typed Pi refusal terminating only a PiAgent waiter, leaving RuntimeDoc untouched and advancing FIFO; executor-kind routing prevents namespace collisions;
 - real crash injection before dispatch, after DispatchStarted and after effect completion for ReplaySafe and AmbiguousExternalEffect executors;
+- post-restart Pi status replay matching the bounded AuthorityStore projection and redacted reconcile code;
 - RuntimeDoc deletion/forgery followed by projection rebuild;
 - legacy launch/clear/debug/streaming behavior in default shadow mode;
 - `enforce` proving Park/Refuse cannot reach Pi, Host mutation helpers or any executor;
