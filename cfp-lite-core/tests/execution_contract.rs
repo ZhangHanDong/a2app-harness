@@ -312,14 +312,27 @@ fn test_execution_binding_snapshot_and_stable_identity() {
 #[test]
 fn test_execution_reducer_is_transactional_and_fail_closed() {
     let empty = ExecutionBook::new();
-    assert_failed_without_change(
-        &empty,
+    let unknown_execution_id =
+        stable_execution_id("never-requested", intent().intent_hash()).unwrap();
+    for transition in [
+        ExecutionTransition::DispatchStarted {
+            execution_id: unknown_execution_id.clone(),
+        },
         ExecutionTransition::ResultObserved {
-            execution_id: "unknown".into(),
+            execution_id: unknown_execution_id.clone(),
             result_ref: None,
         },
-        "execution_id",
-    );
+        ExecutionTransition::Failed {
+            execution_id: unknown_execution_id.clone(),
+            code: "unknown".into(),
+        },
+        ExecutionTransition::ReconcileRequired {
+            execution_id: unknown_execution_id,
+            code: "unknown".into(),
+        },
+    ] {
+        assert_failed_without_change(&empty, transition, "execution_id");
+    }
     let parked = GateBindingV1::try_new(
         "parked-source",
         intent(),
@@ -498,6 +511,22 @@ fn test_execution_reducer_is_transactional_and_fail_closed() {
         ExecutionState::ReconcileRequired
     );
     assert!(reconcile.to_snapshot().outbox.is_empty());
+    let reconcile_snapshot = reconcile.to_snapshot();
+    assert_eq!(
+        canonical_bytes(&ExecutionBook::try_from_snapshot(reconcile_snapshot.clone()).unwrap()),
+        canonical_bytes(&reconcile)
+    );
+    let replay_failed_before = canonical_bytes(&failed_after_dispatch);
+    let mut replay_reconcile_snapshot = failed_after_dispatch.to_snapshot();
+    replay_reconcile_snapshot.ledger[0].state = ExecutionState::ReconcileRequired;
+    replay_reconcile_snapshot.ledger[0].result_ref = None;
+    replay_reconcile_snapshot.ledger[0].code = Some("uncertain".into());
+    let error = ExecutionBook::try_from_snapshot(replay_reconcile_snapshot).unwrap_err();
+    assert_eq!(error.field(), Some("retry_class"));
+    assert_eq!(
+        canonical_bytes(&failed_after_dispatch),
+        replay_failed_before
+    );
     let observed_snapshot = observed.to_snapshot();
 
     for terminal in [

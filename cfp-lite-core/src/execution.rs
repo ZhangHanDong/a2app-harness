@@ -427,6 +427,14 @@ impl ExecutionLedgerEntry {
                 }
             }
             ExecutionState::Failed | ExecutionState::ReconcileRequired => {
+                if self.state == ExecutionState::ReconcileRequired
+                    && self.retry_class != RetryClass::AmbiguousExternalEffect
+                {
+                    return Err(invalid(
+                        "retry_class",
+                        "reconciliation requires an ambiguous external effect",
+                    ));
+                }
                 if self.result_ref.is_some() {
                     return Err(invalid("result_ref", "failure entry cannot have result"));
                 }
