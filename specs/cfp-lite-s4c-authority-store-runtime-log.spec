@@ -82,7 +82,7 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
 - harness/src/authority_store.rs
 - harness/tests/integration_smoke.rs
 - harness/Cargo.toml
-- Cargo.lock
+- ./Cargo.lock
 - makepad-host/tests/fork_notify_smoke.rs
 - .github/workflows/ci.yml
 - specs/cfp-lite-s4c-authority-store-runtime-log.spec
