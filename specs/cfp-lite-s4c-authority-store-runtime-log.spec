@@ -19,7 +19,8 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
 - 新 store 必须先写入并 `sync_all` 一个 generation/log_seq 均为0的 genesis frame，固定随机生成的 store UUID、空 AuthorityState 与 genesis hash，再 sync parent directory，之后才可创建 samod repo、开放端口或 spawn Host；所有后续 frame/snapshot/fence 都绑定同一 store ID
 - 每次打开 store 必须对 `authority.lock` 持有进程级 non-blocking exclusive advisory lock 直到 drop/进程退出；第二个并发 writer 必须立即 fail closed。每次成功取得锁生成新的 writer epoch，commit 同时校验调用方 expected generation，过期 generation/epoch 不得写入任何字节
 - durable WAL commit 必须包含 schema version、reducer version、单调 generation、writer epoch、前一 commit hash、state hash before/after、完整 post-transition IngressState snapshot、该提交新增的 RuntimeEvent、durable ack cursors after、Pi delivery outbox ops、execution ledger/outbox ops 与 projection/head 元数据；所有 map/set 的序列化顺序必须确定，但不得在每个commit复制完整RuntimeEvent历史
-- WAL frame 固定为等价的 `magic | payload_len | canonical commit JSON | BLAKE3(payload) | commit_marker`，长度与 marker 都有固定端序/常量。commit 先在内存完成全部 planner、event/outbox encoding 与 invariant 校验，再追加完整 frame 并对 WAL `sync_all`。只有 sync 成功才安装内存 state；写入/编码/sync Err 必须返回稳定错误并保持调用前内存视图，重启时最后一个缺少完整 checksum/commit marker 的 frame 视为未提交并可截断
+- WAL frame 固定为等价的 `magic | payload_len | canonical commit JSON | BLAKE3(payload) | commit_marker`，长度与 marker 都有固定端序/常量。commit 先在内存完成全部 planner、event/outbox encoding 与 invariant 校验，再追加 header/payload/checksum 并做 prepare `sync_all`，之后追加 commit marker 并做第二次 commit `sync_all`；只有第二次 sync 成功才安装内存 state
+- encode/pre-marker write/prepare-sync Err必须保持调用前内存view且不得留下有效marker；无法可靠truncate/sync回旧offset时Store进入poisoned状态并拒绝后续写。commit marker写入后的write/sync Err属于indeterminate outcome：不得安装内存state或继续写，必须poison并通过reopen按“完整有效marker=commit、缺失marker=truncate”唯一裁决，不能向调用方谎称已回滚
 - 任何中部损坏、或带完整 commit marker 但 JSON/版本/checksum/hash chain/generation/log sequence/state hash/invariant 任一不匹配的 frame 必须拒绝打开；不得跳过、自动修复或退回空 store。commit hash 必须覆盖完整 payload并链接前一条 commit
 - snapshot 必须包含 schema/reducer version、generation、head log sequence、head commit hash、WAL byte offset、完整 AuthorityState 与 checksum；checkpoint 采用同目录临时文件写入、file sync、atomic rename、parent directory sync。有效但落后于 WAL 的 snapshot 允许从精确 frame boundary 继续重放
 - snapshot 存在时，JSON/checksum/reducer version/generation/head hash/cursor/offset 任一损坏或越界必须 fail closed，即使 WAL 仍完整也不得静默删除 snapshot 后继续；临时 snapshot 文件不构成有效 snapshot，可忽略
@@ -50,8 +51,8 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
 - `WriterFence` 精确绑定 `store_id`、本次open的writer epoch与expected generation；store ID是genesis固定的UUID，writer epoch是每次成功取得锁后新生成的UUID，两者都不得来自Host/Pi/CRDT输入
 - `AuthorityState` 至少包含 store ID、generation、writer-independent IngressState snapshot、按 log_seq 排列的 RuntimeEventLog、event-id index、durable ack cursors、Pi delivery outbox、execution ledger/outbox 与 deterministic RuntimeProjection；所有权威集合使用稳定顺序容器
 - WAL 每一 frame 是一个完整 `AuthorityCommitV1`：保存post-transition IngressState snapshot、ack cursors after、本次appended events与outbox/ledger ops，不复制既有RuntimeEvent历史；恢复按frame应用delta并验证before/after state hash，不能信任一个未经reducer重算的projection
-- snapshot checkpoint 是显式/周期性优化；WAL `sync_all` 成功即代表 commit durable，snapshot 写失败只报告 checkpoint 失败而不撤销先前 commit
-- uncommitted partial WAL tail 只定义为最后一个完整 commit marker 后的不完整 frame；恢复先截断该尾部，再验证所有完整 frames。完整 frame 损坏一律 fail closed
+- snapshot checkpoint 是显式/周期性优化；WAL commit marker的第二次 `sync_all` 成功即代表commit durable，snapshot写失败只报告checkpoint失败而不撤销先前commit
+- uncommitted partial WAL tail 只定义为最后一个完整 commit marker 后的不完整 frame；恢复先截断并sync回最后有效offset，再验证所有完整 frames。完整 frame 损坏一律 fail closed
 - core snapshot schema 使用公开的 versioned DTO与 `IngressState::to_snapshot` / `IngressState::try_from_snapshot` 等价 API；restore Err 使用稳定 code/field且不泄漏值
 - RuntimeEvent body 使用版本化 enum，至少有 `InteractionProposed` 与 `InteractionRejected`；proposed只保存canonical payload hash而非完整payload，projection按event_id/request/app建立确定性状态并输出canonical projection hash
 - AuthorityStore ingress API接受 S4a `IngressTransition` 和 expected generation，在写 WAL前构造 event/outbox/ack post-state并完整校验。调用方只有在 commit返回新 state后才能发布任何投影
@@ -127,7 +128,7 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
   假设同一stream含buffered sequence 3、accepted sequence 1、Rejected sequence 2以及可注入encode/write/sync失败的临时store
   当依次提交transition并在各故障点重试
   那么Buffered next state也durable；gap闭合一次原子追加2的rejected与3的proposed，log_seq连续，ack到3，accepted Pi outbox按1/3有序
-  并且每个故障返回后内存view与最后durable generation不变；精确Duplicate、Conflict和unbindable Err不新增record/generation/event/outbox，reopen后每个event_id仍恰好一次
+  并且pre-marker故障返回后内存view与最后durable generation不变；marker后的indeterminate故障poison当前句柄，reopen按marker唯一恢复为旧或新generation且不出现半提交；精确Duplicate、Conflict和unbindable Err不新增record/generation/event/outbox，reopen后每个event_id仍恰好一次
 
 场景: WAL 与 snapshot 恢复严格 fail closed
   测试:
@@ -234,7 +235,7 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
 - 不创建 ExecutionRequested/DispatchStarted/ResultObserved，不实现 external effect dispatcher 或 reconcile UI
 - 不持久化 ReviewChain，不创建 ReviewProjection，不接收 approve/reject/defer/withdraw/expire
 - 不把 legacy Pi→Harness launch/debug/streaming/clear 全量事件化；本阶段仅 typed Host ingress 进入 RuntimeEventLog
-- 不把 token streaming delta、完整模型输出、Splash source、完整prompt/system prompt、claimed secret或敏感错误栈写入 RuntimeEventLog；pending Pi outbox为实现重启投递可暂存其精确typed消息，本阶段不宣称已完成静态加密或日志compaction
+- 不把 token streaming delta、完整模型输出、Splash source、完整prompt/system prompt、claimed secret或敏感错误栈写入 RuntimeEvent对象；为恢复gap与Pi投递，AuthorityStore的旧WAL frame可能继续含有bounded pending-ingress状态或精确typed outbox body，即使后续已逻辑terminal/removal。本阶段明确不提供静态加密、secure erasure或WAL compaction，不得把“RuntimeEvent已哈希”误述成磁盘上没有payload历史
 - 不新增Pi application-level delivery ack，也不把本地WebSocket write success描述为Pi已收到/已处理；端到端delivery acknowledgement留待后续协议版本
 - 不提供多机共享 AuthorityStore、远程锁、数据库、sealed chunk rotation/compaction或自动 reducer migration
 - 不宣称本机 advisory lock 是分布式 fencing，也不宣称同一OS用户下的Host已被sandbox/ACL绝对阻止访问文件；S4c只证明产品依赖、API、env与CRDT中没有写路径
