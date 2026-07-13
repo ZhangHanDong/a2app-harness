@@ -18,7 +18,7 @@ IngressDoc wire schema。本阶段把输入校验、transport principal 绑定�
 - `claimed_actor` 永远只是不可信声明；`AcceptedIngress.principal` 只能来自处理器调用方传入的非空 transport `Principal`
 - `producer_id` 也是不可信 wire 字段；内部 stream key 与 ack namespace 必须绑定 `(transport Principal.id, producer_id)`，不同 principal 不得共享 pending、sequence 或 ack cursor
 - wire 先无损转换为 core `RawIngressItem`；pure planner 必须在 JSON parse 前检查 raw UTF-8 字节数，再 parse 为 typed payload，并按 canonical JSON 字节数与递归深度校验；不得允许大段空白或重复键在 canonical 后缩小而绕过前置资源上限
-- 上限固定为：protocol 必须为 `cfp-lite/0.1`，Principal ID、producer/ingress/request/app ID、claimed_actor.kind 与 claimed_actor.id 各 128 UTF-8 bytes，action 128 ASCII bytes，created_at 64 UTF-8 bytes，raw payload 65536 bytes，canonical payload 65536 bytes，JSON container depth 32
+- 上限固定为：protocol 必须为 `cfp-lite/0.1`，Principal ID、producer/ingress/request/app ID、claimed_actor.kind 与 claimed_actor.id 各 128 UTF-8 bytes，action 128 ASCII bytes，created_at 64 UTF-8 bytes，raw payload 131072 bytes，canonical payload 65536 bytes，JSON container depth 32
 - action 只允许非空 ASCII 字母、数字、`-`、`_` 与由单个 `.` 分隔的非空 segment；不得含 `*`、空 segment、首尾 `.`、空白或非 ASCII 字符
 - producer sequence 从 1 开始；每个 producer 的 ack cursor 初值为 0，只能跨过已经终态处理的连续 sequence，不得因先看到更大的乱序 sequence 而跳跃
 - 同一 `ingress_id` 全局只允许一个 EventSink accept；同一 producer/sequence 只允许绑定一个 ingress item。完整 item fingerprint 相同的精确重放返回 Duplicate；相同 ingress ID 或相同位置绑定不同 fingerprint 返回 Conflict，二者都不得第二次调用 sink
