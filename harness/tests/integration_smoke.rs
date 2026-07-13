@@ -7,7 +7,7 @@ use autosurgeon::hydrate;
 use futures::{SinkExt, StreamExt};
 use samod::{ConnDirection, DocumentId, Repo};
 use serde_json::{Value, json};
-use shared::{AgentDoc, AppStatus, JSON_WS_PORT, SAMOD_WS_PORT};
+use shared::{AgentDoc, AppStatus, IngressDoc, JSON_WS_PORT, SAMOD_WS_PORT};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::time::{Duration, Instant, sleep, timeout};
@@ -57,9 +57,15 @@ async fn smoke_json_ws_launch_clear_debug_streaming() {
 }
 
 async fn run_json_ws_projection_flow() -> Result<(), String> {
-    let doc_id_str = wait_for_doc_id(MAX_WAIT).await?;
+    let doc_id_str = wait_for_http_id("/doc_id", MAX_WAIT).await?;
+    let ingress_doc_id_str = wait_for_http_id("/ingress_doc_id", MAX_WAIT).await?;
+    if doc_id_str.trim() == ingress_doc_id_str.trim() {
+        return Err("runtime and ingress document IDs must be distinct".to_string());
+    }
     let doc_id = DocumentId::from_str(doc_id_str.trim())
         .map_err(|err| format!("parse doc id '{doc_id_str}': {err}"))?;
+    let ingress_doc_id = DocumentId::from_str(ingress_doc_id_str.trim())
+        .map_err(|err| format!("parse ingress doc id '{ingress_doc_id_str}': {err}"))?;
 
     let repo = Repo::build_tokio().load().await;
     let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
@@ -68,6 +74,23 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
         .connect_tungstenite(samod_socket, ConnDirection::Outgoing)
         .map_err(|err| format!("attach websocket to samod repo: {err:?}"))?;
     let doc_handle = wait_for_doc_handle(&repo, doc_id).await?;
+    let ingress_doc_handle = wait_for_doc_handle(&repo, ingress_doc_id).await?;
+    let runtime_doc = doc_handle
+        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+        .map_err(|err| format!("hydrate runtime document: {err}"))?;
+    let ingress_doc = ingress_doc_handle
+        .with_document(|doc| hydrate::<_, IngressDoc>(doc))
+        .map_err(|err| format!("hydrate ingress document: {err}"))?;
+    if runtime_doc != AgentDoc::default() {
+        return Err(format!(
+            "runtime document did not start as exact AgentDoc::default(): {runtime_doc:?}"
+        ));
+    }
+    if ingress_doc != IngressDoc::default() {
+        return Err(format!(
+            "ingress document did not start as exact IngressDoc::default(): {ingress_doc:?}"
+        ));
+    }
 
     let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
     let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
@@ -258,9 +281,9 @@ impl Drop for HarnessChildGuard {
     }
 }
 
-async fn wait_for_doc_id(max_wait: Duration) -> Result<String, String> {
+async fn wait_for_http_id(path: &str, max_wait: Duration) -> Result<String, String> {
     let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{JSON_WS_PORT}/doc_id");
+    let url = format!("http://127.0.0.1:{JSON_WS_PORT}{path}");
     let started = Instant::now();
 
     while started.elapsed() < max_wait {
@@ -269,8 +292,8 @@ async fn wait_for_doc_id(max_wait: Duration) -> Result<String, String> {
             Ok(Ok(response)) => match timeout(remaining, response.text()).await {
                 Ok(Ok(body)) if !body.trim().is_empty() => return Ok(body),
                 Ok(Ok(_)) => {}
-                Ok(Err(err)) => return Err(format!("read doc_id body: {err}")),
-                Err(_) => return Err("timed out reading /doc_id body".to_string()),
+                Ok(Err(err)) => return Err(format!("read {path} body: {err}")),
+                Err(_) => return Err(format!("timed out reading {path} body")),
             },
             Ok(Err(_)) => {}
             Err(_) => break,
@@ -278,7 +301,7 @@ async fn wait_for_doc_id(max_wait: Duration) -> Result<String, String> {
         sleep(POLL_INTERVAL).await;
     }
 
-    Err("timed out waiting for /doc_id".to_string())
+    Err(format!("timed out waiting for {path}"))
 }
 
 async fn connect_websocket_with_retry(

@@ -1,17 +1,18 @@
 use std::env;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::routing::get;
-use axum::Router;
 use futures::{SinkExt, StreamExt};
 use samod::DocHandle;
 use serde::{Deserialize, Serialize};
-use shared::AgentDoc;
+use shared::{AgentDoc, IngressDoc};
 use tokio::runtime::Runtime;
 
 // ── Ports ────────────────────────────────────────────────────────────────
@@ -32,7 +33,11 @@ enum PiToHarnessMsg {
     #[serde(rename = "clear")]
     Clear { app_id: String },
     #[serde(rename = "debug")]
-    Debug { app_id: String, command: String, params: String },
+    Debug {
+        app_id: String,
+        command: String,
+        params: String,
+    },
     #[serde(rename = "send_pi_response")]
     SendPiResponse { app_id: String, data: String },
     #[serde(rename = "send_streaming_delta")]
@@ -59,7 +64,132 @@ enum HarnessToPiMsg {
     #[serde(rename = "debug_response")]
     DebugResponse { app_id: String, result: String },
     #[serde(rename = "doc_state")]
-    DocState { app_id: Option<String>, user_response: Option<String>, error_message: Option<String>, status: Option<String>, pi_response: Option<String>, panic_backtrace: Option<String> },
+    DocState {
+        app_id: Option<String>,
+        user_response: Option<String>,
+        error_message: Option<String>,
+        status: Option<String>,
+        pi_response: Option<String>,
+        panic_backtrace: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostChannelIdentity {
+    host_channel_id: uuid::Uuid,
+    producer_id: String,
+    transport_principal_id: String,
+}
+
+impl HostChannelIdentity {
+    fn from_uuid(host_channel_id: uuid::Uuid) -> Self {
+        Self {
+            producer_id: format!("makepad-host:{host_channel_id}"),
+            transport_principal_id: format!("transport:makepad-host:{host_channel_id}"),
+            host_channel_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostSpawnConfig {
+    binary_path: PathBuf,
+    runtime_doc_id: String,
+    ingress_doc_id: String,
+    producer_id: String,
+    ws_url: String,
+    ready_marker: String,
+    transport_principal_id: String,
+}
+
+impl HostSpawnConfig {
+    fn new(
+        binary_path: impl Into<PathBuf>,
+        runtime_doc_id: impl Into<String>,
+        ingress_doc_id: impl Into<String>,
+        ws_url: impl Into<String>,
+        ready_marker: impl Into<String>,
+        identity: &HostChannelIdentity,
+    ) -> Result<Self, &'static str> {
+        let runtime_doc_id = runtime_doc_id.into();
+        let ingress_doc_id = ingress_doc_id.into();
+        if runtime_doc_id == ingress_doc_id {
+            return Err("runtime and ingress document IDs must be distinct");
+        }
+
+        Ok(Self {
+            binary_path: binary_path.into(),
+            runtime_doc_id,
+            ingress_doc_id,
+            producer_id: identity.producer_id.clone(),
+            ws_url: ws_url.into(),
+            ready_marker: ready_marker.into(),
+            transport_principal_id: identity.transport_principal_id.clone(),
+        })
+    }
+
+    fn binary_path(&self) -> &Path {
+        &self.binary_path
+    }
+
+    fn env_projection(&self) -> Vec<(&'static str, &str)> {
+        vec![
+            ("MAKEPAD_HOST_DOC_ID", &self.runtime_doc_id),
+            ("MAKEPAD_HOST_INGRESS_DOC_ID", &self.ingress_doc_id),
+            ("MAKEPAD_HOST_PRODUCER_ID", &self.producer_id),
+            ("MAKEPAD_HOST_WS_URL", &self.ws_url),
+            ("MAKEPAD_HOST_READY_MARKER", &self.ready_marker),
+        ]
+    }
+
+    fn transport_principal_id(&self) -> &str {
+        &self.transport_principal_id
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary_path);
+        for (key, value) in self.env_projection() {
+            command.env(key, value);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        command
+    }
+}
+
+fn fresh_agent_document() -> automerge::Automerge {
+    let mut document = automerge::Automerge::new();
+    let mut tx = document.transaction();
+    autosurgeon::reconcile(&mut tx, &AgentDoc::default()).expect("reconcile default agent doc");
+    tx.commit();
+    document
+}
+
+fn fresh_ingress_document() -> automerge::Automerge {
+    let mut document = automerge::Automerge::new();
+    let mut tx = document.transaction();
+    autosurgeon::reconcile(&mut tx, &IngressDoc::default()).expect("reconcile default ingress doc");
+    tx.commit();
+    document
+}
+
+async fn create_runtime_and_ingress_documents(repo: &samod::Repo) -> (DocHandle, DocHandle) {
+    let runtime_doc = repo
+        .create(fresh_agent_document())
+        .await
+        .expect("create runtime document");
+    let ingress_doc = repo
+        .create(fresh_ingress_document())
+        .await
+        .expect("create ingress document");
+    assert_ne!(
+        runtime_doc.document_id(),
+        ingress_doc.document_id(),
+        "runtime and ingress documents must have distinct IDs"
+    );
+    (runtime_doc, ingress_doc)
 }
 
 // ── Startup ──────────────────────────────────────────────────────────────
@@ -95,46 +225,25 @@ async fn background_main(headless: bool) {
     // See samod docs: Repo::build_tokio() returns RepoBuilder<InMemoryStorage, ...>
     let repo = samod::Repo::build_tokio().load().await;
 
-    // Create a fresh in-memory automerge document with default AgentDoc
-    let mut initial = automerge::Automerge::new();
-    {
-        let mut tx = initial.transaction();
-        autosurgeon::reconcile(&mut tx, &AgentDoc::default())
-            .expect("reconcile default agent doc");
-        tx.commit();
-    }
-
-    let doc_handle = repo
-        .create(initial)
-        .await
-        .expect("create shared document");
-
-    // Safety: clear all fields in case the default had any non-null values.
-    // Even though we create a fresh doc, this ensures determinism.
-    doc_handle.with_document(|doc| {
-        use autosurgeon::{hydrate, reconcile};
-        let mut agent: AgentDoc = hydrate(doc).unwrap_or_default();
-        agent.pending_app = None;
-        agent.extension_requests = false;
-        agent.should_exit = false;
-        agent.user_response = None;
-        agent.error_message = None;
-        agent.debug_command = None;
-        agent.debug_response = None;
-        let mut tx = doc.transaction();
-        reconcile(&mut tx, &agent).expect("reconcile");
-        tx.commit();
-    });
+    let (doc_handle, ingress_doc_handle) = create_runtime_and_ingress_documents(&repo).await;
 
     let doc_id = doc_handle.document_id().to_string();
-    eprintln!("[harness] shared doc ID: {doc_id}");
+    let ingress_doc_id = ingress_doc_handle.document_id().to_string();
+    let host_identity = HostChannelIdentity::from_uuid(uuid::Uuid::new_v4());
+    eprintln!("[harness] runtime doc ID: {doc_id}");
+    eprintln!("[harness] ingress doc ID: {ingress_doc_id}");
+    eprintln!(
+        "[harness] host channel: {} principal: {}",
+        host_identity.host_channel_id, host_identity.transport_principal_id
+    );
 
     // ── 2. Set up samod WS server for makepad-host ─────────────────
     // In samod 0.6.1, accept_axum is called directly on the Repo.
     let repo_clone = repo.clone();
     tokio::spawn(async move {
-        let ws_app = Router::new()
-            .route("/sync", get(move |ws: WebSocketUpgrade| {
+        let ws_app = Router::new().route(
+            "/sync",
+            get(move |ws: WebSocketUpgrade| {
                 let repo = repo_clone.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
@@ -143,7 +252,8 @@ async fn background_main(headless: bool) {
                         }
                     })
                 }
-            }));
+            }),
+        );
         let addr = SocketAddr::from(([127, 0, 0, 1], SAMOD_WS_PORT));
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
@@ -165,7 +275,9 @@ async fn background_main(headless: bool) {
             // Same directory as the harness binary
             let mut p = bin.parent().unwrap().to_path_buf();
             p.push("makepad-host");
-            if p.exists() { p } else {
+            if p.exists() {
+                p
+            } else {
                 // Fallback: try sibling directory
                 let mut p = bin.parent().unwrap().parent().unwrap().to_path_buf();
                 p.push("makepad-host");
@@ -183,17 +295,24 @@ async fn background_main(headless: bool) {
             p
         };
 
-        eprintln!("[harness] spawning makepad-host: {}", makepad_bin.display());
-
-        match Command::new(&makepad_bin)
-            .env("MAKEPAD_HOST_DOC_ID", &doc_id)
-            .env("MAKEPAD_HOST_WS_URL", format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync"))
-            .env("MAKEPAD_HOST_READY_MARKER", &ready_marker)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
+        let spawn_config = HostSpawnConfig::new(
+            makepad_bin,
+            &doc_id,
+            &ingress_doc_id,
+            format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync"),
+            &ready_marker,
+            &host_identity,
+        )
+        .expect("runtime and ingress document IDs must differ");
+        eprintln!(
+            "[harness] spawning makepad-host: {}",
+            spawn_config.binary_path().display()
+        );
+        eprintln!(
+            "[harness] host transport principal: {}",
+            spawn_config.transport_principal_id()
+        );
+        match spawn_config.command().spawn() {
             Ok(child) => {
                 makepad_child = Some(child);
                 eprintln!("[harness] makepad-host spawned, waiting for ready marker...");
@@ -215,7 +334,9 @@ async fn background_main(headless: bool) {
                 if ready {
                     eprintln!("[harness] makepad-host is ready");
                 } else {
-                    eprintln!("[harness] WARNING: makepad-host did not become ready within timeout");
+                    eprintln!(
+                        "[harness] WARNING: makepad-host did not become ready within timeout"
+                    );
                 }
                 let _ = std::fs::remove_file(&ready_marker);
             }
@@ -238,27 +359,41 @@ async fn background_main(headless: bool) {
 
     let bridge_for_ws = bridge.clone();
     let doc_id_for_http = doc_id.clone();
+    let ingress_doc_id_for_http = ingress_doc_id.clone();
     tokio::spawn(async move {
-        // Serve both the JSON WS endpoint and a /doc_id HTTP endpoint
-        let ws_routes = Router::new()
-            .route("/", get(move |ws: WebSocketUpgrade| {
+        // Serve the JSON WS endpoint and both document-ID HTTP endpoints.
+        let ws_routes = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
                 let bridge = bridge_for_ws.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         handle_pi_ws(socket, bridge).await;
                     })
                 }
-            }));
-        let info_routes = Router::new().route(
-            "/doc_id",
-            get({
-                let doc_id = doc_id_for_http.clone();
-                move || {
-                    let body = doc_id.clone();
-                    async move { body }
-                }
             }),
         );
+        let info_routes = Router::new()
+            .route(
+                "/doc_id",
+                get({
+                    let doc_id = doc_id_for_http.clone();
+                    move || {
+                        let body = doc_id.clone();
+                        async move { body }
+                    }
+                }),
+            )
+            .route(
+                "/ingress_doc_id",
+                get({
+                    let doc_id = ingress_doc_id_for_http.clone();
+                    move || {
+                        let body = doc_id.clone();
+                        async move { body }
+                    }
+                }),
+            );
         let json_app = Router::new().merge(ws_routes).merge(info_routes);
         let addr = SocketAddr::from(([127, 0, 0, 1], JSON_WS_PORT));
         // Kill stale processes on port
@@ -309,7 +444,17 @@ async fn background_main(headless: bool) {
             continue;
         }
 
-        let (has_response, version, app_id, status, error_message, debug_response, _streaming_text, exit, panic_bt) = doc_handle.with_document(|doc| {
+        let (
+            has_response,
+            version,
+            app_id,
+            status,
+            error_message,
+            debug_response,
+            _streaming_text,
+            exit,
+            panic_bt,
+        ) = doc_handle.with_document(|doc| {
             use autosurgeon::hydrate;
             let agent: AgentDoc = hydrate(doc).unwrap_or_default();
             let app_id = agent.pending_app.as_ref().map(|a| a.id.clone());
@@ -317,7 +462,17 @@ async fn background_main(headless: bool) {
                 shared::AppStatus::Pending => "Pending".to_string(),
                 shared::AppStatus::Launched => "Launched".to_string(),
             });
-            (agent.user_response.clone(), agent.user_response_version, app_id, status, agent.error_message.clone(), agent.debug_response.clone(), agent.streaming_text, agent.should_exit, agent.panic_backtrace.clone())
+            (
+                agent.user_response.clone(),
+                agent.user_response_version,
+                app_id,
+                status,
+                agent.error_message.clone(),
+                agent.debug_response.clone(),
+                agent.streaming_text,
+                agent.should_exit,
+                agent.panic_backtrace.clone(),
+            )
         });
 
         // Push user_response to pi if version changed
@@ -492,8 +647,14 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
         };
 
         match parsed {
-            PiToHarnessMsg::Launch { app_id, splash_body } => {
-                eprintln!("[harness] pi: launch app '{app_id}' ({} chars)", splash_body.len());
+            PiToHarnessMsg::Launch {
+                app_id,
+                splash_body,
+            } => {
+                eprintln!(
+                    "[harness] pi: launch app '{app_id}' ({} chars)",
+                    splash_body.len()
+                );
 
                 // First write: set Pending status
                 doc_handle.with_document(|doc| {
@@ -531,14 +692,22 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
                     tx.commit();
                 });
             }
-            PiToHarnessMsg::Debug { app_id, command, params } => {
+            PiToHarnessMsg::Debug {
+                app_id,
+                command,
+                params,
+            } => {
                 eprintln!("[harness] pi: debug '{command}' on app '{app_id}'");
 
                 // For interactive commands, signal the bridge loop to clear
                 // user_response tracking so the response is forwarded even if
                 // its value hasn't changed (e.g. toggle stays "true").
                 if command == "click" || command == "type_text" {
-                    bridge.lock().await.pending_interaction.store(true, Ordering::SeqCst);
+                    bridge
+                        .lock()
+                        .await
+                        .pending_interaction
+                        .store(true, Ordering::SeqCst);
                 }
 
                 doc_handle.with_document(|doc| {
@@ -594,7 +763,10 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
             }
 
             PiToHarnessMsg::SendStreamingEnd { app_id, final_text } => {
-                eprintln!("[harness] pi: streaming end to app '{app_id}': {} chars", final_text.len());
+                eprintln!(
+                    "[harness] pi: streaming end to app '{app_id}': {} chars",
+                    final_text.len()
+                );
 
                 doc_handle.with_document(|doc| {
                     use autosurgeon::{hydrate, reconcile};
@@ -614,7 +786,10 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
             }
 
             PiToHarnessMsg::SendPiResponse { app_id, data } => {
-                eprintln!("[harness] pi: send_pi_response to app '{app_id}': {} chars", data.len());
+                eprintln!(
+                    "[harness] pi: send_pi_response to app '{app_id}': {} chars",
+                    data.len()
+                );
 
                 doc_handle.with_document(|doc| {
                     use autosurgeon::{hydrate, reconcile};
@@ -680,5 +855,75 @@ fn kill_process_on_port(port: u16) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_makepad_host_spawn_contract() {
+        let channel_id = uuid::Uuid::parse_str("123e4567-e89b-42d3-a456-426614174000")
+            .expect("fixed UUID should parse");
+        let identity = HostChannelIdentity::from_uuid(channel_id);
+
+        assert_eq!(identity.host_channel_id, channel_id);
+        assert_eq!(
+            identity.producer_id,
+            "makepad-host:123e4567-e89b-42d3-a456-426614174000"
+        );
+        assert_eq!(
+            identity.transport_principal_id,
+            "transport:makepad-host:123e4567-e89b-42d3-a456-426614174000"
+        );
+
+        let config = HostSpawnConfig::new(
+            "/workspace/target/debug/makepad-host",
+            "runtime-doc-fixed",
+            "ingress-doc-fixed",
+            "ws://127.0.0.1:2342/sync",
+            "/tmp/makepad-host-ready-fixed.marker",
+            &identity,
+        )
+        .expect("different document IDs should produce a spawn config");
+
+        assert_eq!(
+            config.binary_path(),
+            Path::new("/workspace/target/debug/makepad-host")
+        );
+        assert_eq!(
+            config.env_projection(),
+            vec![
+                ("MAKEPAD_HOST_DOC_ID", "runtime-doc-fixed"),
+                ("MAKEPAD_HOST_INGRESS_DOC_ID", "ingress-doc-fixed"),
+                (
+                    "MAKEPAD_HOST_PRODUCER_ID",
+                    "makepad-host:123e4567-e89b-42d3-a456-426614174000"
+                ),
+                ("MAKEPAD_HOST_WS_URL", "ws://127.0.0.1:2342/sync"),
+                (
+                    "MAKEPAD_HOST_READY_MARKER",
+                    "/tmp/makepad-host-ready-fixed.marker"
+                ),
+            ]
+        );
+        assert_eq!(
+            config.transport_principal_id(),
+            "transport:makepad-host:123e4567-e89b-42d3-a456-426614174000"
+        );
+        assert!(
+            HostSpawnConfig::new(
+                "/workspace/target/debug/makepad-host",
+                "same-doc",
+                "same-doc",
+                "ws://127.0.0.1:2342/sync",
+                "/tmp/makepad-host-ready-fixed.marker",
+                &identity,
+            )
+            .is_err(),
+            "runtime and ingress document IDs must remain distinct"
+        );
     }
 }
