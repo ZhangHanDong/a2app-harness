@@ -139,6 +139,7 @@ Commit: `feat(core): add deterministic runtime event projection`
 **Files:**
 - Modify: `shared/src/lib.rs`
 - Create: `shared/tests/authority_head_contract.rs`
+- Modify: `shared/tests/ingress_doc_contract.rs` (only add `authority_head: None` to the existing complete `AgentDoc` compatibility literal)
 
 - [ ] **Step 1: Write the AuthorityHead boundary RED**
 
@@ -146,7 +147,7 @@ Add `test_authority_head_runtime_doc_round_trip_and_boundary`. Require an Autome
 
 - [ ] **Step 2: Add only the disposable projection**
 
-Define `AuthorityHead` with the five exact public wire fields and add `authority_head: Option<AuthorityHead>` to `AgentDoc`. Keep `AgentDoc::default().authority_head == None`, preserve all legacy defaults, and derive only the autosurgeon/clone/equality traits needed for CRDT projection. Do not add any conversion from AuthorityHead into an authorization input.
+Define `AuthorityHead` with the five exact public wire fields and add `authority_head: Option<AuthorityHead>` to `AgentDoc`. Keep `AgentDoc::default().authority_head == None`, preserve all legacy defaults, and derive only the autosurgeon/clone/equality traits needed for CRDT projection. Update the one pre-existing full `AgentDoc` test literal with explicit `authority_head: None`; make no other edit in that compatibility test. Do not add any conversion from AuthorityHead into an authorization input.
 
 - [ ] **Step 3: Verify and review**
 
@@ -154,7 +155,7 @@ Define `AuthorityHead` with the five exact public wire fields and add `authority
 cargo test -p shared test_authority_head_runtime_doc_round_trip_and_boundary
 cargo test -p shared
 cargo test -p harness test_makepad_host_spawn_contract
-rustfmt --edition 2024 --check shared/src/lib.rs shared/tests/authority_head_contract.rs
+rustfmt --edition 2024 --check shared/src/lib.rs shared/tests/authority_head_contract.rs shared/tests/ingress_doc_contract.rs
 git diff --check
 ```
 

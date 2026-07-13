@@ -76,6 +76,7 @@ execution ledger/outbox 类型；不调用 capability gate、不执行 action、
 - cfp-lite-core/tests/dependency_discipline.rs
 - shared/src/lib.rs
 - shared/tests/authority_head_contract.rs
+- shared/tests/ingress_doc_contract.rs
 - harness/src/main.rs
 - harness/src/ingress.rs
 - harness/src/authority_store.rs
