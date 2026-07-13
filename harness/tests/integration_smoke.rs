@@ -8,7 +8,7 @@ use autosurgeon::hydrate;
 use futures::{SinkExt, StreamExt};
 use samod::{ConnDirection, DocumentId, Repo};
 use serde_json::{Value, json};
-use shared::cfp_lite::ExecutionIntent;
+use shared::cfp_lite::{ExecutionIntent, RUNTIME_REDUCER_VERSION, RuntimeProjection};
 use shared::{
     AgentDoc, AppStatus, IngressAck, IngressDoc, JSON_WS_PORT, NotifyInboxItem, SAMOD_WS_PORT,
     WireClaimedActor,
@@ -89,9 +89,25 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     let ingress_doc = ingress_doc_handle
         .with_document(|doc| hydrate::<_, IngressDoc>(doc))
         .map_err(|err| format!("hydrate ingress document: {err}"))?;
-    if runtime_doc != AgentDoc::default() {
+    let mut expected_runtime = AgentDoc::default();
+    expected_runtime.authority_head = runtime_doc.authority_head.clone();
+    if runtime_doc != expected_runtime {
         return Err(format!(
-            "runtime document did not start as exact AgentDoc::default(): {runtime_doc:?}"
+            "runtime document legacy fields did not start at exact defaults: {runtime_doc:?}"
+        ));
+    }
+    let authority_head = runtime_doc
+        .authority_head
+        .as_ref()
+        .ok_or_else(|| "runtime document is missing recovered genesis authority head".to_owned())?;
+    if authority_head.store_generation != 0
+        || authority_head.head_log_seq != 0
+        || authority_head.reducer_version != RUNTIME_REDUCER_VERSION
+        || authority_head.projection_hash != RuntimeProjection::default().projection_hash()
+        || !is_lower_hex_hash(&authority_head.head_commit_hash)
+    {
+        return Err(format!(
+            "runtime document genesis authority head is invalid: {authority_head:?}"
         ));
     }
     if ingress_doc != IngressDoc::default() {
@@ -383,6 +399,13 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     eprintln!("[test] CRDT clear: pending_app=None");
 
     Ok(())
+}
+
+fn is_lower_hex_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 struct HarnessChildGuard {

@@ -433,6 +433,16 @@ impl AuthorityStore {
         &self.state
     }
 
+    pub(crate) fn authority_head(&self) -> shared::AuthorityHead {
+        shared::AuthorityHead {
+            store_generation: self.state.generation,
+            head_log_seq: self.state.head_log_seq(),
+            reducer_version: RUNTIME_REDUCER_VERSION,
+            head_commit_hash: self.head_commit_hash.clone(),
+            projection_hash: self.state.projection.projection_hash.clone(),
+        }
+    }
+
     pub(crate) fn fence(&self) -> WriterFence {
         WriterFence {
             store_id: self.state.store_id.clone(),
@@ -1017,6 +1027,11 @@ impl AuthorityStore {
     #[cfg(test)]
     fn test_inject_io_fault(&mut self, fault: TestIoFault) {
         assert!(self.io_fault.replace(fault).is_none());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_inject_next_prepare_sync_failure(&mut self) {
+        self.test_inject_io_fault(TestIoFault::PrepareSync);
     }
 
     #[cfg(test)]

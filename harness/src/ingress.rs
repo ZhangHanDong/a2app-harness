@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(test)]
 use std::sync::Arc;
 
 use automerge::transaction::Transactable;
 use automerge::{Automerge, ObjType, ROOT, ReadDoc, Value};
 use serde::{Deserialize, Serialize};
 use shared::cfp_lite::{
-    AcceptedIngress, EventSink, IngressOutcome, IngressProcessError, IngressProcessor,
-    IngressStreamKey, Principal, canonical_json,
+    AcceptedIngress, IngressOutcome, IngressStreamKey, Principal, canonical_json,
 };
 use shared::{IngressAck, NotifyInboxItem};
-use tokio::sync::mpsc;
+
+use crate::authority_store::{AuthorityIngressError, AuthorityState, AuthorityStore};
 
 pub(crate) const ACK_RETENTION: u64 = 32;
 
@@ -97,76 +98,9 @@ pub(crate) fn sort_notify_items_deterministically(items: &mut [NotifyInboxItem])
     });
 }
 
+#[cfg(test)]
 pub(crate) type EncodeFn =
     Arc<dyn Fn(&AcceptedIngress) -> Result<String, EncodeError> + Send + Sync>;
-
-pub(crate) struct QueuedPiSink {
-    queue: VecDeque<String>,
-    encoder: EncodeFn,
-}
-
-impl QueuedPiSink {
-    pub(crate) fn new() -> Self {
-        Self::with_encoder(Arc::new(encode_interaction_proposed))
-    }
-
-    pub(crate) fn with_encoder(encoder: EncodeFn) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            encoder,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queue_len(&self) -> usize {
-        self.queue.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> &VecDeque<String> {
-        &self.queue
-    }
-
-    pub(crate) fn flush(&mut self, sender: Option<&mpsc::UnboundedSender<String>>) -> FlushResult {
-        let Some(sender) = sender else {
-            return FlushResult::NoReceiver;
-        };
-
-        let mut handed_off = 0;
-        while let Some(message) = self.queue.front() {
-            if sender.send(message.clone()).is_err() {
-                return FlushResult::ClosedReceiver;
-            }
-            self.queue.pop_front();
-            handed_off += 1;
-        }
-        FlushResult::Drained(handed_off)
-    }
-}
-
-impl Default for QueuedPiSink {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventSink<EncodeError> for QueuedPiSink {
-    fn commit_batch(&mut self, batch: &[AcceptedIngress]) -> Result<(), EncodeError> {
-        let encoded = batch
-            .iter()
-            .map(|accepted| (self.encoder)(accepted))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.queue.extend(encoded);
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FlushResult {
-    NoReceiver,
-    ClosedReceiver,
-    Drained(usize),
-}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AckProjection {
@@ -174,6 +108,26 @@ pub(crate) struct AckProjection {
 }
 
 impl AckProjection {
+    pub(crate) fn from_authority_state(state: &AuthorityState) -> Self {
+        let cursors = state
+            .ack_cursors
+            .iter()
+            .flat_map(|(principal_id, producers)| {
+                producers.iter().filter_map(move |(producer_id, cursor)| {
+                    (*cursor != 0).then_some((
+                        IngressStreamKey {
+                            principal_id: principal_id.clone(),
+                            producer_id: producer_id.clone(),
+                        },
+                        *cursor,
+                    ))
+                })
+            })
+            .collect();
+        Self { cursors }
+    }
+
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, outcomes: &[IngressOutcome]) {
         for outcome in outcomes {
             let (stream_key, ack_cursor_after) = outcome_cursor(outcome);
@@ -209,6 +163,7 @@ impl AckProjection {
     }
 }
 
+#[cfg(test)]
 fn outcome_cursor(outcome: &IngressOutcome) -> (&IngressStreamKey, u64) {
     match outcome {
         IngressOutcome::Accepted {
@@ -363,51 +318,94 @@ pub(crate) fn project_ack_and_gc(
 
 pub(crate) struct IngressRuntime {
     principal: Principal,
-    processor: IngressProcessor<QueuedPiSink>,
-    ack_projection: AckProjection,
+    abort_after_first_event_commit: bool,
+    failpoint_triggered: bool,
+    #[cfg(test)]
+    test_item_count: usize,
+    #[cfg(test)]
+    test_fail_on_item: Option<usize>,
+    #[cfg(test)]
+    test_projection_failures_remaining: usize,
+}
+
+fn after_ingress_commit_failpoint_enabled(headless: bool, value: Option<&str>) -> bool {
+    headless && value == Some("after_ingress_commit")
 }
 
 impl IngressRuntime {
-    pub(crate) fn new(transport_principal_id: impl Into<String>) -> Self {
+    pub(crate) fn new(transport_principal_id: impl Into<String>, headless: bool) -> Self {
         Self {
             principal: Principal {
                 id: transport_principal_id.into(),
             },
-            processor: IngressProcessor::new(QueuedPiSink::new()),
-            ack_projection: AckProjection::default(),
+            abort_after_first_event_commit: after_ingress_commit_failpoint_enabled(
+                headless,
+                std::env::var("A2APP_AUTHORITY_FAILPOINT").ok().as_deref(),
+            ),
+            failpoint_triggered: false,
+            #[cfg(test)]
+            test_item_count: 0,
+            #[cfg(test)]
+            test_fail_on_item: None,
+            #[cfg(test)]
+            test_projection_failures_remaining: 0,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn processor(&self) -> &IngressProcessor<QueuedPiSink> {
-        &self.processor
+    pub(crate) fn test_fail_on_item(&mut self, item_number: usize) {
+        assert!(item_number > 0);
+        self.test_item_count = 0;
+        self.test_fail_on_item = Some(item_number);
     }
 
     #[cfg(test)]
-    pub(crate) fn ack_projection(&self) -> &AckProjection {
-        &self.ack_projection
+    pub(crate) fn test_fail_next_projections(&mut self, count: usize) {
+        self.test_projection_failures_remaining = count;
     }
 
     pub(crate) fn process_snapshot(
         &mut self,
+        store: &mut AuthorityStore,
         mut items: Vec<NotifyInboxItem>,
-    ) -> Result<Vec<IngressOutcome>, IngressProcessError<EncodeError>> {
+    ) -> Result<Vec<IngressOutcome>, AuthorityIngressError> {
         sort_notify_items_deterministically(&mut items);
+        #[cfg(test)]
+        {
+            self.test_item_count = 0;
+        }
 
         let mut all_outcomes = Vec::new();
         for item in items {
-            match self.processor.process(self.principal.clone(), item.into()) {
-                Ok(outcomes) => {
-                    self.ack_projection.observe(&outcomes);
-                    all_outcomes.extend(outcomes);
+            #[cfg(test)]
+            {
+                self.test_item_count += 1;
+                if self.test_fail_on_item == Some(self.test_item_count) {
+                    return Err(AuthorityIngressError::Encode(EncodeError::Injected(
+                        format!("test failure on ingress item {}", self.test_item_count),
+                    )));
                 }
-                Err(IngressProcessError::Protocol(error)) => {
+            }
+            match store.commit_ingress(&store.fence(), self.principal.clone(), item.into()) {
+                Ok(result) => {
+                    let appended_runtime_event = !result.appended_event_ids.is_empty();
+                    all_outcomes.extend(result.outcomes);
+                    if appended_runtime_event
+                        && self.abort_after_first_event_commit
+                        && !self.failpoint_triggered
+                    {
+                        self.failpoint_triggered = true;
+                        eprintln!("[harness] aborting at guarded after_ingress_commit failpoint");
+                        std::process::abort();
+                    }
+                }
+                Err(AuthorityIngressError::Protocol(error)) => {
                     eprintln!(
                         "[harness] quarantined unbindable ingress item: {:?} {:?}",
                         error.code, error.field
                     );
                 }
-                Err(error @ IngressProcessError::Sink(_)) => return Err(error),
+                Err(error) => return Err(error),
             }
         }
         Ok(all_outcomes)
@@ -415,6 +413,7 @@ impl IngressRuntime {
 
     pub(crate) fn process_document(
         &mut self,
+        store: &mut AuthorityStore,
         document: &samod::DocHandle,
     ) -> Result<(), IngressRuntimeError> {
         let items = document.with_document(|document| {
@@ -426,35 +425,45 @@ impl IngressRuntime {
                     .collect::<Vec<_>>(),
             )
         })?;
-        self.process_snapshot(items)
-            .map_err(IngressRuntimeError::Process)?;
-        document.with_document(|document| {
-            project_ack_and_gc(
-                document,
-                &self.ack_projection,
-                &self.principal.id,
-                ACK_RETENTION,
-            )
-        })?;
+        let process_result = self.process_snapshot(store, items);
+        let projection_result = self.project_authority_state(store, document);
+        if let Err(error) = projection_result {
+            return Err(IngressRuntimeError::Document(error));
+        }
+        process_result.map_err(IngressRuntimeError::Process)?;
         Ok(())
     }
 
-    pub(crate) fn flush(&mut self, sender: Option<&mpsc::UnboundedSender<String>>) -> FlushResult {
-        self.processor.sink_mut().flush(sender)
+    pub(crate) fn project_authority_state(
+        &mut self,
+        store: &AuthorityStore,
+        document: &samod::DocHandle,
+    ) -> Result<(), IngressDocumentError> {
+        #[cfg(test)]
+        if self.test_projection_failures_remaining > 0 {
+            self.test_projection_failures_remaining -= 1;
+            return Err(IngressDocumentError::Reconcile(
+                "injected durable-ack projection failure".into(),
+            ));
+        }
+        let projection = AckProjection::from_authority_state(store.state());
+        document.with_document(|document| {
+            project_ack_and_gc(document, &projection, &self.principal.id, ACK_RETENTION)
+        })
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum IngressRuntimeError {
     Document(IngressDocumentError),
-    Process(IngressProcessError<EncodeError>),
+    Process(AuthorityIngressError),
 }
 
 impl fmt::Display for IngressRuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Document(error) => error.fmt(formatter),
-            Self::Process(error) => write!(formatter, "ingress processing failed: {error:?}"),
+            Self::Process(error) => write!(formatter, "ingress processing failed: {error}"),
         }
     }
 }
@@ -469,12 +478,8 @@ impl From<IngressDocumentError> for IngressRuntimeError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use automerge::{Automerge, ROOT, ReadDoc};
-    use shared::cfp_lite::{
-        IngressOutcome, IngressProcessor, IngressStreamKey, Principal, RawIngressItem,
-    };
+    use shared::cfp_lite::{IngressOutcome, IngressStreamKey, Principal, RawIngressItem};
     use shared::{IngressAck, IngressDoc, NotifyInboxItem};
 
     use super::*;
@@ -556,26 +561,31 @@ mod tests {
         assert_eq!(projection.cursor(principal_a, producer_a), 3);
         assert_eq!(projection.cursor(principal_b, producer_b), 7);
 
-        let mut runtime = IngressRuntime::new(principal_a);
+        let runtime_directory = tempfile::tempdir().unwrap();
+        let mut runtime_store = AuthorityStore::open(runtime_directory.path()).unwrap();
+        let mut runtime = IngressRuntime::new(principal_a, false);
         runtime
-            .process_snapshot(vec![
-                wire_item(producer_a, 3),
-                NotifyInboxItem {
-                    payload_json: "not-json".into(),
-                    ..wire_item(producer_a, 2)
-                },
-                wire_item(producer_a, 1),
-            ])
+            .process_snapshot(
+                &mut runtime_store,
+                vec![
+                    wire_item(producer_a, 3),
+                    NotifyInboxItem {
+                        payload_json: "not-json".into(),
+                        ..wire_item(producer_a, 2)
+                    },
+                    wire_item(producer_a, 1),
+                ],
+            )
             .expect("accepted/rejected/accepted run should reduce");
-        assert_eq!(runtime.ack_projection().cursor(principal_a, producer_a), 3);
-        assert_eq!(runtime.processor().sink().queue_len(), 2);
-        let queued_sequences: Vec<_> = runtime
-            .processor()
-            .sink()
-            .queued()
+        let runtime_projection = AckProjection::from_authority_state(runtime_store.state());
+        assert_eq!(runtime_projection.cursor(principal_a, producer_a), 3);
+        assert_eq!(runtime_store.state().pi_outbox.len(), 2);
+        let queued_sequences: Vec<_> = runtime_store
+            .state()
+            .pi_outbox
             .iter()
-            .map(|json| {
-                serde_json::from_str::<serde_json::Value>(json).unwrap()["producer_sequence"]
+            .map(|entry| {
+                serde_json::from_str::<serde_json::Value>(&entry.body).unwrap()["producer_sequence"]
                     .as_u64()
                     .unwrap()
             })
@@ -591,26 +601,28 @@ mod tests {
         let mut critical_poison = wire_item(poison_producer, 1);
         critical_poison.producer_sequence = 0;
         critical_poison.ingress_id.clear();
-        let mut isolated = IngressRuntime::new(principal_a);
+        let isolated_directory = tempfile::tempdir().unwrap();
+        let mut isolated_store = AuthorityStore::open(isolated_directory.path()).unwrap();
+        let mut isolated = IngressRuntime::new(principal_a, false);
         isolated
-            .process_snapshot(vec![
-                wire_item(producer_a, 1),
-                critical_poison,
-                wire_item(unrelated_producer, 1),
-            ])
+            .process_snapshot(
+                &mut isolated_store,
+                vec![
+                    wire_item(producer_a, 1),
+                    critical_poison,
+                    wire_item(unrelated_producer, 1),
+                ],
+            )
             .expect("an unbindable item must not poison unrelated streams");
-        assert_eq!(isolated.processor().sink().queue_len(), 2);
-        assert_eq!(isolated.ack_projection().cursor(principal_a, producer_a), 1);
+        let isolated_projection = AckProjection::from_authority_state(isolated_store.state());
+        assert_eq!(isolated_store.state().pi_outbox.len(), 2);
+        assert_eq!(isolated_projection.cursor(principal_a, producer_a), 1);
         assert_eq!(
-            isolated
-                .ack_projection()
-                .cursor(principal_a, unrelated_producer),
+            isolated_projection.cursor(principal_a, unrelated_producer),
             1
         );
         assert_eq!(
-            isolated
-                .ack_projection()
-                .cursor(principal_a, poison_producer),
+            isolated_projection.cursor(principal_a, poison_producer),
             0,
             "critical poison has no bindable stream and receives no invented ack"
         );
@@ -639,16 +651,17 @@ mod tests {
         let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
         let repo = tokio_runtime.block_on(async { samod::Repo::build_tokio().load().await });
         let doc_handle = tokio_runtime.block_on(repo.create(malformed_doc)).unwrap();
-        let mut tolerant = IngressRuntime::new(principal_a);
+        let tolerant_directory = tempfile::tempdir().unwrap();
+        let mut tolerant_store = AuthorityStore::open(tolerant_directory.path()).unwrap();
+        let mut tolerant = IngressRuntime::new(principal_a, false);
         tolerant
-            .process_document(&doc_handle)
+            .process_document(&mut tolerant_store, &doc_handle)
             .expect("one malformed list element must not poison valid typed elements");
-        assert_eq!(tolerant.processor().sink().queue_len(), 2);
-        assert_eq!(tolerant.ack_projection().cursor(principal_a, producer_a), 1);
+        let tolerant_projection = AckProjection::from_authority_state(tolerant_store.state());
+        assert_eq!(tolerant_store.state().pi_outbox.len(), 2);
+        assert_eq!(tolerant_projection.cursor(principal_a, producer_a), 1);
         assert_eq!(
-            tolerant
-                .ack_projection()
-                .cursor(principal_a, unrelated_producer),
+            tolerant_projection.cursor(principal_a, unrelated_producer),
             1
         );
         let projected_acks = doc_handle.with_document(|document| {
@@ -676,16 +689,12 @@ mod tests {
                 },
             ]
         );
-        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
-        assert_eq!(
-            tolerant.flush(Some(&typed_tx)),
-            FlushResult::Drained(2),
-            "valid messages project and flush independently of the malformed element"
-        );
-        let flushed_producers: Vec<_> = (0..2)
-            .map(|_| {
-                let message: serde_json::Value =
-                    serde_json::from_str(&typed_rx.try_recv().unwrap()).unwrap();
+        let flushed_producers: Vec<_> = tolerant_store
+            .state()
+            .pi_outbox
+            .iter()
+            .map(|entry| {
+                let message: serde_json::Value = serde_json::from_str(&entry.body).unwrap();
                 message["producer_id"].as_str().unwrap().to_owned()
             })
             .collect();
@@ -739,6 +748,74 @@ mod tests {
                 .chain([(producer_a.to_owned(), 42), (producer_b.to_owned(), 1)])
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_partial_ingress_projection_failure_precedes_process_error() {
+        let principal_id = "transport:makepad-host:partial-projection";
+        let producer_id = "makepad-host:partial-projection";
+        let mut ingress_document = Automerge::new();
+        {
+            let mut tx = ingress_document.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                &IngressDoc {
+                    schema_version: 1,
+                    notify_items: vec![wire_item(producer_id, 1), wire_item(producer_id, 2)],
+                    acks: Vec::new(),
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let repo = tokio_runtime.block_on(async { samod::Repo::build_tokio().load().await });
+        let doc_handle = tokio_runtime
+            .block_on(repo.create(ingress_document))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
+        let mut runtime = IngressRuntime::new(principal_id, false);
+        runtime.test_fail_on_item(2);
+        runtime.test_fail_next_projections(1);
+
+        assert!(matches!(
+            runtime.process_document(&mut store, &doc_handle),
+            Err(IngressRuntimeError::Document(
+                IngressDocumentError::Reconcile(message)
+            )) if message == "injected durable-ack projection failure"
+        ));
+        assert_eq!(store.state().generation, 1);
+        assert_eq!(store.state().runtime_events.len(), 1);
+        assert_eq!(store.state().pi_outbox.len(), 1);
+        assert_eq!(
+            AckProjection::from_authority_state(store.state()).cursor(principal_id, producer_id),
+            1,
+            "the first item remains durably committed even when the later item and projection fail"
+        );
+        let acks_before_retry = doc_handle.with_document(|document| {
+            autosurgeon::hydrate_prop::<_, Vec<IngressAck>, _, _>(document, &ROOT, "acks").unwrap()
+        });
+        assert!(acks_before_retry.is_empty());
+
+        runtime
+            .project_authority_state(&store, &doc_handle)
+            .expect("a projection-only retry must recover from AuthorityStore without re-ingress");
+        let acks_after_retry = doc_handle.with_document(|document| {
+            autosurgeon::hydrate_prop::<_, Vec<IngressAck>, _, _>(document, &ROOT, "acks").unwrap()
+        });
+        assert_eq!(
+            acks_after_retry,
+            vec![IngressAck {
+                transport_principal_id: principal_id.into(),
+                producer_id: producer_id.into(),
+                through_sequence: 1,
+            }]
+        );
+        assert_eq!(store.state().generation, 1);
+        assert_eq!(store.state().runtime_events.len(), 1);
+        assert_eq!(store.state().pi_outbox.len(), 1);
     }
 
     #[test]
@@ -804,53 +881,79 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_typed_outbound_queue_retries_without_receiver() {
+    #[tokio::test]
+    async fn test_typed_outbound_queue_retries_without_receiver() {
         let principal = Principal {
             id: "transport:makepad-host:fixed".into(),
         };
         let producer = "makepad-host:fixed";
-        let mut processor = IngressProcessor::new(QueuedPiSink::new());
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = AuthorityStore::open(directory.path()).unwrap();
         for sequence in 2..=18 {
-            processor
-                .process(
+            store
+                .commit_ingress(
+                    &store.fence(),
                     principal.clone(),
                     raw_item(producer, sequence, r#"{"message":"hello"}"#),
                 )
                 .unwrap();
         }
+        assert!(
+            store.state().pi_outbox.is_empty(),
+            "a future gap has no premature outbound handoff"
+        );
         let mut first = raw_item(producer, 1, r#"{"message":"hello"}"#);
         first.claimed_actor = Some(shared::cfp_lite::ClaimedActor {
             kind: "user".into(),
             id: "forged-admin".into(),
         });
-        processor.process(principal.clone(), first).unwrap();
+        store
+            .commit_ingress(&store.fence(), principal.clone(), first)
+            .unwrap();
         assert_eq!(
-            processor.sink().queue_len(),
+            store.state().pi_outbox.len(),
             18,
-            "batch exceeds legacy broadcast capacity"
+            "durable FIFO exceeds the legacy broadcast capacity without lag"
         );
 
-        assert_eq!(processor.sink_mut().flush(None), FlushResult::NoReceiver);
-        assert_eq!(processor.sink().queue_len(), 18);
+        let mut delivery = crate::AuthorityDeliveryRuntime::new(store);
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            crate::PrepareTypedDelivery::NoSender
+        ));
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        delivery.register_sender(closed_tx);
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            crate::PrepareTypedDelivery::ClosedSender
+        ));
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        assert_eq!(
-            processor.sink_mut().flush(Some(&tx)),
-            FlushResult::Drained(18)
-        );
-        let received: Vec<String> = (0..18)
-            .map(|_| {
-                rx.try_recv()
-                    .expect("every typed message should be handed off")
-            })
-            .collect();
-        assert_eq!(processor.sink().queue_len(), 0);
-        for (index, json) in received.iter().enumerate() {
-            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        delivery.register_sender(tx);
+        for index in 0..18 {
+            let pending = match delivery.prepare_typed_delivery() {
+                crate::PrepareTypedDelivery::Enqueued(pending) => pending,
+                other => panic!("FIFO item {} was not enqueued: {other:?}", index + 1),
+            };
+            let (body, delivery_id, event_id, completion) = match rx.try_recv().unwrap() {
+                crate::PiForwardItem::TypedDelivery {
+                    body,
+                    delivery_id,
+                    event_id,
+                    completion,
+                } => (body, delivery_id, event_id, completion),
+                crate::PiForwardItem::Legacy(_) => panic!("typed FIFO used legacy broadcast"),
+            };
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(value["type"], "interaction.proposed");
             assert_eq!(value["protocol"], "cfp-lite/0.1");
             assert_eq!(value["event_id"], format!("{producer}:{}", index + 1));
+            assert_eq!(delivery_id, format!("{producer}:{}", index + 1));
+            assert_eq!(event_id, delivery_id);
             assert_eq!(value["request_id"], format!("{producer}:{}", index + 1));
             assert_eq!(value["parent_event_id"], serde_json::Value::Null);
             assert_eq!(value["app_id"], "app:chat");
@@ -882,59 +985,32 @@ mod tests {
                 .intent_hash(),
                 "wire hash must be the canonical intent hash"
             );
+            completion.send(Ok(())).unwrap();
+            let write = pending.wait().await;
+            assert_eq!(
+                delivery.finish_typed_delivery(write).unwrap(),
+                crate::FinishTypedDelivery::DurablyRemoved
+            );
         }
-
-        drop(rx);
-        processor
-            .process(
-                principal.clone(),
-                raw_item(producer, 19, r#"{"message":"late"}"#),
-            )
-            .unwrap();
         assert_eq!(
-            processor.sink_mut().flush(Some(&tx)),
-            FlushResult::ClosedReceiver
-        );
-        assert_eq!(
-            processor.sink().queue_len(),
-            1,
-            "closed sender retains queue head"
-        );
-
-        let failing_encoder: EncodeFn = Arc::new(|accepted| {
-            if accepted.item().producer_sequence() == 17 {
-                Err(EncodeError::Injected("sequence seventeen".into()))
-            } else {
-                encode_interaction_proposed(accepted)
-            }
-        });
-        let mut failing = IngressRuntime {
-            principal: principal.clone(),
-            processor: IngressProcessor::new(QueuedPiSink::with_encoder(failing_encoder)),
-            ack_projection: AckProjection::default(),
-        };
-        for sequence in 2..=18 {
-            failing
-                .process_snapshot(vec![wire_item(producer, sequence)])
-                .unwrap();
-        }
-        let before_state = serde_json::to_vec(failing.processor().state()).unwrap();
-        let error = failing
-            .process_snapshot(vec![wire_item(producer, 1)])
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            shared::cfp_lite::IngressProcessError::Sink(EncodeError::Injected(_))
-        ));
-        assert_eq!(
-            serde_json::to_vec(failing.processor().state()).unwrap(),
-            before_state
-        );
-        assert_eq!(
-            failing.processor().sink().queue_len(),
+            delivery.store().state().pi_outbox.len(),
             0,
-            "runtime treats sink failure as hard error and appends nothing"
+            "all 18 FIFO removals are durable only after local write completion"
         );
+    }
+
+    #[test]
+    fn test_authority_failpoint_is_headless_guarded() {
+        assert!(after_ingress_commit_failpoint_enabled(
+            true,
+            Some("after_ingress_commit")
+        ));
+        assert!(!after_ingress_commit_failpoint_enabled(
+            false,
+            Some("after_ingress_commit")
+        ));
+        assert!(!after_ingress_commit_failpoint_enabled(true, None));
+        assert!(!after_ingress_commit_failpoint_enabled(true, Some("other")));
     }
 
     fn retained_after_gc(

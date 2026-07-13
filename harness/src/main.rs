@@ -13,7 +13,6 @@ use futures::{SinkExt, StreamExt};
 use samod::DocHandle;
 use serde::{Deserialize, Serialize};
 use shared::{AgentDoc, IngressDoc};
-use tokio::runtime::Runtime;
 
 mod authority_store;
 mod ingress;
@@ -151,6 +150,9 @@ impl HostSpawnConfig {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.binary_path);
+        command
+            .env_remove("A2APP_AUTHORITY_DIR")
+            .env_remove("A2APP_AUTHORITY_FAILPOINT");
         for (key, value) in self.env_projection() {
             command.env(key, value);
         }
@@ -195,6 +197,61 @@ async fn create_runtime_and_ingress_documents(repo: &samod::Repo) -> (DocHandle,
     (runtime_doc, ingress_doc)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum AuthorityProjectionError {
+    Reconcile(String),
+}
+
+impl std::fmt::Display for AuthorityProjectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reconcile(message) => {
+                write!(formatter, "authority-head projection failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuthorityProjectionError {}
+
+fn reconcile_authority_head(
+    document: &mut automerge::Automerge,
+    head: &shared::AuthorityHead,
+) -> Result<(), AuthorityProjectionError> {
+    let mut tx = document.transaction();
+    autosurgeon::reconcile_prop(
+        &mut tx,
+        automerge::ROOT,
+        "authority_head",
+        &Some(head.clone()),
+    )
+    .map_err(|error| AuthorityProjectionError::Reconcile(error.to_string()))?;
+    tx.commit();
+    Ok(())
+}
+
+fn project_authority_head_with<F>(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+    reconcile: F,
+) -> Result<(), AuthorityProjectionError>
+where
+    F: FnOnce(
+        &mut automerge::Automerge,
+        &shared::AuthorityHead,
+    ) -> Result<(), AuthorityProjectionError>,
+{
+    let head = store.authority_head();
+    document.with_document(|document| reconcile(document, &head))
+}
+
+fn project_authority_head(
+    document: &DocHandle,
+    store: &authority_store::AuthorityStore,
+) -> Result<(), AuthorityProjectionError> {
+    project_authority_head_with(document, store, reconcile_authority_head)
+}
+
 // ── Startup ──────────────────────────────────────────────────────────────
 
 fn main() {
@@ -204,23 +261,18 @@ fn main() {
     // If headless mode, skip spawning makepad-host (for testing)
     let headless = env::var("HARNESS_HEADLESS").ok().as_deref() == Some("1");
 
-    // Start the background async runtime on a separate thread
-    std::thread::spawn(move || {
-        let rt = Runtime::new().expect("create tokio runtime");
-        rt.block_on(background_main(headless));
-        eprintln!("[harness] background tasks finished");
-    });
-
-    // Main thread: just wait until background signals exit, or block forever
-    // In the future, this could do other things like run a CLI
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
+    let runtime = tokio::runtime::Runtime::new().expect("create tokio runtime");
+    if let Err(error) = runtime.block_on(background_main(headless)) {
+        eprintln!("[harness] fatal startup/runtime error: {error}");
+        std::process::exit(1);
     }
 }
 
 // ── Background: bridge logic ─────────────────────────────────────────────
 
-async fn background_main(headless: bool) {
+async fn background_main(headless: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let authority_store = authority_store::AuthorityStore::open_from_env()?;
+
     // ── 1. Create samod repo and shared doc ──────────────────────────
     // IMPORTANT: samod uses InMemoryStorage by default (no disk persistence).
     // The `load()` call just initializes the runtime, it does NOT load from disk.
@@ -233,6 +285,11 @@ async fn background_main(headless: bool) {
     let doc_id = doc_handle.document_id().to_string();
     let ingress_doc_id = ingress_doc_handle.document_id().to_string();
     let host_identity = HostChannelIdentity::from_uuid(uuid::Uuid::new_v4());
+    let mut authority_delivery = AuthorityDeliveryRuntime::new(authority_store);
+    let mut ingress_runtime =
+        ingress::IngressRuntime::new(host_identity.transport_principal_id.clone(), headless);
+    project_authority_head(&doc_handle, authority_delivery.store())?;
+    ingress_runtime.process_document(authority_delivery.store_mut(), &ingress_doc_handle)?;
     eprintln!("[harness] runtime doc ID: {doc_id}");
     eprintln!("[harness] ingress doc ID: {ingress_doc_id}");
     eprintln!(
@@ -355,10 +412,12 @@ async fn background_main(headless: bool) {
     let pending_interaction = Arc::new(AtomicBool::new(false));
     let bridge_state = BridgeState {
         doc: doc_handle.clone(),
+        ingress_doc: ingress_doc_handle.clone(),
         pi_tx: tokio::sync::broadcast::channel(16).0,
         pending_interaction: pending_interaction.clone(),
-        ingress_runtime: ingress::IngressRuntime::new(host_identity.transport_principal_id.clone()),
-        typed_pi_tx: None,
+        ingress_runtime,
+        authority_delivery,
+        projection_retry_active: false,
     };
     let bridge = std::sync::Arc::new(tokio::sync::Mutex::new(bridge_state));
 
@@ -586,12 +645,232 @@ async fn background_main(headless: bool) {
     }
 
     eprintln!("[harness] bridge loop ended");
+    Ok(())
 }
 
 // ── Bridge state ─────────────────────────────────────────────────────────
 
+#[derive(Debug)]
+enum PiForwardItem {
+    Legacy(String),
+    TypedDelivery {
+        body: String,
+        delivery_id: String,
+        event_id: String,
+        completion: tokio::sync::oneshot::Sender<Result<(), TypedWriteError>>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TypedWriteError {
+    Socket(String),
+    CompletionClosed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TypedDeliveryAttempt {
+    delivery_id: String,
+    event_id: String,
+    connection_epoch: u64,
+}
+
+#[derive(Debug)]
+struct PendingTypedDelivery {
+    attempt: TypedDeliveryAttempt,
+    completion: tokio::sync::oneshot::Receiver<Result<(), TypedWriteError>>,
+}
+
+impl PendingTypedDelivery {
+    async fn wait(self) -> TypedDeliveryWriteResult {
+        let result = self
+            .completion
+            .await
+            .unwrap_or(Err(TypedWriteError::CompletionClosed));
+        TypedDeliveryWriteResult {
+            attempt: self.attempt,
+            result,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TypedDeliveryWriteResult {
+    attempt: TypedDeliveryAttempt,
+    result: Result<(), TypedWriteError>,
+}
+
+#[derive(Debug)]
+enum PrepareTypedDelivery {
+    NoSender,
+    Empty,
+    AlreadyInFlight,
+    ClosedSender,
+    Enqueued(PendingTypedDelivery),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinishTypedDelivery {
+    DurablyRemoved,
+    RetainedAfterWriteFailure,
+    IgnoredStaleAttempt,
+}
+
+#[derive(Clone)]
+struct RegisteredTypedSender {
+    connection_epoch: u64,
+    sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
+}
+
+struct AuthorityDeliveryRuntime {
+    store: authority_store::AuthorityStore,
+    typed_sender: Option<RegisteredTypedSender>,
+    in_flight: Option<TypedDeliveryAttempt>,
+    next_connection_epoch: u64,
+    removal_retry_generation: Option<u64>,
+}
+
+impl AuthorityDeliveryRuntime {
+    fn new(store: authority_store::AuthorityStore) -> Self {
+        Self {
+            store,
+            typed_sender: None,
+            in_flight: None,
+            next_connection_epoch: 0,
+            removal_retry_generation: None,
+        }
+    }
+
+    fn store(&self) -> &authority_store::AuthorityStore {
+        &self.store
+    }
+
+    fn store_mut(&mut self) -> &mut authority_store::AuthorityStore {
+        &mut self.store
+    }
+
+    fn register_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
+        self.next_connection_epoch = self.next_connection_epoch.wrapping_add(1).max(1);
+        self.typed_sender = Some(RegisteredTypedSender {
+            connection_epoch: self.next_connection_epoch,
+            sender,
+        });
+        self.removal_retry_generation = None;
+    }
+
+    fn unregister_sender(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
+        if self
+            .typed_sender
+            .as_ref()
+            .is_some_and(|current| current.sender.same_channel(sender))
+        {
+            self.typed_sender = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight_delivery_id(&self) -> Option<&str> {
+        self.in_flight
+            .as_ref()
+            .map(|attempt| attempt.delivery_id.as_str())
+    }
+
+    fn prepare_typed_delivery(&mut self) -> PrepareTypedDelivery {
+        if self.in_flight.is_some() {
+            return PrepareTypedDelivery::AlreadyInFlight;
+        }
+        let Some(entry) = self.store.state().pi_outbox.first().cloned() else {
+            return PrepareTypedDelivery::Empty;
+        };
+        let Some(registered) = self.typed_sender.clone() else {
+            return PrepareTypedDelivery::NoSender;
+        };
+
+        let attempt = TypedDeliveryAttempt {
+            delivery_id: entry.delivery_id.clone(),
+            event_id: entry.event_id.clone(),
+            connection_epoch: registered.connection_epoch,
+        };
+        let (completion, completion_rx) = tokio::sync::oneshot::channel();
+        self.in_flight = Some(attempt.clone());
+        if registered
+            .sender
+            .send(PiForwardItem::TypedDelivery {
+                body: entry.body,
+                delivery_id: entry.delivery_id,
+                event_id: entry.event_id,
+                completion,
+            })
+            .is_err()
+        {
+            self.in_flight = None;
+            if self
+                .typed_sender
+                .as_ref()
+                .is_some_and(|current| current.connection_epoch == registered.connection_epoch)
+            {
+                self.typed_sender = None;
+            }
+            return PrepareTypedDelivery::ClosedSender;
+        }
+
+        PrepareTypedDelivery::Enqueued(PendingTypedDelivery {
+            attempt,
+            completion: completion_rx,
+        })
+    }
+
+    fn has_typed_sender(&self) -> bool {
+        self.typed_sender.is_some()
+    }
+
+    fn arm_one_removal_retry(&mut self) -> bool {
+        let generation = self.store.state().generation;
+        if self.removal_retry_generation == Some(generation) {
+            false
+        } else {
+            self.removal_retry_generation = Some(generation);
+            true
+        }
+    }
+
+    fn finish_typed_delivery(
+        &mut self,
+        write: TypedDeliveryWriteResult,
+    ) -> Result<FinishTypedDelivery, authority_store::AuthorityStoreError> {
+        if self.in_flight.as_ref() != Some(&write.attempt) {
+            return Ok(FinishTypedDelivery::IgnoredStaleAttempt);
+        }
+        self.in_flight = None;
+
+        if let Err(error) = write.result {
+            if self
+                .typed_sender
+                .as_ref()
+                .is_some_and(|current| current.connection_epoch == write.attempt.connection_epoch)
+            {
+                self.typed_sender = None;
+            }
+            eprintln!(
+                "[harness] typed delivery {} retained after local WebSocket write failure: {error:?}",
+                write.attempt.delivery_id
+            );
+            return Ok(FinishTypedDelivery::RetainedAfterWriteFailure);
+        }
+
+        // This only proves that the local WebSocket writer accepted the frame.
+        // Pi has no application-level receipt/execution acknowledgement in S4c,
+        // so a crash before this durable removal may resend the same stable ID.
+        let fence = self.store.fence();
+        self.store
+            .remove_pi_delivery(&fence, &write.attempt.delivery_id)?;
+        self.removal_retry_generation = None;
+        Ok(FinishTypedDelivery::DurablyRemoved)
+    }
+}
+
 struct BridgeState {
     doc: DocHandle,
+    ingress_doc: DocHandle,
     /// Broadcast channel for pushing messages from the bridge loop
     /// to the connected pi WebSocket.
     pi_tx: tokio::sync::broadcast::Sender<String>,
@@ -599,38 +878,123 @@ struct BridgeState {
     /// bridge loop clears user_response tracking on next iteration so the
     /// resulting user_response is forwarded even if the value hasn't changed.
     pending_interaction: Arc<AtomicBool>,
-    /// Process-lifetime typed-ingress reducer and in-memory outbound queue.
+    /// Process-lifetime typed-ingress reducer; durable outbound state lives in AuthorityStore.
     ingress_runtime: ingress::IngressRuntime,
-    /// The current Pi WebSocket forwarding task. This is intentionally
-    /// separate from the bounded legacy broadcast channel above.
-    typed_pi_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Harness-only durable state plus the process-local typed-delivery marker.
+    authority_delivery: AuthorityDeliveryRuntime,
+    projection_retry_active: bool,
+}
+
+fn project_authority_views(bridge: &mut BridgeState) -> bool {
+    let head_result = project_authority_head(&bridge.doc, bridge.authority_delivery.store());
+    let ack_result = bridge
+        .ingress_runtime
+        .project_authority_state(bridge.authority_delivery.store(), &bridge.ingress_doc);
+    if let Err(error) = &head_result {
+        eprintln!("[harness] rebuildable authority-head projection failed: {error}");
+    }
+    if let Err(error) = &ack_result {
+        eprintln!("[harness] rebuildable durable-ack projection failed: {error}");
+    }
+    head_result.is_ok() && ack_result.is_ok()
+}
+
+const PROJECTION_RETRY_ATTEMPTS: usize = 8;
+
+fn schedule_authority_projection_retry(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
+    tokio::spawn(async move {
+        {
+            let mut bridge = bridge.lock().await;
+            if bridge.projection_retry_active {
+                return;
+            }
+            bridge.projection_retry_active = true;
+        }
+        for attempt in 1..=PROJECTION_RETRY_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let projected = {
+                let mut bridge = bridge.lock().await;
+                if project_authority_views(&mut bridge) {
+                    bridge.projection_retry_active = false;
+                    true
+                } else {
+                    eprintln!(
+                        "[harness] authority projection retry {attempt}/{PROJECTION_RETRY_ATTEMPTS} failed"
+                    );
+                    false
+                }
+            };
+            if projected {
+                return;
+            }
+        }
+        let mut bridge = bridge.lock().await;
+        bridge.projection_retry_active = false;
+        eprintln!(
+            "[harness] authority projection retry budget exhausted; durable Store remains authoritative"
+        );
+    });
 }
 
 impl BridgeState {
-    fn register_typed_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<String>) {
-        self.typed_pi_tx = Some(sender);
-        self.flush_typed_outbound();
+    fn register_typed_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<PiForwardItem>) {
+        self.authority_delivery.register_sender(sender);
     }
 
-    fn unregister_typed_sender(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<String>) {
-        if self
-            .typed_pi_tx
-            .as_ref()
-            .is_some_and(|current| current.same_channel(sender))
-        {
-            self.typed_pi_tx = None;
-        }
+    fn unregister_typed_sender(
+        &mut self,
+        sender: &tokio::sync::mpsc::UnboundedSender<PiForwardItem>,
+    ) {
+        self.authority_delivery.unregister_sender(sender);
     }
+}
 
-    fn flush_typed_outbound(&mut self) {
-        let sender = self.typed_pi_tx.clone();
-        if matches!(
-            self.ingress_runtime.flush(sender.as_ref()),
-            ingress::FlushResult::ClosedReceiver
-        ) {
-            self.typed_pi_tx = None;
+fn schedule_typed_outbound(bridge: Arc<tokio::sync::Mutex<BridgeState>>) {
+    tokio::spawn(async move {
+        let pending = {
+            let mut bridge = bridge.lock().await;
+            match bridge.authority_delivery.prepare_typed_delivery() {
+                PrepareTypedDelivery::Enqueued(pending) => Some(pending),
+                PrepareTypedDelivery::NoSender
+                | PrepareTypedDelivery::Empty
+                | PrepareTypedDelivery::AlreadyInFlight
+                | PrepareTypedDelivery::ClosedSender => None,
+            }
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+
+        // Never hold the Bridge mutex while awaiting the WebSocket writer.
+        let write = pending.wait().await;
+        let (schedule_next, projection_failed) = {
+            let mut bridge = bridge.lock().await;
+            match bridge.authority_delivery.finish_typed_delivery(write) {
+                Ok(FinishTypedDelivery::DurablyRemoved) => {
+                    let projection_failed = !project_authority_views(&mut bridge);
+                    (true, projection_failed)
+                }
+                Ok(FinishTypedDelivery::RetainedAfterWriteFailure)
+                | Ok(FinishTypedDelivery::IgnoredStaleAttempt) => {
+                    (bridge.authority_delivery.has_typed_sender(), false)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[harness] durable Pi outbox removal failed; stable delivery remains for retry: {error}"
+                    );
+                    let retry = bridge.authority_delivery.has_typed_sender()
+                        && bridge.authority_delivery.arm_one_removal_retry();
+                    (retry, false)
+                }
+            }
+        };
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
         }
-    }
+        if schedule_next {
+            schedule_typed_outbound(bridge);
+        }
+    });
 }
 
 async fn run_ingress_change_loop(
@@ -642,13 +1006,27 @@ async fn run_ingress_change_loop(
     // changes racing with that read are already queued for the next iteration.
     let mut ingress_changes = ingress_document.changes();
     loop {
+        let projection_failed;
         {
             let mut bridge = bridge.lock().await;
-            match bridge.ingress_runtime.process_document(&ingress_document) {
-                Ok(()) => bridge.flush_typed_outbound(),
-                Err(error) => eprintln!("[harness] ingress change rejected: {error}"),
+            let BridgeState {
+                ingress_runtime,
+                authority_delivery,
+                ..
+            } = &mut *bridge;
+            let process_result =
+                ingress_runtime.process_document(authority_delivery.store_mut(), &ingress_document);
+            if let Err(error) = process_result {
+                eprintln!(
+                    "[harness] ingress change rejected after preserving durable partial progress: {error}"
+                );
             }
+            projection_failed = !project_authority_views(&mut bridge);
         }
+        if projection_failed {
+            schedule_authority_projection_retry(bridge.clone());
+        }
+        schedule_typed_outbound(bridge.clone());
 
         if ingress_changes.next().await.is_none() {
             break;
@@ -662,13 +1040,37 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     let (mut ws_tx, mut ws_rx) = ws.split();
 
     use tokio::sync::mpsc;
-    let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<String>();
+    let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<PiForwardItem>();
 
     // Spawn a task to forward messages → pi WS
     let fwd_handle = tokio::spawn(async move {
-        while let Some(msg) = fwd_rx.recv().await {
-            if ws_tx.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        while let Some(item) = fwd_rx.recv().await {
+            match item {
+                PiForwardItem::Legacy(message) => {
+                    if ws_tx.send(Message::Text(message.into())).await.is_err() {
+                        break;
+                    }
+                }
+                PiForwardItem::TypedDelivery {
+                    body,
+                    delivery_id,
+                    event_id,
+                    completion,
+                } => {
+                    let result = ws_tx
+                        .send(Message::Text(body.into()))
+                        .await
+                        .map_err(|error| {
+                            TypedWriteError::Socket(format!(
+                                "delivery {delivery_id} for event {event_id}: {error}"
+                            ))
+                        });
+                    let write_failed = result.is_err();
+                    let _ = completion.send(result);
+                    if write_failed {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -676,7 +1078,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     // Helper to send a message to pi
     let send_to_pi = |msg: HarnessToPiMsg| {
         let json = serde_json::to_string(&msg).unwrap_or_default();
-        let _ = fwd_tx.send(json);
+        let _ = fwd_tx.send(PiForwardItem::Legacy(json));
     };
 
     // Send welcome
@@ -684,6 +1086,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     eprintln!("[harness] pi connected");
 
     bridge.lock().await.register_typed_sender(fwd_tx.clone());
+    schedule_typed_outbound(bridge.clone());
 
     // Subscribe to the broadcast channel for doc changes
     let mut pi_rx = bridge.lock().await.pi_tx.subscribe();
@@ -692,7 +1095,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
     let fwd_tx2 = fwd_tx.clone();
     tokio::spawn(async move {
         while let Ok(msg) = pi_rx.recv().await {
-            let _ = fwd_tx2.send(msg);
+            let _ = fwd_tx2.send(PiForwardItem::Legacy(msg));
         }
     });
 
@@ -811,7 +1214,7 @@ async fn handle_pi_ws(ws: WebSocket, bridge: std::sync::Arc<tokio::sync::Mutex<B
                         panic_backtrace: agent.panic_backtrace,
                     };
                     let json = serde_json::to_string(&msg).unwrap_or_default();
-                    let _ = fwd_tx.send(json);
+                    let _ = fwd_tx.send(PiForwardItem::Legacy(json));
                 });
             }
             PiToHarnessMsg::SendStreamingDelta { app_id: _, delta } => {
@@ -931,8 +1334,38 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn typed_raw_item(producer_id: &str, sequence: u64) -> shared::cfp_lite::RawIngressItem {
+        shared::cfp_lite::RawIngressItem {
+            protocol: "cfp-lite/0.1".into(),
+            producer_id: producer_id.into(),
+            producer_sequence: sequence,
+            ingress_id: format!("{producer_id}:{sequence}"),
+            request_id: format!("{producer_id}:{sequence}"),
+            app_id: "app:delivery-test".into(),
+            claimed_actor: None,
+            action: "agent.ask".into(),
+            payload_json: r#"{"message":"hello"}"#.into(),
+            created_at: format!("1700000000{sequence:03}"),
+        }
+    }
+
     #[test]
     fn test_makepad_host_spawn_contract() {
+        let source = include_str!("main.rs");
+        let background = source
+            .split_once("async fn background_main")
+            .expect("background_main must exist")
+            .1;
+        assert!(
+            background.find("AuthorityStore::open_from_env()").unwrap()
+                < background.find("Repo::build_tokio()").unwrap(),
+            "AuthorityStore recovery must precede every CRDT/network startup operation"
+        );
+        let detached_background = ["std::thread::", "spawn(move ||"].concat();
+        let fatal_exit = ["std::process::", "exit(1)"].concat();
+        assert!(!source.contains(&detached_background));
+        assert!(source.contains(&fatal_exit));
+
         let channel_id = uuid::Uuid::parse_str("123e4567-e89b-42d3-a456-426614174000")
             .expect("fixed UUID should parse");
         let identity = HostChannelIdentity::from_uuid(channel_id);
@@ -981,6 +1414,17 @@ mod tests {
             config.transport_principal_id(),
             "transport:makepad-host:123e4567-e89b-42d3-a456-426614174000"
         );
+        let command = config.command();
+        let removed_env = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value
+                    .is_none()
+                    .then_some(key.to_string_lossy().into_owned())
+            })
+            .collect::<Vec<_>>();
+        assert!(removed_env.contains(&"A2APP_AUTHORITY_DIR".to_owned()));
+        assert!(removed_env.contains(&"A2APP_AUTHORITY_FAILPOINT".to_owned()));
         assert!(
             HostSpawnConfig::new(
                 "/workspace/target/debug/makepad-host",
@@ -1029,12 +1473,21 @@ mod tests {
         let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
         let ingress_doc = repo.create(prepopulated).await.unwrap();
         let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let authority_directory = tempfile::tempdir().unwrap();
+        let authority_store =
+            authority_store::AuthorityStore::open(authority_directory.path()).unwrap();
         let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
             doc: runtime_doc,
+            ingress_doc: ingress_doc.clone(),
             pi_tx: tokio::sync::broadcast::channel(16).0,
             pending_interaction: Arc::new(AtomicBool::new(false)),
-            ingress_runtime: ingress::IngressRuntime::new(principal_id),
-            typed_pi_tx: Some(typed_tx),
+            ingress_runtime: ingress::IngressRuntime::new(principal_id, false),
+            authority_delivery: {
+                let mut delivery = AuthorityDeliveryRuntime::new(authority_store);
+                delivery.register_sender(typed_tx);
+                delivery
+            },
+            projection_retry_active: false,
         }));
 
         let loop_task = tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
@@ -1042,10 +1495,17 @@ mod tests {
             .await
             .expect("preexisting ingress must not wait for a later CRDT change")
             .expect("typed sender must remain open");
-        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        let (body, completion) = match message {
+            PiForwardItem::TypedDelivery {
+                body, completion, ..
+            } => (body, completion),
+            PiForwardItem::Legacy(_) => panic!("typed ingress used legacy broadcast"),
+        };
+        let message: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(message["type"], "interaction.proposed");
         assert_eq!(message["event_id"], format!("{producer_id}:1"));
         assert_eq!(message["transport_principal_id"], principal_id);
+        completion.send(Ok(())).unwrap();
 
         let acks = ingress_doc.with_document(|document| {
             autosurgeon::hydrate_prop::<_, Vec<shared::IngressAck>, _, _>(
@@ -1064,5 +1524,649 @@ mod tests {
             }]
         );
         loop_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_authority_pi_outbox_recovery_and_delivery_semantics() {
+        let directory = tempfile::tempdir().unwrap();
+        let principal = shared::cfp_lite::Principal {
+            id: "transport:makepad-host:delivery-test".into(),
+        };
+        let producer = "makepad-host:delivery-test";
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        for sequence in 2..=18 {
+            store
+                .commit_ingress(
+                    &store.fence(),
+                    principal.clone(),
+                    typed_raw_item(producer, sequence),
+                )
+                .unwrap();
+        }
+        store
+            .commit_ingress(&store.fence(), principal, typed_raw_item(producer, 1))
+            .unwrap();
+        assert_eq!(store.state().pi_outbox.len(), 18, "evidence exceeds 16");
+
+        let first_delivery_id = store.state().pi_outbox[0].delivery_id.clone();
+        let first_event_id = store.state().pi_outbox[0].event_id.clone();
+        let mut delivery = AuthorityDeliveryRuntime::new(store);
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            PrepareTypedDelivery::NoSender
+        ));
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        delivery.register_sender(closed_tx);
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            PrepareTypedDelivery::ClosedSender
+        ));
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+        assert_eq!(delivery.in_flight_delivery_id(), None);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        delivery.register_sender(tx);
+        let pending = match delivery.prepare_typed_delivery() {
+            PrepareTypedDelivery::Enqueued(pending) => pending,
+            other => panic!("expected one enqueued FIFO head, got {other:?}"),
+        };
+        assert_eq!(
+            delivery.in_flight_delivery_id(),
+            Some(first_delivery_id.as_str())
+        );
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            PrepareTypedDelivery::AlreadyInFlight
+        ));
+        let forward = rx.try_recv().expect("only one head is enqueued");
+        assert!(
+            rx.try_recv().is_err(),
+            "repeated flush must not enqueue twice"
+        );
+        let completion = match forward {
+            PiForwardItem::TypedDelivery {
+                body,
+                delivery_id,
+                event_id,
+                completion,
+            } => {
+                assert_eq!(delivery_id, first_delivery_id);
+                assert_eq!(event_id, first_event_id);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap()["event_id"],
+                    first_event_id
+                );
+                completion
+            }
+            PiForwardItem::Legacy(_) => panic!("typed outbox used the legacy path"),
+        };
+
+        completion
+            .send(Err(TypedWriteError::Socket("closed before write".into())))
+            .unwrap();
+        let write_result = pending.wait().await;
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+        assert_eq!(
+            delivery.finish_typed_delivery(write_result).unwrap(),
+            FinishTypedDelivery::RetainedAfterWriteFailure
+        );
+        assert_eq!(delivery.in_flight_delivery_id(), None);
+        assert_eq!(
+            delivery.store().state().pi_outbox[0].delivery_id,
+            first_delivery_id
+        );
+
+        let (completion_closed_tx, mut completion_closed_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        delivery.register_sender(completion_closed_tx);
+        let pending = match delivery.prepare_typed_delivery() {
+            PrepareTypedDelivery::Enqueued(pending) => pending,
+            other => panic!("expected completion-close attempt, got {other:?}"),
+        };
+        let completion = match completion_closed_rx.try_recv().unwrap() {
+            PiForwardItem::TypedDelivery { completion, .. } => completion,
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        drop(completion);
+        let write_result = pending.wait().await;
+        assert_eq!(write_result.result, Err(TypedWriteError::CompletionClosed));
+        assert_eq!(
+            delivery.finish_typed_delivery(write_result).unwrap(),
+            FinishTypedDelivery::RetainedAfterWriteFailure
+        );
+        assert_eq!(delivery.in_flight_delivery_id(), None);
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        delivery.register_sender(old_tx);
+        let old_pending = match delivery.prepare_typed_delivery() {
+            PrepareTypedDelivery::Enqueued(pending) => pending,
+            other => panic!("expected old-connection attempt, got {other:?}"),
+        };
+        let old_attempt = old_pending.attempt.clone();
+        let old_completion = match old_rx.try_recv().unwrap() {
+            PiForwardItem::TypedDelivery {
+                delivery_id,
+                completion,
+                ..
+            } => {
+                assert_eq!(delivery_id, first_delivery_id);
+                completion
+            }
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        let (new_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        delivery.register_sender(new_tx);
+        drop(old_completion);
+        assert_eq!(
+            delivery
+                .finish_typed_delivery(old_pending.wait().await)
+                .unwrap(),
+            FinishTypedDelivery::RetainedAfterWriteFailure
+        );
+        assert!(delivery.has_typed_sender(), "new connection epoch survives");
+
+        let pending = match delivery.prepare_typed_delivery() {
+            PrepareTypedDelivery::Enqueued(pending) => pending,
+            other => panic!("expected exactly one retry on the new connection, got {other:?}"),
+        };
+        let completion = match rx.try_recv().unwrap() {
+            PiForwardItem::TypedDelivery {
+                delivery_id,
+                event_id,
+                completion,
+                ..
+            } => {
+                assert_eq!(delivery_id, first_delivery_id);
+                assert_eq!(event_id, first_event_id);
+                completion
+            }
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            delivery.prepare_typed_delivery(),
+            PrepareTypedDelivery::AlreadyInFlight
+        ));
+        assert_eq!(
+            delivery
+                .finish_typed_delivery(TypedDeliveryWriteResult {
+                    attempt: old_attempt,
+                    result: Ok(()),
+                })
+                .unwrap(),
+            FinishTypedDelivery::IgnoredStaleAttempt
+        );
+        assert_eq!(
+            delivery.in_flight_delivery_id(),
+            Some(first_delivery_id.as_str()),
+            "stale completion cannot clear the new connection's in-flight head"
+        );
+        completion.send(Ok(())).unwrap();
+        let write_result = pending.wait().await;
+        delivery.store_mut().test_inject_next_prepare_sync_failure();
+        assert!(delivery.finish_typed_delivery(write_result).is_err());
+        assert_eq!(delivery.in_flight_delivery_id(), None);
+        assert_eq!(delivery.store().state().pi_outbox.len(), 18);
+        assert_eq!(
+            delivery.store().state().pi_outbox[0].delivery_id,
+            first_delivery_id
+        );
+
+        let pending = match delivery.prepare_typed_delivery() {
+            PrepareTypedDelivery::Enqueued(pending) => pending,
+            other => panic!("expected retry after durable removal failure, got {other:?}"),
+        };
+        let completion = match rx.try_recv().unwrap() {
+            PiForwardItem::TypedDelivery {
+                delivery_id,
+                event_id,
+                completion,
+                ..
+            } => {
+                assert_eq!(delivery_id, first_delivery_id);
+                assert_eq!(event_id, first_event_id);
+                completion
+            }
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        completion.send(Ok(())).unwrap();
+        let write_result = pending.wait().await;
+        assert_eq!(
+            delivery.store().state().pi_outbox[0].delivery_id,
+            first_delivery_id,
+            "local WebSocket write success is not removal until the fenced WAL commit"
+        );
+        assert_eq!(
+            delivery.finish_typed_delivery(write_result).unwrap(),
+            FinishTypedDelivery::DurablyRemoved
+        );
+        assert_eq!(delivery.store().state().pi_outbox.len(), 17);
+        drop(delivery);
+
+        let store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let delivery = AuthorityDeliveryRuntime::new(store);
+        assert_eq!(delivery.in_flight_delivery_id(), None);
+        assert!(
+            delivery
+                .store()
+                .state()
+                .pi_outbox
+                .iter()
+                .all(|entry| entry.delivery_id != first_delivery_id),
+            "durable removal is the only boundary that suppresses restart retry"
+        );
+
+        let retry_directory = tempfile::tempdir().unwrap();
+        let mut retry_store =
+            authority_store::AuthorityStore::open(retry_directory.path()).unwrap();
+        let principal = shared::cfp_lite::Principal {
+            id: "transport:makepad-host:restart-test".into(),
+        };
+        retry_store
+            .commit_ingress(
+                &retry_store.fence(),
+                principal,
+                typed_raw_item("makepad-host:restart-test", 1),
+            )
+            .unwrap();
+        let retry_id = retry_store.state().pi_outbox[0].delivery_id.clone();
+        let mut before_restart = AuthorityDeliveryRuntime::new(retry_store);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        before_restart.register_sender(tx);
+        assert!(matches!(
+            before_restart.prepare_typed_delivery(),
+            PrepareTypedDelivery::Enqueued(_)
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PiForwardItem::TypedDelivery { .. }
+        ));
+        drop(before_restart);
+
+        let reopened = authority_store::AuthorityStore::open(retry_directory.path()).unwrap();
+        let mut after_restart = AuthorityDeliveryRuntime::new(reopened);
+        assert_eq!(after_restart.in_flight_delivery_id(), None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        after_restart.register_sender(tx);
+        assert!(matches!(
+            after_restart.prepare_typed_delivery(),
+            PrepareTypedDelivery::Enqueued(_)
+        ));
+        match rx.try_recv().unwrap() {
+            PiForwardItem::TypedDelivery { delivery_id, .. } => assert_eq!(delivery_id, retry_id),
+            PiForwardItem::Legacy(_) => unreachable!(),
+        }
+
+        let projection_directory = tempfile::tempdir().unwrap();
+        let projection_principal_id = "transport:makepad-host:removal-projection";
+        let projection_producer_id = "makepad-host:removal-projection";
+        let mut projection_store =
+            authority_store::AuthorityStore::open(projection_directory.path()).unwrap();
+        projection_store
+            .commit_ingress(
+                &projection_store.fence(),
+                shared::cfp_lite::Principal {
+                    id: projection_principal_id.into(),
+                },
+                typed_raw_item(projection_producer_id, 1),
+            )
+            .unwrap();
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        runtime_doc.with_document(|document| {
+            let forged = Some(shared::AuthorityHead {
+                store_generation: 999,
+                head_log_seq: 999,
+                reducer_version: 999,
+                head_commit_hash: "forged".into(),
+                projection_hash: "forged".into(),
+            });
+            let mut tx = document.transaction();
+            autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, "authority_head", &forged)
+                .unwrap();
+            tx.commit();
+        });
+        let ingress_doc = repo.create(fresh_ingress_document()).await.unwrap();
+        ingress_doc.with_document(|document| {
+            let forged = vec![shared::IngressAck {
+                transport_principal_id: "transport:forged".into(),
+                producer_id: "forged".into(),
+                through_sequence: 999,
+            }];
+            let mut tx = document.transaction();
+            autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, "acks", &forged).unwrap();
+            tx.commit();
+        });
+        let (projection_tx, mut projection_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut projection_delivery = AuthorityDeliveryRuntime::new(projection_store);
+        projection_delivery.register_sender(projection_tx);
+        let mut projection_runtime = ingress::IngressRuntime::new(projection_principal_id, false);
+        projection_runtime.test_fail_next_projections(1);
+        let projection_bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
+            doc: runtime_doc.clone(),
+            ingress_doc: ingress_doc.clone(),
+            pi_tx: tokio::sync::broadcast::channel(16).0,
+            pending_interaction: Arc::new(AtomicBool::new(false)),
+            ingress_runtime: projection_runtime,
+            authority_delivery: projection_delivery,
+            projection_retry_active: false,
+        }));
+        schedule_typed_outbound(projection_bridge.clone());
+        let completion = match tokio::time::timeout(Duration::from_secs(1), projection_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            PiForwardItem::TypedDelivery { completion, .. } => completion,
+            PiForwardItem::Legacy(_) => unreachable!(),
+        };
+        completion.send(Ok(())).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let removed = projection_bridge
+                .lock()
+                .await
+                .authority_delivery
+                .store()
+                .state()
+                .pi_outbox
+                .is_empty();
+            if removed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (state_after_removal, wal_after_removal) = {
+            let bridge = projection_bridge.lock().await;
+            assert_eq!(bridge.authority_delivery.store().state().generation, 2);
+            assert!(bridge.projection_retry_active);
+            (
+                bridge.authority_delivery.store().state().clone(),
+                std::fs::read(projection_directory.path().join("authority.wal")).unwrap(),
+            )
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let acks = ingress_doc.with_document(|document| {
+                autosurgeon::hydrate_prop::<_, Vec<shared::IngressAck>, _, _>(
+                    document,
+                    &automerge::ROOT,
+                    "acks",
+                )
+                .unwrap()
+            });
+            let head = runtime_doc.with_document(|document| {
+                autosurgeon::hydrate::<_, AgentDoc>(document)
+                    .unwrap()
+                    .authority_head
+                    .unwrap()
+            });
+            if acks
+                == vec![shared::IngressAck {
+                    transport_principal_id: projection_principal_id.into(),
+                    producer_id: projection_producer_id.into(),
+                    through_sequence: 1,
+                }]
+                && head.store_generation == 2
+                && head.head_log_seq == 1
+                && !projection_bridge.lock().await.projection_retry_active
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let bridge = projection_bridge.lock().await;
+        assert_eq!(
+            bridge.authority_delivery.store().state(),
+            &state_after_removal
+        );
+        assert_eq!(
+            std::fs::read(projection_directory.path().join("authority.wal")).unwrap(),
+            wal_after_removal,
+            "projection retry cannot mutate AuthorityStore bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_authority_head_projection_is_rebuildable_and_untrusted() {
+        use automerge::transaction::Transactable;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let principal = shared::cfp_lite::Principal {
+            id: "transport:makepad-host:projection-test".into(),
+        };
+        for sequence in 1..=2 {
+            store
+                .commit_ingress(
+                    &store.fence(),
+                    principal.clone(),
+                    typed_raw_item("makepad-host:projection-test", sequence),
+                )
+                .unwrap();
+        }
+        let expected_head = store.authority_head();
+        let state_before = store.state().clone();
+        let wal_before = std::fs::read(directory.path().join("authority.wal")).unwrap();
+
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        runtime_doc.with_document(|document| {
+            let mut agent: AgentDoc = autosurgeon::hydrate(document).unwrap();
+            agent.pending_app = Some(shared::PendingApp {
+                id: "legacy-app".into(),
+                splash_body: "Label{text:\"legacy\"}".into(),
+                status: shared::AppStatus::Launched,
+            });
+            agent.extension_requests = true;
+            agent.user_response = Some("legacy-response".into());
+            agent.user_response_version = 41;
+            agent.pi_response = Some("legacy-pi-data".into());
+            let mut tx = document.transaction();
+            autosurgeon::reconcile(&mut tx, &agent).unwrap();
+            tx.commit();
+        });
+        let legacy_before = runtime_doc.with_document(|document| {
+            let mut agent: AgentDoc = autosurgeon::hydrate(document).unwrap();
+            agent.authority_head = None;
+            agent
+        });
+
+        project_authority_head(&runtime_doc, &store).unwrap();
+        let projected = runtime_doc
+            .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+        assert_eq!(projected.authority_head, Some(expected_head.clone()));
+        assert_agent_legacy_fields_eq(&projected, &legacy_before);
+
+        for forged in [
+            None,
+            Some(shared::AuthorityHead {
+                store_generation: 1,
+                head_log_seq: 1,
+                reducer_version: 999,
+                head_commit_hash: "forged-commit".into(),
+                projection_hash: "forged-projection".into(),
+            }),
+        ] {
+            runtime_doc.with_document(|document| {
+                let mut tx = document.transaction();
+                autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, "authority_head", &forged)
+                    .unwrap();
+                tx.commit();
+            });
+            project_authority_head(&runtime_doc, &store).unwrap();
+            let agent = runtime_doc
+                .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+            assert_eq!(agent.authority_head, Some(expected_head.clone()));
+            assert_agent_legacy_fields_eq(&agent, &legacy_before);
+        }
+
+        runtime_doc.with_document(|document| {
+            let mut tx = document.transaction();
+            tx.put(
+                automerge::ROOT,
+                "authority_head",
+                "malformed-untrusted-head",
+            )
+            .unwrap();
+            tx.commit();
+        });
+        project_authority_head(&runtime_doc, &store).unwrap();
+        let repaired = runtime_doc
+            .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+        assert_eq!(repaired.authority_head, Some(expected_head.clone()));
+        assert_agent_legacy_fields_eq(&repaired, &legacy_before);
+
+        let error = project_authority_head_with(&runtime_doc, &store, |_document, _head| {
+            Err(AuthorityProjectionError::Reconcile(
+                "injected Automerge projection failure".into(),
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(error, AuthorityProjectionError::Reconcile(_)));
+        assert_eq!(store.state(), &state_before);
+        assert_eq!(
+            std::fs::read(directory.path().join("authority.wal")).unwrap(),
+            wal_before,
+            "untrusted RuntimeDoc projection cannot mutate AuthorityStore bytes"
+        );
+        project_authority_head(&runtime_doc, &store).unwrap();
+        let retried = runtime_doc
+            .with_document(|document| autosurgeon::hydrate::<_, AgentDoc>(document).unwrap());
+        assert_eq!(retried.authority_head, Some(expected_head));
+    }
+
+    #[tokio::test]
+    async fn test_partial_ingress_commit_projects_and_schedules_before_later_failure() {
+        let principal_id = "transport:makepad-host:partial-batch";
+        let producer_id = "makepad-host:partial-batch";
+        let items = (1..=2)
+            .map(|sequence| {
+                let raw = typed_raw_item(producer_id, sequence);
+                shared::NotifyInboxItem {
+                    protocol: raw.protocol,
+                    producer_id: raw.producer_id,
+                    producer_sequence: raw.producer_sequence,
+                    ingress_id: raw.ingress_id,
+                    request_id: raw.request_id,
+                    app_id: raw.app_id,
+                    claimed_actor: None,
+                    action: raw.action,
+                    payload_json: raw.payload_json,
+                    created_at: raw.created_at,
+                }
+            })
+            .collect();
+        let mut ingress_document = automerge::Automerge::new();
+        {
+            let mut tx = ingress_document.transaction();
+            autosurgeon::reconcile(
+                &mut tx,
+                &IngressDoc {
+                    schema_version: 1,
+                    notify_items: items,
+                    acks: Vec::new(),
+                },
+            )
+            .unwrap();
+            tx.commit();
+        }
+
+        let repo = samod::Repo::build_tokio().load().await;
+        let runtime_doc = repo.create(fresh_agent_document()).await.unwrap();
+        let ingress_doc = repo.create(ingress_document).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = authority_store::AuthorityStore::open(directory.path()).unwrap();
+        let mut ingress_runtime = ingress::IngressRuntime::new(principal_id, false);
+        ingress_runtime.test_fail_on_item(2);
+        let (typed_tx, mut typed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut authority_delivery = AuthorityDeliveryRuntime::new(store);
+        authority_delivery.register_sender(typed_tx);
+        let bridge = Arc::new(tokio::sync::Mutex::new(BridgeState {
+            doc: runtime_doc.clone(),
+            ingress_doc: ingress_doc.clone(),
+            pi_tx: tokio::sync::broadcast::channel(16).0,
+            pending_interaction: Arc::new(AtomicBool::new(false)),
+            ingress_runtime,
+            authority_delivery,
+            projection_retry_active: false,
+        }));
+
+        let loop_task = tokio::spawn(run_ingress_change_loop(ingress_doc.clone(), bridge.clone()));
+        let delivery = tokio::time::timeout(Duration::from_secs(1), typed_rx.recv())
+            .await
+            .expect("the first durable outbox item must be scheduled despite the later error")
+            .expect("typed sender stays open");
+        match delivery {
+            PiForwardItem::TypedDelivery {
+                delivery_id,
+                completion,
+                ..
+            } => {
+                assert_eq!(delivery_id, format!("{producer_id}:1"));
+                drop(completion);
+            }
+            PiForwardItem::Legacy(_) => panic!("partial typed commit used legacy forwarding"),
+        }
+
+        let projected_acks = ingress_doc.with_document(|document| {
+            autosurgeon::hydrate_prop::<_, Vec<shared::IngressAck>, _, _>(
+                document,
+                &automerge::ROOT,
+                "acks",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            projected_acks,
+            vec![shared::IngressAck {
+                transport_principal_id: principal_id.into(),
+                producer_id: producer_id.into(),
+                through_sequence: 1,
+            }]
+        );
+        let projected_head = runtime_doc.with_document(|document| {
+            autosurgeon::hydrate::<_, AgentDoc>(document)
+                .unwrap()
+                .authority_head
+                .unwrap()
+        });
+        assert_eq!(projected_head.head_log_seq, 1);
+        assert_eq!(projected_head.store_generation, 1);
+        let bridge = bridge.lock().await;
+        assert_eq!(bridge.authority_delivery.store().state().pi_outbox.len(), 1);
+        assert_eq!(
+            bridge
+                .authority_delivery
+                .store()
+                .state()
+                .runtime_events
+                .len(),
+            1
+        );
+        drop(bridge);
+        loop_task.abort();
+    }
+
+    fn assert_agent_legacy_fields_eq(left: &AgentDoc, right: &AgentDoc) {
+        assert_eq!(left.pending_app, right.pending_app);
+        assert_eq!(left.extension_requests, right.extension_requests);
+        assert_eq!(left.should_exit, right.should_exit);
+        assert_eq!(left.user_response, right.user_response);
+        assert_eq!(left.user_response_version, right.user_response_version);
+        assert_eq!(left.error_message, right.error_message);
+        assert_eq!(left.debug_command, right.debug_command);
+        assert_eq!(left.debug_response, right.debug_response);
+        assert_eq!(left.pi_response, right.pi_response);
+        assert_eq!(left.streaming_text, right.streaming_text);
+        assert_eq!(left.panic_backtrace, right.panic_backtrace);
     }
 }
