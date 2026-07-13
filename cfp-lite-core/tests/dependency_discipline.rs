@@ -49,7 +49,7 @@ fn core_production_dependency_names() -> BTreeSet<String> {
 }
 
 #[test]
-fn test_core_dependency_allowlist() {
+fn test_core_dependency_allowlist_for_pure_execution_reducer() {
     let dependencies = core_production_dependency_names();
     assert!(
         dependencies.is_disjoint(&BTreeSet::from([
@@ -57,7 +57,7 @@ fn test_core_dependency_allowlist() {
             "tokio".to_owned(),
             "uuid".to_owned(),
         ])),
-        "the pure event reducer must not acquire random, time, or runtime dependencies"
+        "the pure event and execution reducers must not acquire random, time, or runtime dependencies"
     );
     assert_eq!(
         dependencies,

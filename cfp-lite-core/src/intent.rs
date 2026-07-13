@@ -1,6 +1,17 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{ProtocolError, ProtocolErrorCode, canonical_json};
+use crate::{EXECUTION_SCHEMA_VERSION, ProtocolError, ProtocolErrorCode, canonical_json};
+
+const ACTION_LIMIT: usize = 128;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionIntentSnapshotV1 {
+    pub schema_version: u32,
+    pub action: String,
+    pub payload: serde_json::Value,
+    pub payload_hash: String,
+    pub intent_hash: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ExecutionIntent {
@@ -16,9 +27,7 @@ impl ExecutionIntent {
         payload: serde_json::Value,
     ) -> Result<Self, ProtocolError> {
         let action = action.into();
-        if action.is_empty() {
-            return Err(invalid_field("action", "required string must not be empty"));
-        }
+        validate_action(&action)?;
 
         let payload_hash = hash_canonical_json(&payload);
         let intent_hash = hash_intent(&action, &payload_hash);
@@ -57,10 +66,41 @@ impl ExecutionIntent {
         &self.intent_hash
     }
 
-    pub fn validate_integrity(&self) -> Result<(), ProtocolError> {
-        if self.action.is_empty() {
-            return Err(invalid_field("action", "required string must not be empty"));
+    pub fn to_snapshot(&self) -> ExecutionIntentSnapshotV1 {
+        ExecutionIntentSnapshotV1 {
+            schema_version: EXECUTION_SCHEMA_VERSION,
+            action: self.action.clone(),
+            payload: self.payload.clone(),
+            payload_hash: self.payload_hash.clone(),
+            intent_hash: self.intent_hash.clone(),
         }
+    }
+
+    pub fn try_from_snapshot(snapshot: ExecutionIntentSnapshotV1) -> Result<Self, ProtocolError> {
+        if snapshot.schema_version != EXECUTION_SCHEMA_VERSION {
+            return Err(invalid_field(
+                "schema_version",
+                "unsupported execution intent snapshot schema",
+            ));
+        }
+        validate_action(&snapshot.action)?;
+        validate_hash("payload_hash", &snapshot.payload_hash)?;
+        validate_hash("intent_hash", &snapshot.intent_hash)?;
+
+        let intent = Self {
+            action: snapshot.action,
+            payload: snapshot.payload,
+            payload_hash: snapshot.payload_hash,
+            intent_hash: snapshot.intent_hash,
+        };
+        intent.validate_integrity()?;
+        Ok(intent)
+    }
+
+    pub fn validate_integrity(&self) -> Result<(), ProtocolError> {
+        validate_action(&self.action)?;
+        validate_hash("payload_hash", &self.payload_hash)?;
+        validate_hash("intent_hash", &self.intent_hash)?;
 
         let expected_payload_hash = hash_canonical_json(&self.payload);
         if self.payload_hash != expected_payload_hash {
@@ -108,6 +148,27 @@ fn hash_intent(action: &str, payload_hash: &str) -> String {
         "action": action,
         "payload_hash": payload_hash,
     }))
+}
+
+fn validate_action(action: &str) -> Result<(), ProtocolError> {
+    if action.is_empty() || action.len() > ACTION_LIMIT {
+        return Err(invalid_field(
+            "action",
+            "action must contain between 1 and 128 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hash(field: &str, value: &str) -> Result<(), ProtocolError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(invalid_field(field, "hash must be 64 lowercase hex bytes"));
+    }
+    Ok(())
 }
 
 fn invalid_field(field: &str, detail: impl Into<String>) -> ProtocolError {

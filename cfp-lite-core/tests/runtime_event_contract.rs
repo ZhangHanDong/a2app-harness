@@ -1,10 +1,7 @@
-use std::collections::BTreeMap;
-
 use cfp_lite_core::{
-    ClaimedActor, ExecutionLedgerEntry, ExecutionOutboxItem, ExecutionState, IngressState,
-    IngressTerminalFact, Principal, RUNTIME_REDUCER_VERSION, RawIngressItem, RuntimeEvent,
-    RuntimeEventBodyV1, RuntimeEventErrorCode, RuntimeProjection, RuntimeProjectionSnapshotV1,
-    canonical_json, plan_ingress,
+    ClaimedActor, IngressState, IngressTerminalFact, Principal, RUNTIME_REDUCER_VERSION,
+    RawIngressItem, RuntimeEvent, RuntimeEventBodyV1, RuntimeEventErrorCode, RuntimeProjection,
+    RuntimeProjectionSnapshotV1, canonical_json, plan_ingress,
 };
 
 fn canonical_hash(value: &serde_json::Value) -> String {
@@ -332,63 +329,4 @@ fn test_runtime_event_reducer_rebuilds_projection_and_fails_closed() {
     let event_bytes = String::from_utf8(serde_json::to_vec(&history).unwrap()).unwrap();
     assert!(!event_bytes.contains("payload-secret"));
     assert!(!event_bytes.contains("claimed-secret"));
-}
-
-#[test]
-fn test_execution_ledger_types_are_inert_until_s4d() {
-    let states = [
-        ExecutionState::Requested,
-        ExecutionState::DispatchStarted,
-        ExecutionState::ResultObserved,
-        ExecutionState::Failed,
-        ExecutionState::ReconcileRequired,
-    ];
-    for state in states {
-        let entry = ExecutionLedgerEntry {
-            execution_id: "execution-1".into(),
-            source_event_id: "event-1".into(),
-            intent_hash: "a".repeat(64),
-            state,
-            result_ref: Some("result:1".into()),
-        };
-        let bytes = serde_json::to_vec(&entry).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<ExecutionLedgerEntry>(&bytes).unwrap(),
-            entry
-        );
-    }
-
-    let outbox = ExecutionOutboxItem {
-        execution_id: "execution-1".into(),
-        source_event_id: "event-1".into(),
-        intent_hash: "b".repeat(64),
-    };
-    let bytes = serde_json::to_vec(&outbox).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<ExecutionOutboxItem>(&bytes).unwrap(),
-        outbox
-    );
-
-    let ledger = BTreeMap::<String, ExecutionLedgerEntry>::new();
-    let execution_outbox = BTreeMap::<String, ExecutionOutboxItem>::new();
-    assert!(ledger.is_empty());
-    assert!(execution_outbox.is_empty());
-
-    let source = include_str!("../src/event.rs");
-    for forbidden in [
-        "std::fs",
-        "std::time",
-        "std::thread",
-        "tokio",
-        "rand::",
-        "evaluate_gate",
-        "ReviewChain",
-        "ExecutionRequested",
-        "dispatch_action",
-    ] {
-        assert!(
-            !source.contains(forbidden),
-            "event module contains {forbidden}"
-        );
-    }
 }

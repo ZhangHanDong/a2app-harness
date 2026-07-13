@@ -1073,6 +1073,7 @@ fn production_sources() -> Vec<SourceUnit> {
     let expected = [
         "envelope.rs",
         "event.rs",
+        "execution.rs",
         "gate.rs",
         "ingress.rs",
         "intent.rs",
@@ -1152,9 +1153,9 @@ fn test_runtime_event_module_preserves_core_purity_and_inert_boundary() {
     assert!(
         event_source.contains("pub struct RuntimeEvent")
             && event_source.contains("pub struct RuntimeProjection")
-            && event_source.contains("pub struct ExecutionLedgerEntry")
-            && event_source.contains("pub struct ExecutionOutboxItem"),
-        "the event module must keep explicit fact, projection, ledger, and outbox boundaries"
+            && !event_source.contains("pub struct ExecutionLedgerEntry")
+            && !event_source.contains("pub struct ExecutionOutboxItem"),
+        "the event module must keep fact/projection boundaries and shed S4c execution placeholders"
     );
     assert!(
         event_source.contains("pub fn verify_snapshot(")
@@ -1163,6 +1164,68 @@ fn test_runtime_event_module_preserves_core_purity_and_inert_boundary() {
             && !event_source.contains("pub fn try_from_snapshot("),
         "untrusted projection bytes must only become a projection by exact verified-log replay"
     );
+}
+
+#[test]
+fn test_execution_module_preserves_pure_opaque_snapshot_boundary() {
+    let production = production_sources();
+    let execution_source = &production
+        .iter()
+        .find(|unit| unit.path == Path::new("execution.rs"))
+        .expect("execution production source must be discovered")
+        .source;
+
+    assert_eq!(
+        scan_source_set(&production),
+        Vec::<String>::new(),
+        "the production superset containing execution must remain pure and deterministic"
+    );
+    for forbidden in [
+        "std::fs",
+        "std::time",
+        "std::thread",
+        "tokio",
+        "rand::",
+        "SystemTime",
+        "dispatch_action",
+    ] {
+        assert!(
+            !execution_source.contains(forbidden),
+            "execution module contains side-effect/runtime vocabulary {forbidden}"
+        );
+    }
+    assert!(
+        execution_source.contains("cfp-lite/execution-id/v1")
+            && execution_source.contains("pub struct GateBindingSnapshotV1")
+            && execution_source.contains("pub struct ExecutionBookSnapshotV1")
+            && execution_source.contains("pub fn try_from_snapshot("),
+        "execution identity and persistence must remain domain-separated and validation-gated"
+    );
+
+    for declaration in [
+        "pub struct GateBindingV1 {",
+        "pub struct ExecutionLedgerEntry {",
+        "pub struct ExecutionOutboxItem {",
+        "pub struct ExecutionBook {",
+    ] {
+        let offset = execution_source
+            .find(declaration)
+            .unwrap_or_else(|| panic!("missing runtime declaration {declaration}"));
+        let derive = &execution_source[offset.saturating_sub(120)..offset];
+        assert!(
+            !derive.contains("Deserialize"),
+            "runtime domain type {declaration} must not gain unchecked Deserialize"
+        );
+        let body_start = offset + declaration.len();
+        let body_end = execution_source[body_start..]
+            .find("}\n")
+            .map(|relative| body_start + relative)
+            .expect("runtime declaration must have a closing brace");
+        assert!(
+            !execution_source[body_start..body_end].contains("pub "),
+            "runtime domain type {declaration} fields must remain private"
+        );
+    }
 }
 
 fn core_production_dependency_names() -> BTreeSet<String> {

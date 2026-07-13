@@ -1,5 +1,6 @@
 mod envelope;
 mod event;
+mod execution;
 pub mod fixtures;
 mod gate;
 mod ingress;
@@ -11,6 +12,7 @@ mod review;
 
 pub use envelope::*;
 pub use event::*;
+pub use execution::*;
 pub use gate::*;
 pub use ingress::*;
 pub use intent::*;

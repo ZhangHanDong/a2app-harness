@@ -659,31 +659,6 @@ fn projection_hash(
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ExecutionState {
-    Requested,
-    DispatchStarted,
-    ResultObserved,
-    Failed,
-    ReconcileRequired,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ExecutionLedgerEntry {
-    pub execution_id: String,
-    pub source_event_id: String,
-    pub intent_hash: String,
-    pub state: ExecutionState,
-    pub result_ref: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ExecutionOutboxItem {
-    pub execution_id: String,
-    pub source_event_id: String,
-    pub intent_hash: String,
-}
-
 fn validate_bounded(field: &str, value: &str, limit: usize) -> Result<(), RuntimeEventError> {
     if value.is_empty() || value.len() > limit {
         return Err(event_error(RuntimeEventErrorCode::InvalidField, field));
