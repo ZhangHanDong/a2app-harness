@@ -72,3 +72,9 @@ jobs:
 
       - name: Lint CFP-lite S4b contract
         run: agent-spec lint specs/cfp-lite-s4b-host-ingress-vertical.spec --min-score 0.7
+
+      - name: Parse CFP-lite S4c contract
+        run: agent-spec parse specs/cfp-lite-s4c-authority-store-runtime-log.spec
+
+      - name: Lint CFP-lite S4c contract
+        run: agent-spec lint specs/cfp-lite-s4c-authority-store-runtime-log.spec --min-score 0.7

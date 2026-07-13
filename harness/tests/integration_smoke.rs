@@ -34,6 +34,9 @@ const FINAL_STREAMING_TEXT: &str = "hello (final)";
 const TYPED_PRODUCER_ID: &str = "makepad-host:smoke";
 const TYPED_INGRESS_ID: &str = "makepad-host:smoke:1";
 const TYPED_CREATED_AT: &str = "1783872000123";
+const AUTHORITY_FAILPOINT: &str = "after_ingress_commit";
+const WAL_MAGIC: &[u8; 8] = b"A2AWAL01";
+const WAL_COMMIT_MARKER: &[u8; 8] = b"A2COMMIT";
 const MAX_WAIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -45,26 +48,156 @@ async fn smoke_json_ws_launch_clear_debug_streaming() {
     let harness_bin =
         std::env::var("CARGO_BIN_EXE_harness").expect("cargo test should provide harness binary");
 
-    let child = Command::new(&harness_bin)
-        .env("HOME", temp_home.path())
-        .env("HARNESS_HEADLESS", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn harness process");
-    let mut harness = HarnessChildGuard::new(child);
-
-    run_json_ws_projection_flow()
+    run_crash_recovery_projection_flow(&harness_bin, temp_home.path())
         .await
-        .expect("JSON WS projection flow should succeed");
+        .expect("crash/restart JSON WS projection flow should succeed");
     assert_sole_fixed_port_harness_smoke();
-    harness
-        .terminate_and_reap()
-        .expect("terminate and reap harness on successful path");
 }
 
-async fn run_json_ws_projection_flow() -> Result<(), String> {
+async fn run_crash_recovery_projection_flow(
+    harness_bin: &str,
+    temp_home: &Path,
+) -> Result<(), String> {
+    let authority_directory = temp_home.join("authority");
+    let typed_item = fixed_typed_ingress_item();
+
+    let mut first = spawn_harness(
+        harness_bin,
+        temp_home,
+        &authority_directory,
+        Some(AUTHORITY_FAILPOINT),
+    )?;
+    let first_doc_id = parse_http_document_id("/doc_id").await?;
+    let first_ingress_doc_id = parse_http_document_id("/ingress_doc_id").await?;
+    if first_doc_id == first_ingress_doc_id {
+        return Err("first runtime and ingress document IDs must be distinct".to_owned());
+    }
+
+    let first_repo = Repo::build_tokio().load().await;
+    let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
+    let first_samod_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let first_samod_connection = first_repo
+        .connect_tungstenite(first_samod_socket, ConnDirection::Outgoing)
+        .map_err(|error| format!("attach first websocket to samod repo: {error:?}"))?;
+    let first_runtime = wait_for_doc_handle(&first_repo, first_doc_id).await?;
+    let first_ingress = wait_for_doc_handle(&first_repo, first_ingress_doc_id).await?;
+    let first_runtime_state = first_runtime
+        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+        .map_err(|error| format!("hydrate first runtime document: {error}"))?;
+    assert_genesis_runtime_doc(&first_runtime_state)?;
+    let first_ingress_state = first_ingress
+        .with_document(|doc| hydrate::<_, IngressDoc>(doc))
+        .map_err(|error| format!("hydrate first ingress document: {error}"))?;
+    if first_ingress_state != IngressDoc::default() {
+        return Err(format!(
+            "first ingress document did not start empty: {first_ingress_state:?}"
+        ));
+    }
+
+    append_ingress_item(&first_ingress, &typed_item)?;
+    let first_exit = first.wait_for_nonzero_exit_and_reap(MAX_WAIT).await?;
+    eprintln!("[test] Harness A exited at durable ingress failpoint: {first_exit}");
+
+    let old_ingress = first_ingress
+        .with_document(|doc| hydrate::<_, IngressDoc>(doc))
+        .map_err(|error| format!("hydrate old ingress replica after abort: {error}"))?;
+    if old_ingress.notify_items != vec![typed_item.clone()] || !old_ingress.acks.is_empty() {
+        return Err(format!(
+            "old replica crossed the failpoint seam; expected item with no ack: {old_ingress:?}"
+        ));
+    }
+    let old_runtime = first_runtime
+        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+        .map_err(|error| format!("hydrate old runtime replica after abort: {error}"))?;
+    assert_genesis_runtime_doc(&old_runtime)?;
+    eprintln!("[test] old replica remained no-ack with genesis authority head");
+
+    drop(first_ingress);
+    drop(first_runtime);
+    drop(first_samod_connection);
+    drop(first_repo);
+
+    let mut second = spawn_harness(harness_bin, temp_home, &authority_directory, None)?;
+    run_json_ws_projection_flow(&typed_item).await?;
+    second.terminate_and_reap()?;
+
+    assert_authority_wal_recovery_facts(&authority_directory, TYPED_INGRESS_ID)?;
+    Ok(())
+}
+
+fn fixed_typed_ingress_item() -> NotifyInboxItem {
+    NotifyInboxItem {
+        protocol: "cfp-lite/0.1".to_owned(),
+        producer_id: TYPED_PRODUCER_ID.to_owned(),
+        producer_sequence: 1,
+        ingress_id: TYPED_INGRESS_ID.to_owned(),
+        request_id: TYPED_INGRESS_ID.to_owned(),
+        app_id: SMOKE_APP_ID.to_owned(),
+        claimed_actor: Some(WireClaimedActor {
+            kind: "admin".to_owned(),
+            id: "forged-admin".to_owned(),
+        }),
+        action: "agent.ask".to_owned(),
+        payload_json: json!({"message": "hello from typed ingress"}).to_string(),
+        created_at: TYPED_CREATED_AT.to_owned(),
+    }
+}
+
+fn assert_genesis_runtime_doc(runtime_doc: &AgentDoc) -> Result<(), String> {
+    let mut expected_runtime = AgentDoc::default();
+    expected_runtime.authority_head = runtime_doc.authority_head.clone();
+    if runtime_doc != &expected_runtime {
+        return Err(format!(
+            "runtime document legacy fields did not start at exact defaults: {runtime_doc:?}"
+        ));
+    }
+    let authority_head = runtime_doc
+        .authority_head
+        .as_ref()
+        .ok_or_else(|| "runtime document is missing genesis authority head".to_owned())?;
+    if authority_head.store_generation != 0
+        || authority_head.head_log_seq != 0
+        || authority_head.reducer_version != RUNTIME_REDUCER_VERSION
+        || authority_head.projection_hash != RuntimeProjection::default().projection_hash()
+        || !is_lower_hex_hash(&authority_head.head_commit_hash)
+    {
+        return Err(format!(
+            "runtime document genesis authority head is invalid: {authority_head:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn parse_http_document_id(path: &str) -> Result<DocumentId, String> {
+    let id = wait_for_http_id(path, MAX_WAIT).await?;
+    DocumentId::from_str(id.trim()).map_err(|error| format!("parse {path} ID '{id}': {error}"))
+}
+
+fn spawn_harness(
+    harness_bin: &str,
+    temp_home: &Path,
+    authority_directory: &Path,
+    failpoint: Option<&str>,
+) -> Result<HarnessChildGuard, String> {
+    let mut command = Command::new(harness_bin);
+    command
+        .env("HOME", temp_home)
+        .env("HARNESS_HEADLESS", "1")
+        .env("A2APP_AUTHORITY_DIR", authority_directory)
+        .env_remove("A2APP_AUTHORITY_FAILPOINT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(failpoint) = failpoint {
+        command.env("A2APP_AUTHORITY_FAILPOINT", failpoint);
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("spawn Harness process: {error}"))?;
+    Ok(HarnessChildGuard::new(child))
+}
+
+async fn run_json_ws_projection_flow(typed_item: &NotifyInboxItem) -> Result<(), String> {
     let doc_id_str = wait_for_http_id("/doc_id", MAX_WAIT).await?;
     let ingress_doc_id_str = wait_for_http_id("/ingress_doc_id", MAX_WAIT).await?;
     if doc_id_str.trim() == ingress_doc_id_str.trim() {
@@ -99,22 +232,44 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     let authority_head = runtime_doc
         .authority_head
         .as_ref()
-        .ok_or_else(|| "runtime document is missing recovered genesis authority head".to_owned())?;
-    if authority_head.store_generation != 0
-        || authority_head.head_log_seq != 0
+        .ok_or_else(|| "runtime document is missing recovered authority head".to_owned())?;
+    if authority_head.store_generation != 1
+        || authority_head.head_log_seq != 1
         || authority_head.reducer_version != RUNTIME_REDUCER_VERSION
-        || authority_head.projection_hash != RuntimeProjection::default().projection_hash()
         || !is_lower_hex_hash(&authority_head.head_commit_hash)
+        || !is_lower_hex_hash(&authority_head.projection_hash)
+        || authority_head.projection_hash == RuntimeProjection::default().projection_hash()
     {
         return Err(format!(
-            "runtime document genesis authority head is invalid: {authority_head:?}"
+            "runtime document did not project recovered generation/log 1: {authority_head:?}"
         ));
     }
-    if ingress_doc != IngressDoc::default() {
+    if !ingress_doc.notify_items.is_empty() || ingress_doc.acks.len() != 1 {
         return Err(format!(
-            "ingress document did not start as exact IngressDoc::default(): {ingress_doc:?}"
+            "fresh ingress document did not project exactly one recovered ack: {ingress_doc:?}"
         ));
     }
+    let recovered_ack = ingress_doc.acks[0].clone();
+    if recovered_ack.producer_id != TYPED_PRODUCER_ID || recovered_ack.through_sequence != 1 {
+        return Err(format!("recovered ack is invalid: {recovered_ack:?}"));
+    }
+    let transport_principal_id = recovered_ack.transport_principal_id.clone();
+    let channel_id = transport_principal_id
+        .strip_prefix("transport:makepad-host:")
+        .ok_or_else(|| {
+            format!("recovered principal is not a Harness host channel: {transport_principal_id}")
+        })?;
+    let channel_uuid = uuid::Uuid::parse_str(channel_id)
+        .map_err(|error| format!("parse recovered Harness channel UUID '{channel_id}': {error}"))?;
+    if channel_uuid.get_version_num() != 4 {
+        return Err(format!(
+            "recovered Harness channel UUID must be v4, got version {}",
+            channel_uuid.get_version_num()
+        ));
+    }
+    eprintln!(
+        "[test] Harness B projected recovered generation/log 1 and durable ack for {transport_principal_id}"
+    );
 
     let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
     let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
@@ -124,47 +279,26 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
     .await?;
     eprintln!("[test] JSON WS welcome: {welcome}");
 
-    let typed_payload = json!({"message": "hello from typed ingress"});
-    let forged_actor = WireClaimedActor {
-        kind: "admin".to_owned(),
-        id: "forged-admin".to_owned(),
-    };
-    let typed_item = NotifyInboxItem {
-        protocol: "cfp-lite/0.1".to_owned(),
-        producer_id: TYPED_PRODUCER_ID.to_owned(),
-        producer_sequence: 1,
-        ingress_id: TYPED_INGRESS_ID.to_owned(),
-        request_id: TYPED_INGRESS_ID.to_owned(),
-        app_id: SMOKE_APP_ID.to_owned(),
-        claimed_actor: Some(forged_actor.clone()),
-        action: "agent.ask".to_owned(),
-        payload_json: typed_payload.to_string(),
-        created_at: TYPED_CREATED_AT.to_owned(),
-    };
-    append_ingress_item(&ingress_doc_handle, &typed_item)?;
-
+    let typed_payload: Value = serde_json::from_str(&typed_item.payload_json)
+        .map_err(|error| format!("parse fixed typed payload: {error}"))?;
+    let forged_actor = typed_item
+        .claimed_actor
+        .clone()
+        .ok_or_else(|| "fixed typed item is missing forged actor evidence".to_owned())?;
     let typed_message = wait_for_ws_json(&mut json_ws, "interaction.proposed", |message| {
         message.get("type").and_then(Value::as_str) == Some("interaction.proposed")
     })
     .await?;
-    let transport_principal_id = typed_message
+    let delivered_principal_id = typed_message
         .get("transport_principal_id")
         .and_then(Value::as_str)
         .ok_or_else(|| "typed message is missing transport_principal_id".to_owned())?;
-    let channel_id = transport_principal_id
-        .strip_prefix("transport:makepad-host:")
-        .ok_or_else(|| {
-            format!("typed principal is not a Harness host channel: {transport_principal_id}")
-        })?;
-    let channel_uuid = uuid::Uuid::parse_str(channel_id)
-        .map_err(|error| format!("parse Harness channel UUID '{channel_id}': {error}"))?;
-    if channel_uuid.get_version_num() != 4 {
+    if delivered_principal_id != transport_principal_id {
         return Err(format!(
-            "Harness channel UUID must be v4, got version {}",
-            channel_uuid.get_version_num()
+            "recovered body principal differs from durable ack: body={delivered_principal_id} ack={transport_principal_id}"
         ));
     }
-    if transport_principal_id == forged_actor.id {
+    if delivered_principal_id == forged_actor.id {
         return Err("forged claimed actor replaced Harness transport principal".to_owned());
     }
     let expected_intent_hash = ExecutionIntent::try_new("agent.ask", typed_payload.clone())
@@ -205,35 +339,40 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
         ));
     }
 
-    let acked =
-        wait_for_ingress_doc_state(&ingress_doc_handle, "typed ingress ack cursor 1", |doc| {
-            doc.notify_items == vec![typed_item.clone()]
-                && doc.acks
-                    == vec![IngressAck {
-                        transport_principal_id: transport_principal_id.to_owned(),
-                        producer_id: TYPED_PRODUCER_ID.to_owned(),
-                        through_sequence: 1,
-                    }]
-        })
-        .await?;
+    let removed = wait_for_doc_state(
+        &doc_handle,
+        "write-success outbox removal generation",
+        |agent| {
+            agent.authority_head.as_ref().is_some_and(|head| {
+                head.store_generation == 2
+                    && head.head_log_seq == 1
+                    && head.reducer_version == RUNTIME_REDUCER_VERSION
+                    && is_lower_hex_hash(&head.head_commit_hash)
+                    && is_lower_hex_hash(&head.projection_hash)
+            })
+        },
+    )
+    .await?;
     eprintln!(
-        "[test] typed ingress accepted: event={} principal={} hash={} ack={}",
+        "[test] recovered typed delivery written: event={} principal={} hash={} removal_generation={}",
         TYPED_INGRESS_ID,
         transport_principal_id,
         expected_typed_message["intent_hash"],
-        acked.acks[0].through_sequence
+        removed
+            .authority_head
+            .as_ref()
+            .expect("predicate required authority head")
+            .store_generation
     );
 
-    append_ingress_item(&ingress_doc_handle, &typed_item)?;
-    wait_for_ingress_doc_state(&ingress_doc_handle, "exact duplicate replicated", |doc| {
-        doc.notify_items == vec![typed_item.clone(), typed_item.clone()]
-            && doc.acks
-                == vec![IngressAck {
-                    transport_principal_id: transport_principal_id.to_owned(),
-                    producer_id: TYPED_PRODUCER_ID.to_owned(),
-                    through_sequence: 1,
-                }]
-    })
+    append_replay_and_clear_ack_barrier(&ingress_doc_handle, typed_item)?;
+    wait_for_ingress_doc_state(
+        &ingress_doc_handle,
+        "Harness-observed replay with durable ack restored",
+        |doc| {
+            doc.notify_items == vec![typed_item.clone()] && doc.acks == vec![recovered_ack.clone()]
+        },
+    )
     .await?;
     assert_no_ws_json_matching(
         &mut json_ws,
@@ -242,7 +381,19 @@ async fn run_json_ws_projection_flow() -> Result<(), String> {
         |message| message.get("type").and_then(Value::as_str) == Some("interaction.proposed"),
     )
     .await?;
-    eprintln!("[test] exact ingress duplicate produced no second typed message");
+    let after_replay = doc_handle
+        .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+        .map_err(|error| format!("hydrate runtime document after old wire replay: {error}"))?;
+    let after_replay_head = after_replay
+        .authority_head
+        .as_ref()
+        .ok_or_else(|| "authority head disappeared after old wire replay".to_owned())?;
+    if after_replay_head.store_generation != 2 || after_replay_head.head_log_seq != 1 {
+        return Err(format!(
+            "old wire replay created a second authoritative frame: {after_replay_head:?}"
+        ));
+    }
+    eprintln!("[test] old wire replay produced no second RuntimeEvent or typed message");
 
     send_ws_json(
         &mut json_ws,
@@ -433,6 +584,32 @@ impl HarnessChildGuard {
             Err(err) => Err(format!("wait for harness child: {err}")),
         }
     }
+
+    async fn wait_for_nonzero_exit_and_reap(
+        &mut self,
+        max_wait: Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        let started = Instant::now();
+        while started.elapsed() < max_wait {
+            let status = self
+                .child
+                .as_mut()
+                .ok_or_else(|| "harness child guard is already disarmed".to_owned())?
+                .try_wait()
+                .map_err(|error| format!("poll Harness child status: {error}"))?;
+            if let Some(status) = status {
+                self.child = None;
+                if status.success() {
+                    return Err(format!(
+                        "failpoint Harness exited successfully instead of aborting: {status}"
+                    ));
+                }
+                return Ok(status);
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+        Err("timed out waiting for failpoint Harness to exit".to_owned())
+    }
 }
 
 impl Drop for HarnessChildGuard {
@@ -443,6 +620,164 @@ impl Drop for HarnessChildGuard {
         }
         self.child = None;
     }
+}
+
+fn assert_authority_wal_recovery_facts(
+    authority_directory: &Path,
+    expected_event_id: &str,
+) -> Result<(), String> {
+    let wal_path = authority_directory.join("authority.wal");
+    let bytes = fs::read(&wal_path)
+        .map_err(|error| format!("read authority WAL {}: {error}", wal_path.display()))?;
+    let mut cursor = 0usize;
+    let mut commits = Vec::new();
+
+    while cursor < bytes.len() {
+        let frame_start = cursor;
+        let minimum = WAL_MAGIC.len() + 8 + 32 + WAL_COMMIT_MARKER.len();
+        if bytes.len().saturating_sub(cursor) < minimum {
+            return Err(format!(
+                "authority WAL has incomplete frame at byte {cursor}"
+            ));
+        }
+        if &bytes[cursor..cursor + WAL_MAGIC.len()] != WAL_MAGIC {
+            return Err(format!("authority WAL magic mismatch at byte {cursor}"));
+        }
+        cursor += WAL_MAGIC.len();
+        let payload_len = u64::from_le_bytes(
+            bytes[cursor..cursor + 8]
+                .try_into()
+                .expect("fixed WAL length field"),
+        );
+        cursor += 8;
+        let payload_len = usize::try_from(payload_len)
+            .map_err(|_| format!("WAL payload length does not fit usize at byte {frame_start}"))?;
+        let payload_end = cursor
+            .checked_add(payload_len)
+            .ok_or_else(|| "WAL payload offset overflow".to_owned())?;
+        let checksum_end = payload_end
+            .checked_add(32)
+            .ok_or_else(|| "WAL checksum offset overflow".to_owned())?;
+        let marker_end = checksum_end
+            .checked_add(WAL_COMMIT_MARKER.len())
+            .ok_or_else(|| "WAL marker offset overflow".to_owned())?;
+        if marker_end > bytes.len() {
+            return Err(format!(
+                "authority WAL frame at byte {frame_start} exceeds file length"
+            ));
+        }
+        let payload = &bytes[cursor..payload_end];
+        let expected_checksum = blake3::hash(payload);
+        if &bytes[payload_end..checksum_end] != expected_checksum.as_bytes() {
+            return Err(format!(
+                "authority WAL checksum mismatch at byte {frame_start}"
+            ));
+        }
+        if &bytes[checksum_end..marker_end] != WAL_COMMIT_MARKER {
+            return Err(format!(
+                "authority WAL commit marker mismatch at byte {frame_start}"
+            ));
+        }
+        let commit: Value = serde_json::from_slice(payload).map_err(|error| {
+            format!("parse authority WAL payload at byte {frame_start}: {error}")
+        })?;
+        commits.push(commit);
+        cursor = marker_end;
+    }
+
+    let generations = commits
+        .iter()
+        .map(|commit| {
+            commit
+                .get("generation")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "authority WAL commit is missing generation".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if generations != vec![0, 1, 2] {
+        return Err(format!(
+            "recovery WAL must contain genesis, ingress, and removal commits: {generations:?}"
+        ));
+    }
+
+    let mut proposed_event_ids = Vec::new();
+    let mut enqueued_event_ids = Vec::new();
+    let mut removed_delivery_ids = Vec::new();
+    for commit in &commits {
+        let events = commit
+            .get("appended_events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "authority WAL commit is missing appended_events".to_owned())?;
+        for event in events {
+            if event.get("event_type").and_then(Value::as_str) == Some("interaction.proposed") {
+                proposed_event_ids.push(
+                    event
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "proposed WAL event is missing event_id".to_owned())?
+                        .to_owned(),
+                );
+            }
+        }
+
+        let operations = commit
+            .get("pi_outbox_ops")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "authority WAL commit is missing pi_outbox_ops".to_owned())?;
+        for operation in operations {
+            if let Some(enqueue) = operation.get("Enqueue") {
+                let event_id = enqueue
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Pi outbox enqueue is missing event_id".to_owned())?;
+                let delivery_id = enqueue
+                    .get("delivery_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Pi outbox enqueue is missing delivery_id".to_owned())?;
+                if delivery_id != event_id {
+                    return Err(format!(
+                        "Pi outbox delivery ID is not its stable event ID: {delivery_id} != {event_id}"
+                    ));
+                }
+                let body = enqueue
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Pi outbox enqueue is missing exact body".to_owned())?;
+                let body: Value = serde_json::from_str(body)
+                    .map_err(|error| format!("parse historical Pi outbox body: {error}"))?;
+                if body.get("event_id").and_then(Value::as_str) != Some(event_id)
+                    || body.get("type").and_then(Value::as_str) != Some("interaction.proposed")
+                {
+                    return Err(format!(
+                        "historical Pi outbox body is not bound to enqueue {event_id}: {body}"
+                    ));
+                }
+                enqueued_event_ids.push(event_id.to_owned());
+            }
+            if let Some(remove) = operation.get("Remove") {
+                removed_delivery_ids.push(
+                    remove
+                        .get("delivery_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "Pi outbox remove is missing delivery_id".to_owned())?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    if proposed_event_ids != vec![expected_event_id]
+        || enqueued_event_ids != vec![expected_event_id]
+        || removed_delivery_ids != vec![expected_event_id]
+    {
+        return Err(format!(
+            "WAL must contain one event append, one enqueue, and one removal: events={proposed_event_ids:?} enqueues={enqueued_event_ids:?} removes={removed_delivery_ids:?}"
+        ));
+    }
+    eprintln!(
+        "[test] WAL retained one historical proposed/enqueue and one durable write-success removal; old frames may retain the exact typed body"
+    );
+    Ok(())
 }
 
 async fn wait_for_http_id(path: &str, max_wait: Duration) -> Result<String, String> {
@@ -575,6 +910,37 @@ fn append_ingress_item(
         let mut tx = document.transaction();
         autosurgeon::reconcile_insert(&mut tx, notify_items, insert_at, item.clone())
             .map_err(|error| format!("append ingress item: {error}"))?;
+        tx.commit();
+        Ok(())
+    })
+}
+
+fn append_replay_and_clear_ack_barrier(
+    doc_handle: &samod::DocHandle,
+    item: &NotifyInboxItem,
+) -> Result<(), String> {
+    doc_handle.with_document(|document| {
+        let Some((value, notify_items)) = document
+            .get(&ROOT, "notify_items")
+            .map_err(|error| format!("read replay notify_items: {error}"))?
+        else {
+            return Err("replay ingress document has no notify_items list".to_owned());
+        };
+        if !matches!(value, AutomergeValue::Object(ObjType::List)) {
+            return Err("replay ingress notify_items field is not a list".to_owned());
+        }
+
+        // The replay append and ack clearing are one external CRDT transaction.
+        // Therefore the subsequent predicate (item + exact recovered ack) cannot
+        // be satisfied by this local write: Harness B must observe the change and
+        // rebuild the durable ack projection from AuthorityStore first.
+        let insert_at = document.length(&notify_items);
+        let cleared_acks = Vec::<IngressAck>::new();
+        let mut tx = document.transaction();
+        autosurgeon::reconcile_insert(&mut tx, notify_items, insert_at, item.clone())
+            .map_err(|error| format!("append replay ingress item: {error}"))?;
+        autosurgeon::reconcile_prop(&mut tx, ROOT, "acks", &cleared_acks)
+            .map_err(|error| format!("clear replay ack projection: {error}"))?;
         tx.commit();
         Ok(())
     })
@@ -757,6 +1123,9 @@ fn assert_sole_fixed_port_harness_smoke() {
     );
 
     let this_source = fs::read_to_string(&expected).expect("read integration smoke source");
+    let this_product_test_source = source_without_audit_function(&this_source);
+    let command_constructor = ["Command", "::", "new", "("].concat();
+    let spawn_occurrence = [".", "spawn", "(", ")"].concat();
     assert_eq!(
         this_source
             .lines()
@@ -764,6 +1133,18 @@ fn assert_sole_fixed_port_harness_smoke() {
             .count(),
         1,
         "integration_smoke.rs must contain exactly one tokio test"
+    );
+    assert_eq!(
+        this_product_test_source
+            .matches(&command_constructor)
+            .count(),
+        1,
+        "integration_smoke.rs must contain exactly one Harness process constructor"
+    );
+    assert_eq!(
+        this_product_test_source.matches(&spawn_occurrence).count(),
+        1,
+        "integration_smoke.rs must contain exactly one Harness process spawn occurrence"
     );
 }
 
@@ -784,26 +1165,14 @@ fn recognized_harness_process_counts(source: &str) -> (usize, usize) {
     let command_prefix = ["Command", "::", "new", "("].concat();
     let spawn_marker = [".", "spawn", "("].concat();
     let headless_assignment = ["\"HARNESS", "_HEADLESS\"", ",", "\"1\""].concat();
-    let mut spawn_instances = 0;
-    let mut headless_envs = 0;
-
-    for (offset, _) in source.match_indices(&command_prefix) {
-        let command_chain = &source[offset..];
-        let statement_end = command_chain.find(';').unwrap_or(command_chain.len());
-        let command_statement = &command_chain[..statement_end];
-        let compact_statement: String = command_statement
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        let statement_headless_envs = compact_statement.matches(&headless_assignment).count();
-
-        if command_statement.contains(&spawn_marker) && statement_headless_envs > 0 {
-            spawn_instances += 1;
-            headless_envs += statement_headless_envs;
-        }
+    let compact_source: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let headless_envs = compact_source.matches(&headless_assignment).count();
+    if headless_envs == 0 {
+        return (0, 0);
     }
-
-    (spawn_instances, headless_envs)
+    let constructors = source.matches(&command_prefix).count();
+    let spawns = source.matches(&spawn_marker).count();
+    (constructors.min(spawns), headless_envs)
 }
 
 fn collect_rust_sources(directory: &Path, output: &mut Vec<PathBuf>) {

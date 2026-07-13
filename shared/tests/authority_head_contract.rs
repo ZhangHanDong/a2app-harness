@@ -1,12 +1,19 @@
 use automerge::transaction::Transactable;
 use autosurgeon::{hydrate, reconcile};
 use shared::{AgentDoc, AppStatus, AuthorityHead, DebugCommand, PendingApp};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn shared_source() -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
         .expect("read shared source")
+}
+
+fn workspace_path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(relative)
 }
 
 fn public_struct_fields(source: &str, name: &str) -> Vec<(String, String)> {
@@ -185,4 +192,89 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
     let hydrated_legacy: AgentDoc =
         hydrate(&legacy_doc).expect("hydrate document whose authority_head property is absent");
     assert_eq!(hydrated_legacy, legacy_without_head);
+}
+
+#[test]
+fn test_s4c_ci_contract_gate_is_present() {
+    let workflow =
+        fs::read_to_string(workspace_path(".github/workflows/ci.yml")).expect("read CI workflow");
+    let run_commands = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("run:"))
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    let command_set = run_commands.iter().copied().collect::<BTreeSet<_>>();
+
+    for command in [
+        "npm --prefix .pi/extensions/makepad install --ignore-scripts --no-package-lock",
+        "npm --prefix .pi/extensions/makepad run typecheck",
+        "npm --prefix .pi/extensions/makepad run build",
+        "npm --prefix .pi/extensions/makepad run test:typed",
+        "rm -rf .pi/extensions/makepad/dist",
+        "cargo test --workspace",
+        "npm --prefix .pi/extensions/makepad run test:cfp",
+        "agent-spec parse specs/cfp-lite-core-s1.spec",
+        "agent-spec lint specs/cfp-lite-core-s1.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-core-s2-gate-review.spec",
+        "agent-spec lint specs/cfp-lite-core-s2-gate-review.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s3-makepad-fork-notify.spec",
+        "agent-spec lint specs/cfp-lite-s3-makepad-fork-notify.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4a-typed-ingress-kernel.spec",
+        "agent-spec lint specs/cfp-lite-s4a-typed-ingress-kernel.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4b-host-ingress-vertical.spec",
+        "agent-spec lint specs/cfp-lite-s4b-host-ingress-vertical.spec --min-score 0.7",
+        "agent-spec parse specs/cfp-lite-s4c-authority-store-runtime-log.spec",
+        "agent-spec lint specs/cfp-lite-s4c-authority-store-runtime-log.spec --min-score 0.7",
+    ] {
+        assert!(
+            command_set.contains(command),
+            "CI workflow is missing independent command: {command}"
+        );
+    }
+
+    let position = |command: &str| {
+        run_commands
+            .iter()
+            .position(|candidate| *candidate == command)
+            .unwrap_or_else(|| panic!("CI workflow is missing ordered command: {command}"))
+    };
+    let ordered_before_workspace = [
+        "npm --prefix .pi/extensions/makepad install --ignore-scripts --no-package-lock",
+        "npm --prefix .pi/extensions/makepad run typecheck",
+        "npm --prefix .pi/extensions/makepad run build",
+        "npm --prefix .pi/extensions/makepad run test:typed",
+        "rm -rf .pi/extensions/makepad/dist",
+        "cargo test --workspace",
+    ];
+    for pair in ordered_before_workspace.windows(2) {
+        assert!(
+            position(pair[0]) < position(pair[1]),
+            "CI command '{}' must run before '{}'",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    assert_eq!(
+        run_commands
+            .iter()
+            .filter(|command| **command == "cargo test --workspace")
+            .count(),
+        1,
+        "one workspace test step must own the fixed-port recovery smoke"
+    );
+    let smoke = fs::read_to_string(workspace_path("harness/tests/integration_smoke.rs"))
+        .expect("read fixed-port recovery smoke source");
+    assert!(
+        smoke.contains("async fn smoke_json_ws_launch_clear_debug_streaming()"),
+        "workspace tests must include the S4c recovery selector"
+    );
+    assert_eq!(
+        smoke
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[tokio::test"))
+            .count(),
+        1,
+        "the workspace must retain exactly one tokio fixed-port smoke"
+    );
 }

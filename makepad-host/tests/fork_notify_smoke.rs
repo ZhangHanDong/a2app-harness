@@ -14,6 +14,71 @@ const OLD_UPSTREAM_URL: &str = "https://github.com/makepad/makepad";
 const OLD_REV: &str = "cb93fa982231ab42655e15fdb2d2eaeb60bc64d3";
 static VM_ACTION_LOCK: Mutex<()> = Mutex::new(());
 
+const FORBIDDEN_PRODUCT_AUTHORITY_MARKERS: &[&str] = &[
+    "a2app_harness_authority",
+    "a2app_authority_dir",
+    "a2app_authority_failpoint",
+    "authority_failpoint",
+    "authority_store",
+    "authority_store_path",
+    "authority_state",
+    "writer_fence",
+    "authority_dir",
+    "authority_directory",
+    "authority_path",
+    "authority_wal",
+    "authority_snapshot",
+    "authority_lock",
+    "authority_handle",
+    "authority_write",
+    "authority_writer",
+    "authority_commit",
+    "authority_schema",
+    "append_authority",
+    "authority_append",
+    "append_runtime_event",
+    "runtime_event_append",
+    "append_wal",
+    "wal_append",
+    "write_authority",
+    "open_authority_store",
+    "commit_candidate",
+    "commit_ingress",
+    "remove_pi_delivery",
+];
+
+const FORBIDDEN_SHARED_AUTHORITY_MARKERS: &[&str] = &[
+    "a2app_harness_authority",
+    "authority_store",
+    "authority_store_path",
+    "authority_state",
+    "writer_fence",
+    "authority_dir",
+    "authority_directory",
+    "authority_path",
+    "authority_wal",
+    "authority_snapshot",
+    "authority_lock",
+    "authority_handle",
+    "authority_write",
+    "authority_writer",
+    "authority_commit",
+    "authority_schema",
+    "append_authority",
+    "authority_append",
+    "append_runtime_event",
+    "runtime_event_append",
+    "append_wal",
+    "wal_append",
+    "write_authority",
+    "open_authority_store",
+    "pi_outbox_entry",
+    "runtime_events",
+    "ingress_state",
+    "store_directory",
+    "write_capability",
+];
+
 fn manifest_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
 }
@@ -543,4 +608,341 @@ fn test_splash_action_notify_surface_is_available() {
         SplashAction::None => panic!("constructed Notify must remain typed"),
     }
     assert!(matches!(SplashAction::default(), SplashAction::None));
+}
+
+#[test]
+fn test_s4c_authority_store_is_harness_only() {
+    for (fixture, expected_marker) in [
+        ("let authority_store = value;", "authority_store"),
+        ("let authority_store_path = value;", "authority_store_path"),
+        ("let authority_state = value;", "authority_state"),
+        ("let writer_fence = value;", "writer_fence"),
+        ("let value = authority_dir;", "authority_dir"),
+        ("let value = authority_directory;", "authority_directory"),
+        ("let value = authority_path;", "authority_path"),
+        ("open(authority.wal);", "authority_wal"),
+        ("open(authority.snapshot);", "authority_snapshot"),
+        ("open(authority.lock);", "authority_lock"),
+        ("append_authority();", "append_authority"),
+        ("append_runtime_event();", "append_runtime_event"),
+        ("append_wal();", "append_wal"),
+        ("commit_candidate();", "commit_candidate"),
+        ("commit_ingress();", "commit_ingress"),
+        ("remove_pi_delivery();", "remove_pi_delivery"),
+        ("env::var(A2APP_AUTHORITY_DIR);", "a2app_authority_dir"),
+        (
+            "env::var(A2APP_AUTHORITY_FAILPOINT);",
+            "a2app_authority_failpoint",
+        ),
+        (
+            "home.join(\".a2app-harness/authority\");",
+            "a2app_harness_authority",
+        ),
+    ] {
+        let normalized = normalize_authority_audit_source(fixture);
+        assert!(
+            normalized.contains(expected_marker)
+                && FORBIDDEN_PRODUCT_AUTHORITY_MARKERS.contains(&expected_marker)
+                && forbidden_authority_capability(fixture, FORBIDDEN_PRODUCT_AUTHORITY_MARKERS)
+                    .is_some(),
+            "authority capability audit missed `{expected_marker}` in normalized fixture `{normalized}`"
+        );
+    }
+    assert_eq!(
+        forbidden_authority_capability(
+            "AuthorityHead { ready_marker: MAKEPAD_HOST_READY_MARKER }",
+            FORBIDDEN_PRODUCT_AUTHORITY_MARKERS,
+        ),
+        None,
+        "disposable AuthorityHead and unrelated ready marker remain allowed"
+    );
+    for test_path in [
+        "tests/fixture.ts",
+        "__tests__/fixture.js",
+        "src/fixture.test.ts",
+        "src/fixture.spec.js",
+        "src/fixture.integration.ts",
+        "src/fixture_test.rs",
+    ] {
+        assert!(
+            is_test_source_path(Path::new(test_path)),
+            "test source classification missed {test_path}"
+        );
+    }
+    for product_path in ["src/index.ts", "src/integration.ts", "src/main.rs"] {
+        assert!(
+            !is_test_source_path(Path::new(product_path)),
+            "product source was misclassified as a test: {product_path}"
+        );
+    }
+    assert_harness_only_authority_product_path();
+}
+
+fn assert_harness_only_authority_product_path() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("makepad-host must have a workspace parent");
+    let harness_source_dir = workspace.join("harness/src");
+    let harness_main =
+        fs::read_to_string(harness_source_dir.join("main.rs")).expect("read Harness main source");
+    let authority_store = fs::read_to_string(harness_source_dir.join("authority_store.rs"))
+        .expect("read Harness AuthorityStore source");
+
+    assert!(harness_main.contains("mod authority_store;"));
+    assert!(authority_store.contains("pub(crate) struct AuthorityStore"));
+    for capability in [
+        "authority.lock",
+        "authority.wal",
+        "authority.snapshot",
+        "A2APP_AUTHORITY_DIR",
+        "WriterFence",
+        "commit_candidate",
+    ] {
+        assert!(
+            authority_store.contains(capability),
+            "Harness AuthorityStore is missing expected capability marker: {capability}"
+        );
+    }
+    for dedicated_env in ["A2APP_AUTHORITY_DIR", "A2APP_AUTHORITY_FAILPOINT"] {
+        assert!(
+            harness_main.contains(&format!(".env_remove(\"{dedicated_env}\")")),
+            "Harness child builder must remove dedicated parent env: {dedicated_env}"
+        );
+    }
+
+    let mut cargo_manifests = Vec::new();
+    collect_named_files(workspace, "Cargo.toml", &mut cargo_manifests);
+    cargo_manifests.sort();
+    let harness_manifest = workspace.join("harness/Cargo.toml");
+    let fs2_manifests = cargo_manifests
+        .iter()
+        .filter(|path| {
+            let source = fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("read manifest {}: {error}", path.display()));
+            let manifest: toml::Value = toml::from_str(&source)
+                .unwrap_or_else(|error| panic!("parse manifest {}: {error}", path.display()));
+            declares_dependency(&manifest, "fs2")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fs2_manifests,
+        vec![harness_manifest.clone()],
+        "the AuthorityStore file-lock dependency must be reachable only from Harness"
+    );
+    for path in cargo_manifests
+        .iter()
+        .filter(|path| **path != harness_manifest)
+    {
+        let source = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read Cargo manifest {}: {error}", path.display()));
+        if let Some(forbidden) =
+            forbidden_authority_capability(&source, FORBIDDEN_PRODUCT_AUTHORITY_MARKERS)
+        {
+            panic!(
+                "non-Harness Cargo manifest {} exposes authority capability `{forbidden}`",
+                path.display()
+            );
+        }
+    }
+
+    let mut package_manifests = Vec::new();
+    collect_named_files(workspace, "package.json", &mut package_manifests);
+    package_manifests.sort();
+    let makepad_pi_manifest = workspace.join(".pi/extensions/makepad/package.json");
+    assert!(
+        package_manifests.contains(&makepad_pi_manifest),
+        "first-party Node manifest audit must include the Pi Makepad package"
+    );
+    assert!(
+        !package_manifests.is_empty(),
+        "first-party Node manifest audit must inspect at least one package"
+    );
+    for path in &package_manifests {
+        let source = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read Node manifest {}: {error}", path.display()));
+        let _: serde_json::Value = serde_json::from_str(&source)
+            .unwrap_or_else(|error| panic!("parse Node manifest {}: {error}", path.display()));
+        if let Some(forbidden) =
+            forbidden_authority_capability(&source, FORBIDDEN_PRODUCT_AUTHORITY_MARKERS)
+        {
+            panic!(
+                "first-party Node manifest {} exposes authority capability `{forbidden}`",
+                path.display()
+            );
+        }
+    }
+    eprintln!(
+        "[test] authority audit inspected {} Cargo manifests and {} first-party Node manifests (including Pi Makepad)",
+        cargo_manifests.len(),
+        package_manifests.len()
+    );
+
+    let mut non_harness_product_sources = Vec::new();
+    for relative in ["makepad-host/src", "shared/src", "cfp-lite-core/src"] {
+        collect_product_sources(&workspace.join(relative), &mut non_harness_product_sources);
+    }
+    collect_product_sources(
+        &workspace.join(".pi/extensions/makepad"),
+        &mut non_harness_product_sources,
+    );
+    for path in non_harness_product_sources {
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read product source {}: {error}", path.display()));
+        if let Some(forbidden) =
+            forbidden_authority_capability(&source, FORBIDDEN_PRODUCT_AUTHORITY_MARKERS)
+        {
+            panic!(
+                "non-Harness product source {} exposes authority capability `{forbidden}`",
+                path.display()
+            );
+        }
+    }
+
+    let shared_source =
+        fs::read_to_string(workspace.join("shared/src/lib.rs")).expect("read shared CRDT schemas");
+    if let Some(forbidden) =
+        forbidden_authority_capability(&shared_source, FORBIDDEN_SHARED_AUTHORITY_MARKERS)
+    {
+        panic!("CRDT schemas must not carry an authority write path: {forbidden}");
+    }
+
+    // This proves a product dependency/API/env/CRDT boundary. It intentionally
+    // does not claim an OS ACL, sandbox, or protection from the same local user.
+}
+
+fn forbidden_authority_capability(
+    source: &str,
+    markers: &'static [&'static str],
+) -> Option<&'static str> {
+    let normalized = normalize_authority_audit_source(source);
+    markers
+        .iter()
+        .copied()
+        .find(|marker| normalized.contains(marker))
+}
+
+fn normalize_authority_audit_source(source: &str) -> String {
+    let code = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut normalized = String::with_capacity(code.len());
+    let mut previous_was_lower = false;
+    let mut previous_was_separator = true;
+    for character in code.chars() {
+        if character.is_ascii_alphanumeric() {
+            if character.is_ascii_uppercase() && previous_was_lower && !previous_was_separator {
+                normalized.push('_');
+            }
+            normalized.push(character.to_ascii_lowercase());
+            previous_was_lower = character.is_ascii_lowercase();
+            previous_was_separator = false;
+        } else {
+            if !previous_was_separator {
+                normalized.push('_');
+            }
+            previous_was_lower = false;
+            previous_was_separator = true;
+        }
+    }
+    normalized
+}
+
+fn declares_dependency(value: &toml::Value, dependency: &str) -> bool {
+    match value {
+        toml::Value::Table(table) => table.iter().any(|(key, value)| {
+            ((key == "dependencies" || key == "dev-dependencies" || key == "build-dependencies")
+                && value
+                    .as_table()
+                    .is_some_and(|dependencies| dependencies.contains_key(dependency)))
+                || declares_dependency(value, dependency)
+        }),
+        toml::Value::Array(values) => values
+            .iter()
+            .any(|value| declares_dependency(value, dependency)),
+        _ => false,
+    }
+}
+
+fn collect_named_files(directory: &Path, name: &str, output: &mut Vec<PathBuf>) {
+    if !directory.exists() {
+        return;
+    }
+    let mut entries = fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("read directory {}: {error}", directory.display()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|error| panic!("read entry under {}: {error}", directory.display()));
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            if !is_ignored_audit_directory(&path) {
+                collect_named_files(&path, name, output);
+            }
+        } else if path.file_name().is_some_and(|file_name| file_name == name) {
+            output.push(path);
+        }
+    }
+}
+
+fn collect_product_sources(directory: &Path, output: &mut Vec<PathBuf>) {
+    if !directory.exists() {
+        return;
+    }
+    let mut entries = fs::read_dir(directory)
+        .unwrap_or_else(|error| panic!("read directory {}: {error}", directory.display()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|error| panic!("read entry under {}: {error}", directory.display()));
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            if !is_ignored_audit_directory(&path) && !is_test_source_path(&path) {
+                collect_product_sources(&path, output);
+            }
+            continue;
+        }
+        let is_source = matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("rs" | "ts" | "js")
+        );
+        if is_source && !is_test_source_path(&path) {
+            output.push(path);
+        }
+    }
+}
+
+fn is_test_source_path(path: &Path) -> bool {
+    if path.components().any(|component| {
+        let component = component.as_os_str();
+        component == std::ffi::OsStr::new("tests") || component == std::ffi::OsStr::new("__tests__")
+    }) {
+        return true;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains(".integration.")
+        || file_name.ends_with("_test.rs")
+}
+
+fn is_ignored_audit_directory(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        [
+            ".git",
+            ".superpowers",
+            "target",
+            "node_modules",
+            "dist",
+            "build",
+            "vendor",
+        ]
+        .iter()
+        .any(|ignored| name == std::ffi::OsStr::new(ignored))
+    })
 }
