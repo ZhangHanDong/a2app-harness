@@ -247,7 +247,7 @@ pub struct ReviewResponseInboxItem {
 }
 ```
 
-Map it to `RawIngressItem` with `ingress_id=response_id` and `request_id=review_id` extracted only later by the Harness exact-payload adapter. Define `ReviewAck` with transport principal, producer, and contiguous cursor.
+Map it to `RawIngressItem` with both `ingress_id=response_id` and the sequencing-only `request_id=response_id`; parse the authoritative candidate `review_id` only later in the Harness exact-payload adapter. Define `ReviewAck` with transport principal, producer, and contiguous cursor.
 
 Add a redacted `ReviewView` with review/source ID, app/action, intent/manifest hash, status, expiry, reviewer principal optional only after a decision, and stable code. Add missing-default autosurgeon handling to `AgentDoc.review_views`.
 

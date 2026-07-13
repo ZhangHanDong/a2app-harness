@@ -333,6 +333,7 @@ fn test_ingress_doc_automerge_round_trip_and_core_conversion() {
         panic_backtrace: Some("legacy-backtrace".into()),
         authority_head: None,
         gate_execution_views: Vec::new(),
+        review_views: Vec::new(),
     };
     let mut legacy_doc = automerge::Automerge::new();
     {

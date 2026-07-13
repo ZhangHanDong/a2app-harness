@@ -40,7 +40,7 @@ fn public_struct_fields(source: &str, name: &str) -> Vec<(String, String)> {
 
 #[test]
 fn test_authority_head_runtime_doc_round_trip_and_boundary() {
-    assert_eq!(shared::cfp_lite::RUNTIME_REDUCER_VERSION, 2u32);
+    assert_eq!(shared::cfp_lite::RUNTIME_REDUCER_VERSION, 3u32);
 
     let source = shared_source();
     let authority_fields = public_struct_fields(&source, "AuthorityHead");
@@ -76,6 +76,7 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
                 "gate_execution_views".into(),
                 "Vec<GateExecutionView>".into()
             ),
+            ("review_views".into(), "Vec<ReviewView>".into()),
         ],
         "AgentDoc must preserve legacy fields and add only bounded authority projections"
     );
@@ -180,6 +181,7 @@ fn test_authority_head_runtime_doc_round_trip_and_boundary() {
             projection_hash: "d".repeat(64),
         }),
         gate_execution_views: Vec::new(),
+        review_views: Vec::new(),
     };
     let mut legacy_doc = automerge::Automerge::new();
     {

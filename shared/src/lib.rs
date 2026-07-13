@@ -66,6 +66,96 @@ impl From<NotifyInboxItem> for cfp_lite::RawIngressItem {
     }
 }
 
+/// Untrusted Makepad Host review-response inbox plus Harness-owned ack
+/// projection. This document is intentionally distinct from both RuntimeDoc
+/// (`AgentDoc`) and normal action `IngressDoc`.
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct ReviewDoc {
+    pub schema_version: u64,
+    pub response_items: Vec<ReviewResponseInboxItem>,
+    pub acks: Vec<ReviewAck>,
+}
+
+impl Default for ReviewDoc {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            response_items: Vec::new(),
+            acks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct ReviewResponseInboxItem {
+    pub protocol: String,
+    pub producer_id: String,
+    pub producer_sequence: u64,
+    pub response_id: String,
+    pub app_id: String,
+    pub claimed_reviewer: Option<WireClaimedActor>,
+    pub action: String,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+impl From<ReviewResponseInboxItem> for cfp_lite::RawIngressItem {
+    fn from(item: ReviewResponseInboxItem) -> Self {
+        Self {
+            protocol: item.protocol,
+            producer_id: item.producer_id,
+            producer_sequence: item.producer_sequence,
+            ingress_id: item.response_id.clone(),
+            // The exact review_id is parsed and validated later by the Harness
+            // review adapter. Core ingress sequencing only needs a stable,
+            // non-empty request identity here.
+            request_id: item.response_id,
+            app_id: item.app_id,
+            claimed_actor: item.claimed_reviewer.map(|actor| cfp_lite::ClaimedActor {
+                kind: actor.kind,
+                id: actor.id,
+            }),
+            action: item.action,
+            payload_json: item.payload_json,
+            created_at: item.created_at,
+        }
+    }
+}
+
+/// Harness output projection. It acknowledges transport sequencing only and
+/// cannot approve a review.
+#[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
+pub struct ReviewAck {
+    pub transport_principal_id: String,
+    pub producer_id: String,
+    pub through_sequence: u64,
+}
+
+/// Redacted, disposable review projection rendered by Makepad Host.
+#[derive(Clone, Debug, Eq, PartialEq, Reconcile, Hydrate, Serialize, Deserialize)]
+pub struct ReviewView {
+    pub review_id: String,
+    pub source_event_id: String,
+    pub app_id: String,
+    pub action: String,
+    pub intent_hash: String,
+    pub reviewer_principal_id: Option<String>,
+    pub manifest_hash: String,
+    pub status: String,
+    pub expires_at_ms: u64,
+    pub code: Option<String>,
+}
+
+pub const REVIEW_VIEW_LIMIT: usize = 64;
+
+pub fn latest_review_views(mut views: Vec<ReviewView>) -> Vec<ReviewView> {
+    if views.len() > REVIEW_VIEW_LIMIT {
+        let keep_from = views.len() - REVIEW_VIEW_LIMIT;
+        views.drain(..keep_from);
+    }
+    views
+}
+
 /// Harness output projection. It must never be used as authorization input.
 #[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]
 pub struct IngressAck {
@@ -148,6 +238,9 @@ pub struct AgentDoc {
     /// Disposable, bounded gate/execution status projection from Harness.
     #[autosurgeon(missing = "Default::default")]
     pub gate_execution_views: Vec<GateExecutionView>,
+    /// Disposable, latest-64 review projection from Harness authority.
+    #[autosurgeon(missing = "Default::default")]
+    pub review_views: Vec<ReviewView>,
 }
 
 #[derive(Debug, Clone, Reconcile, Hydrate, PartialEq)]

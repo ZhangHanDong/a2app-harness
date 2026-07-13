@@ -142,6 +142,7 @@ fn test_gate_execution_projection_round_trip_and_boundary() {
             projection_hash: "d".repeat(64),
         }),
         gate_execution_views: expected_views.clone(),
+        review_views: Vec::new(),
     };
 
     let mut automerge = automerge::Automerge::new();
