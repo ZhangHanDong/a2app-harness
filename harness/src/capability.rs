@@ -17,6 +17,7 @@ const PROFILE_ENV: &str = "A2APP_CFP_PROFILE";
 const MANIFEST_VERSION: &str = "harness-capabilities/1";
 const ID_LIMIT: usize = 128;
 const AGENT_PAYLOAD_LIMIT: usize = 65_536;
+pub(crate) const PI_LOOPBACK_PRINCIPAL: &str = "transport:pi:loopback";
 
 const EXPECTED_ACTIONS: [&str; 17] = [
     "agent.ask",
@@ -606,7 +607,7 @@ fn validate_payload(
 }
 
 fn exceeds_json_depth(value: &serde_json::Value, maximum: usize) -> bool {
-    let mut pending = vec![(value, 1usize)];
+    let mut pending = vec![(value, 0usize)];
     while let Some((value, depth)) = pending.pop() {
         if depth > maximum {
             return true;
@@ -625,11 +626,7 @@ fn exceeds_json_depth(value: &serde_json::Value, maximum: usize) -> bool {
 }
 
 fn principal_class(principal_id: &str) -> Option<PrincipalClass> {
-    if principal_id == "transport:pi-loopback"
-        || principal_id
-            .strip_prefix("transport:pi-loopback:")
-            .is_some_and(|suffix| !suffix.is_empty())
-    {
+    if principal_id == PI_LOOPBACK_PRINCIPAL {
         Some(PrincipalClass::PiLoopback)
     } else if principal_id
         .strip_prefix("transport:makepad-host:")
@@ -755,6 +752,32 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingStartupFactory {
+        repo_calls: usize,
+        listener_calls: usize,
+        host_calls: usize,
+    }
+
+    impl RecordingStartupFactory {
+        fn start(
+            &mut self,
+            configured: Result<CapabilityRuntime, CapabilityError>,
+        ) -> Result<(), CapabilityError> {
+            let _runtime = configured?;
+            self.repo_calls += 1;
+            self.listener_calls += 1;
+            self.host_calls += 1;
+            Ok(())
+        }
+
+        fn assert_no_calls(&self) {
+            assert_eq!(self.repo_calls, 0);
+            assert_eq!(self.listener_calls, 0);
+            assert_eq!(self.host_calls, 0);
+        }
+    }
 
     fn command(
         action: &str,
@@ -1257,12 +1280,96 @@ mod tests {
             assert_eq!(error.field(), Some(field));
         }
 
-        let mut callbacks = 0;
-        let configured = CapabilityRuntime::from_parts("invalid", BUILTIN_MANIFEST_JSON);
-        if configured.is_ok() {
-            callbacks += 1; // models repo/listener/Host creation after configuration.
+        let mut invalid_profile_factory = RecordingStartupFactory::default();
+        assert!(
+            invalid_profile_factory
+                .start(CapabilityRuntime::from_parts(
+                    "invalid",
+                    BUILTIN_MANIFEST_JSON,
+                ))
+                .is_err()
+        );
+        invalid_profile_factory.assert_no_calls();
+
+        let mut invalid_manifest_factory = RecordingStartupFactory::default();
+        assert!(
+            invalid_manifest_factory
+                .start(CapabilityRuntime::from_parts("shadow", "{}"))
+                .is_err()
+        );
+        invalid_manifest_factory.assert_no_calls();
+
+        let mut valid_factory = RecordingStartupFactory::default();
+        valid_factory
+            .start(CapabilityRuntime::from_parts(
+                "shadow",
+                BUILTIN_MANIFEST_JSON,
+            ))
+            .unwrap();
+        assert_eq!(valid_factory.repo_calls, 1);
+        assert_eq!(valid_factory.listener_calls, 1);
+        assert_eq!(valid_factory.host_calls, 1);
+        assert_eq!(PI_LOOPBACK_PRINCIPAL, "transport:pi:loopback");
+
+        assert!(matches!(
+            runtime
+                .plan(command(
+                    "app.clear",
+                    serde_json::json!({}),
+                    "app:exact-pi-principal",
+                    PI_LOOPBACK_PRINCIPAL,
+                ))
+                .unwrap(),
+            GatePlan::Persist { .. }
+        ));
+        for invalid_principal in [
+            "transport:pi-loopback",
+            "transport:pi-loopback:connection",
+            "transport:pi:loopback:extra",
+        ] {
+            assert_rejected(
+                runtime
+                    .plan(command(
+                        "app.clear",
+                        serde_json::json!({}),
+                        "app:invalid-pi-principal",
+                        invalid_principal,
+                    ))
+                    .unwrap(),
+                "principal.id",
+            );
         }
-        assert_eq!(callbacks, 0, "invalid startup config must precede effects");
+
+        let mut depth_32_payload = serde_json::json!("leaf");
+        for _ in 0..32 {
+            depth_32_payload = serde_json::json!([depth_32_payload]);
+        }
+        assert!(matches!(
+            runtime
+                .plan(command(
+                    "unknown.depth-boundary",
+                    depth_32_payload.clone(),
+                    "app:unknown-depth",
+                    PI_LOOPBACK_PRINCIPAL,
+                ))
+                .unwrap(),
+            GatePlan::Persist {
+                disposition: GateDisposition::DispatchCompatibility,
+                ..
+            }
+        ));
+        let depth_33_payload = serde_json::json!([depth_32_payload]);
+        assert_rejected(
+            runtime
+                .plan(command(
+                    "unknown.depth-boundary",
+                    depth_33_payload,
+                    "app:unknown-depth",
+                    PI_LOOPBACK_PRINCIPAL,
+                ))
+                .unwrap(),
+            "payload",
+        );
 
         let valid_utf8 = "é".repeat(524_288);
         assert_eq!(valid_utf8.len(), 1_048_576);
@@ -1272,7 +1379,7 @@ mod tests {
                     "app.launch",
                     serde_json::json!({"splash_body": valid_utf8}),
                     "app:launch",
-                    "transport:pi-loopback:connection"
+                    PI_LOOPBACK_PRINCIPAL
                 ))
                 .unwrap(),
             GatePlan::Persist { .. }
@@ -1283,7 +1390,7 @@ mod tests {
                     "app.launch",
                     serde_json::json!({"splash_body": format!("{}x", "a".repeat(1_048_576))}),
                     "app:launch",
-                    "transport:pi-loopback:connection",
+                    PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
             "payload",
@@ -1299,7 +1406,7 @@ mod tests {
                         "app.launch",
                         invalid_payload,
                         "app:launch",
-                        "transport:pi-loopback:connection",
+                        PI_LOOPBACK_PRINCIPAL,
                     ))
                     .unwrap(),
                 "payload",
@@ -1312,7 +1419,7 @@ mod tests {
                     "host.debug.click",
                     serde_json::json!({"params": "a".repeat(65_537)}),
                     "app:debug",
-                    "transport:pi-loopback:connection",
+                    PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
             "payload",
@@ -1323,7 +1430,7 @@ mod tests {
                     "host.debug.click",
                     serde_json::json!({"params": "a".repeat(65_536)}),
                     "app:debug",
-                    "transport:pi-loopback:connection"
+                    PI_LOOPBACK_PRINCIPAL
                 ))
                 .unwrap(),
             GatePlan::Persist { .. }
@@ -1386,7 +1493,7 @@ mod tests {
             "app.clear",
             serde_json::json!({}),
             "app:clear",
-            "transport:pi-loopback:connection",
+            PI_LOOPBACK_PRINCIPAL,
         );
         long_source.source_event_id = "s".repeat(129);
         assert_rejected(runtime.plan(long_source).unwrap(), "source_event_id");
@@ -1396,7 +1503,7 @@ mod tests {
                     "app.clear",
                     serde_json::json!({}),
                     &"a".repeat(129),
-                    "transport:pi-loopback:connection",
+                    PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
             "scope.app_id",
@@ -1418,7 +1525,7 @@ mod tests {
                     "runtime.get_doc",
                     serde_json::json!({}),
                     "app:not-runtime",
-                    "transport:pi-loopback:connection",
+                    PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
             "scope.app_id",
@@ -1429,7 +1536,7 @@ mod tests {
                     "app.clear",
                     serde_json::json!({}),
                     "runtime",
-                    "transport:pi-loopback:connection",
+                    PI_LOOPBACK_PRINCIPAL,
                 ))
                 .unwrap(),
             "scope.app_id",
@@ -1470,7 +1577,7 @@ mod tests {
                 "runtime.get_doc",
                 serde_json::json!({}),
                 "runtime",
-                "transport:pi-loopback:connection",
+                PI_LOOPBACK_PRINCIPAL,
             ))
             .unwrap()
         else {
@@ -1486,7 +1593,7 @@ mod tests {
                 "host.debug.widget_snapshot",
                 serde_json::json!({"params": "{}"}),
                 "app:debug-query",
-                "transport:pi-loopback:connection",
+                PI_LOOPBACK_PRINCIPAL,
             ))
             .unwrap()
         else {
@@ -1503,7 +1610,7 @@ mod tests {
                 "app.clear",
                 serde_json::json!({}),
                 "app:auto",
-                "transport:pi-loopback:connection",
+                PI_LOOPBACK_PRINCIPAL,
             ))
             .unwrap()
         else {
@@ -1537,7 +1644,7 @@ mod tests {
                 "fs.write",
                 serde_json::json!({}),
                 "app:danger",
-                "transport:pi-loopback:connection",
+                PI_LOOPBACK_PRINCIPAL,
             ))
             .unwrap()
         else {
@@ -1553,7 +1660,7 @@ mod tests {
                 "unknown.action",
                 serde_json::json!({"secret": "not-persisted"}),
                 "app:unknown",
-                "transport:pi-loopback:connection",
+                PI_LOOPBACK_PRINCIPAL,
             ))
             .unwrap()
         else {
