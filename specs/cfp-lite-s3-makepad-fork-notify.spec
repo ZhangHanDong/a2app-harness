@@ -44,7 +44,7 @@ streaming 与 clear 的现有行为。本阶段只建立 typed ingress 的渲染
 
 ### 允许修改
 - makepad-host/Cargo.toml
-- Cargo.lock
+- ./Cargo.lock
 - makepad-host/tests/fork_notify_smoke.rs
 - harness/tests/integration_smoke.rs
 - specs/cfp-lite-s3-makepad-fork-notify.spec
