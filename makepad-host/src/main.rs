@@ -8,13 +8,22 @@ use shared::AgentDoc;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+#[rustfmt::skip]
 mod agent_splash;
 mod app;
+mod ingress;
 
 /// Shared doc handle — set once by the background async thread,
 /// read/written by the Makepad main thread (for send_response)
 /// and the background thread (for the change listener).
 pub static SHARED_DOC: OnceLock<DocHandle> = OnceLock::new();
+
+/// Typed ingress document. The Makepad UI thread only appends notify items;
+/// Harness remains the sole legitimate writer of the ack projection.
+pub static INGRESS_DOC: OnceLock<DocHandle> = OnceLock::new();
+
+/// Spawn-scoped producer identity supplied by the Harness.
+pub static HOST_PRODUCER_ID: OnceLock<String> = OnceLock::new();
 
 /// Streaming channel: background thread sends deltas, UI thread receives them.
 /// This bypasses CRDT polling and delivers each delta as a separate event,
@@ -29,6 +38,10 @@ const SAMOD_WS_PORT: u16 = 2342;
 const CONNECT_RETRY_MS: u64 = 500;
 
 fn main() {
+    HOST_PRODUCER_ID
+        .set(std::env::var("MAKEPAD_HOST_PRODUCER_ID").unwrap_or_default())
+        .ok();
+
     // Install a panic hook to capture backtraces for the CRDT doc.
     // Must be set before any thread spawns.
     let orig_hook = std::panic::take_hook();
@@ -42,11 +55,11 @@ fn main() {
         } else {
             "unknown".to_string()
         };
-        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
-        let backtrace_str = format!(
-            "PANIC: {}\nlocation: {}\nbacktrace:\n{}",
-            msg, location, bt
-        );
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let backtrace_str = format!("PANIC: {}\nlocation: {}\nbacktrace:\n{}", msg, location, bt);
         // Store in global so catch_unwind handler can write to CRDT doc
         if let Some(global) = LAST_PANIC_BACKTRACE.get() {
             if let Ok(mut guard) = global.lock() {
@@ -82,11 +95,12 @@ async fn background_main() {
     let repo = Repo::build_tokio().load().await;
 
     // Read the doc ID from env (set by harness when spawning us)
-    let doc_id_str = std::env::var("MAKEPAD_HOST_DOC_ID")
-        .unwrap_or_else(|_| {
-            // MAKEPAD_HOST_DOC_ID not set — will discover via WS
-            String::new()
-        });
+    let doc_id_str = std::env::var("MAKEPAD_HOST_DOC_ID").unwrap_or_else(|_| {
+        // MAKEPAD_HOST_DOC_ID not set — will discover via WS
+        String::new()
+    });
+    let ingress_doc_id_str =
+        std::env::var("MAKEPAD_HOST_INGRESS_DOC_ID").unwrap_or_else(|_| String::new());
 
     let ws_url = std::env::var("MAKEPAD_HOST_WS_URL")
         .unwrap_or_else(|_| format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync"));
@@ -132,9 +146,30 @@ async fn background_main() {
         }
     };
 
-    // Store the doc handle for the Makepad thread
+    let ingress_doc_handle = if !ingress_doc_id_str.is_empty() {
+        let parsed_id: samod::DocumentId =
+            ingress_doc_id_str.parse().expect("parse ingress doc ID");
+        loop {
+            match repo.find(parsed_id.clone()).await {
+                Ok(Some(handle)) => break handle,
+                Ok(None) | Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(CONNECT_RETRY_MS)).await;
+                }
+            }
+        }
+    } else {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+    };
+
+    // Publish both handles before the ready marker. A notify action must never
+    // fall back to the legacy AgentDoc while ingress is unavailable.
     if SHARED_DOC.set(doc_handle.clone()).is_err() {
         // SHARED_DOC already set — ignoring duplicate
+    }
+    if INGRESS_DOC.set(ingress_doc_handle).is_err() {
+        // INGRESS_DOC already set — ignoring duplicate
     }
 
     // shared doc acquired
@@ -183,18 +218,19 @@ async fn background_main() {
                 Err(_) => {}            // Timeout — poll
             }
         };
-        
-        let (current_id, current_cmd, pi_resp, streaming, should_exit) = doc_handle.with_document(|doc| {
-            use autosurgeon::hydrate;
-            let agent: AgentDoc = hydrate(doc).unwrap_or_default();
-            (
-                agent.pending_app.as_ref().map(|a| a.id.clone()),
-                agent.debug_command.as_ref().map(|c| c.command.clone()),
-                agent.pi_response.clone(),
-                agent.streaming_text.clone(),
-                agent.should_exit,
-            )
-        });
+
+        let (current_id, current_cmd, pi_resp, streaming, should_exit) =
+            doc_handle.with_document(|doc| {
+                use autosurgeon::hydrate;
+                let agent: AgentDoc = hydrate(doc).unwrap_or_default();
+                (
+                    agent.pending_app.as_ref().map(|a| a.id.clone()),
+                    agent.debug_command.as_ref().map(|c| c.command.clone()),
+                    agent.pi_response.clone(),
+                    agent.streaming_text.clone(),
+                    agent.should_exit,
+                )
+            });
 
         // Only signal when a NEW value appears (is_some guards).
         // Transitions to None (host clearing the field) are ignored.

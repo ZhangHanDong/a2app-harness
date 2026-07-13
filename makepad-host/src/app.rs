@@ -2,7 +2,8 @@ use std::cell::Cell;
 
 use makepad_widgets::*;
 
-use crate::SHARED_DOC;
+use crate::ingress::{HostIngressSequencer, consume_host_action, unix_epoch_millis};
+use crate::{HOST_PRODUCER_ID, INGRESS_DOC, SHARED_DOC};
 
 app_main!(MakepadHostApp);
 
@@ -84,6 +85,8 @@ pub struct MakepadHostApp {
     pending_update: Option<PendingUiUpdate>, // deferred UI changes for next Draw
     #[rust]
     last_error_msg: String,
+    #[rust]
+    ingress_sequencer: HostIngressSequencer,
 }
 
 impl MakepadHostApp {
@@ -94,21 +97,29 @@ impl MakepadHostApp {
             None => return,
         };
 
-        let (app_id, splash_body, should_exit, error_msg, _debug_cmd, _debug_resp) = doc_handle.with_document(|doc| {
-            use autosurgeon::hydrate;
-            let agent: shared::AgentDoc = hydrate(doc).unwrap_or_default();
-            let id = agent
-                .pending_app
-                .as_ref()
-                .map(|a| a.id.clone())
-                .unwrap_or_default();
-            let body = agent
-                .pending_app
-                .as_ref()
-                .map(|a| a.splash_body.clone())
-                .unwrap_or_default();
-            (id, body, agent.should_exit, agent.error_message.clone(), agent.debug_command.clone(), agent.debug_response.clone())
-        });
+        let (app_id, splash_body, should_exit, error_msg, _debug_cmd, _debug_resp) = doc_handle
+            .with_document(|doc| {
+                use autosurgeon::hydrate;
+                let agent: shared::AgentDoc = hydrate(doc).unwrap_or_default();
+                let id = agent
+                    .pending_app
+                    .as_ref()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default();
+                let body = agent
+                    .pending_app
+                    .as_ref()
+                    .map(|a| a.splash_body.clone())
+                    .unwrap_or_default();
+                (
+                    id,
+                    body,
+                    agent.should_exit,
+                    agent.error_message.clone(),
+                    agent.debug_command.clone(),
+                    agent.debug_response.clone(),
+                )
+            });
 
         if should_exit {
             // should_exit — exiting
@@ -147,7 +158,10 @@ impl MakepadHostApp {
         }
 
         // Early return if nothing changed (avoids unnecessary UI updates on idle Signals)
-        let error_text = error_msg.as_ref().map(|e| format!("⚠ {}", e)).unwrap_or_default();
+        let error_text = error_msg
+            .as_ref()
+            .map(|e| format!("⚠ {}", e))
+            .unwrap_or_default();
         if splash_body == self.last_splash_body
             && app_id == self.last_app_id
             && error_text == self.last_error_msg
@@ -231,40 +245,48 @@ impl MakepadHostApp {
                 // Query widgets by id/type pattern
                 let query = cmd.params.trim();
                 let rects = cx.widget_tree().query_rects(cx, query);
-                let json = serde_json::to_string(&rects).unwrap_or_else(|e| {
-                    format!("[\"serialization failed: {}\"]", e)
-                });
+                let json = serde_json::to_string(&rects)
+                    .unwrap_or_else(|e| format!("[\"serialization failed: {}\"]", e));
                 Some(json)
             }
             "click" => {
                 // Parse params as JSON: {"widget_id": "..."} or {"x": ..., "y": ...}
                 if let Ok(params) = serde_json::from_str::<serde_json::Value>(&cmd.params) {
-                    let click_point = if let Some(widget_id) = params.get("widget_id").and_then(|v| v.as_str()) {
-                        // Find widget by ID and get its center
-                        self.find_widget_center(cx, widget_id)
-                    } else if let (Some(x), Some(y)) = (
-                        params.get("x").and_then(|v| v.as_f64()),
-                        params.get("y").and_then(|v| v.as_f64()),
-                    ) {
-                        Some((x, y))
-                    } else {
-                        None
-                    };
+                    let click_point =
+                        if let Some(widget_id) = params.get("widget_id").and_then(|v| v.as_str()) {
+                            // Find widget by ID and get its center
+                            self.find_widget_center(cx, widget_id)
+                        } else if let (Some(x), Some(y)) = (
+                            params.get("x").and_then(|v| v.as_f64()),
+                            params.get("y").and_then(|v| v.as_f64()),
+                        ) {
+                            Some((x, y))
+                        } else {
+                            None
+                        };
 
                     if let Some((x, y)) = click_point {
                         // Store pending click for the next event cycle
                         // (Dispatch during HandleEvent to ensure proper finger/capture state)
                         self.pending_click = Some((x, y));
-                        Some(format!("{{\"status\":\"pending\",\"x\":{},\"y\":{}}}", x, y))
+                        Some(format!(
+                            "{{\"status\":\"pending\",\"x\":{},\"y\":{}}}",
+                            x, y
+                        ))
                     } else {
                         Some("{\"error\": \"Could not determine click target. Provide widget_id or x,y coordinates.\"}".to_string())
                     }
                 } else {
                     // Try parsing as raw coordinates: "x,y"
                     if let Some((x_str, y_str)) = cmd.params.split_once(',') {
-                        if let (Ok(x), Ok(y)) = (x_str.trim().parse::<f64>(), y_str.trim().parse::<f64>()) {
+                        if let (Ok(x), Ok(y)) =
+                            (x_str.trim().parse::<f64>(), y_str.trim().parse::<f64>())
+                        {
                             self.pending_click = Some((x, y));
-                            Some(format!("{{\"status\":\"pending\",\"x\":{},\"y\":{}}}", x, y))
+                            Some(format!(
+                                "{{\"status\":\"pending\",\"x\":{},\"y\":{}}}",
+                                x, y
+                            ))
                         } else {
                             Some("{\"error\": \"Invalid coordinates. Use format: x,y or JSON {\"widget_id\":\"...\"}\".to_string()}".to_string())
                         }
@@ -283,9 +305,10 @@ impl MakepadHostApp {
                     Some(format!("{{\"status\":\"pending\",\"text\":\"{}\"}}", text))
                 }
             }
-            other => {
-                Some(format!("{{\"error\": \"Unknown debug command: {}\"}}", other))
-            }
+            other => Some(format!(
+                "{{\"error\": \"Unknown debug command: {}\"}}",
+                other
+            )),
         };
 
         // Write result back to doc (or clear the command on error)
@@ -330,7 +353,10 @@ impl MakepadHostApp {
             return None;
         }
 
-        Some((rect.pos.x + rect.size.x / 2.0, rect.pos.y + rect.size.y / 2.0))
+        Some((
+            rect.pos.x + rect.size.x / 2.0,
+            rect.pos.y + rect.size.y / 2.0,
+        ))
     }
 
     /// Apply deferred UI updates that were noted during sync_from_doc.
@@ -440,6 +466,24 @@ impl MakepadHostApp {
     }
 }
 
+impl MatchEvent for MakepadHostApp {
+    fn handle_actions(&mut self, _cx: &mut Cx, actions: &Actions) {
+        for action in actions {
+            let splash_action: SplashAction = action.cast();
+            let created_at = unix_epoch_millis();
+            if let Err(error) = consume_host_action(
+                &mut self.ingress_sequencer,
+                INGRESS_DOC.get(),
+                &splash_action,
+                &self.last_app_id,
+                &created_at,
+            ) {
+                eprintln!("[app] typed ingress append failed: {error}");
+            }
+        }
+    }
+}
+
 use makepad_widgets::makepad_platform::studio::WidgetSnapshot;
 
 /// Convert a Vec<WidgetSnapshot> to a JSON string (manual since WidgetSnapshot doesn't impl Serialize)
@@ -464,9 +508,8 @@ fn snapshot_vec_to_json(snapshots: &[WidgetSnapshot]) -> String {
         });
         items.push(obj);
     }
-    serde_json::to_string_pretty(&items).unwrap_or_else(|e| {
-        format!("{{\"error\": \"serialization failed: {e}\"}}")
-    })
+    serde_json::to_string_pretty(&items)
+        .unwrap_or_else(|e| format!("{{\"error\": \"serialization failed: {e}\"}}"))
 }
 
 impl AppMain for MakepadHostApp {
@@ -481,6 +524,8 @@ impl AppMain for MakepadHostApp {
         app.last_error_msg = String::new();
         app.pending_click = None;
         app.pending_type_text = None;
+        app.ingress_sequencer =
+            HostIngressSequencer::new(HOST_PRODUCER_ID.get().cloned().unwrap_or_default());
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
@@ -518,6 +563,7 @@ impl AppMain for MakepadHostApp {
                 self.apply_pending_updates(cx);
             }
 
+            self.match_event(cx, event);
             self.ui.handle_event(cx, event, &mut Scope::empty());
 
             match event {
@@ -531,15 +577,14 @@ impl AppMain for MakepadHostApp {
                 _ => {}
             }
         }));
-        
+
         if let Err(e) = result {
             eprintln!("[app] handle_event panicked: {:?}", e);
             // Capture the panic backtrace from the global and write to CRDT doc
-            let backtrace_text = crate::LAST_PANIC_BACKTRACE.get().and_then(|g| {
-                g.lock().ok().and_then(|mut guard| guard.take())
-            }).unwrap_or_else(|| {
-                format!("PANIC: {:?}\n(no backtrace captured)", e)
-            });
+            let backtrace_text = crate::LAST_PANIC_BACKTRACE
+                .get()
+                .and_then(|g| g.lock().ok().and_then(|mut guard| guard.take()))
+                .unwrap_or_else(|| format!("PANIC: {:?}\n(no backtrace captured)", e));
             if let Some(doc_handle) = crate::SHARED_DOC.get() {
                 doc_handle.with_document(|doc| {
                     use autosurgeon::{hydrate, reconcile};
