@@ -1,6 +1,7 @@
 use cfp_lite_core::{
-    AcceptedIngress, ClaimedActor, IngressAcceptance, Principal, ProtocolErrorCode, RawIngressItem,
-    accept_ingress,
+    AcceptedIngress, ClaimedActor, EventSink, IngressAcceptance, IngressOutcome,
+    IngressProcessError, IngressProcessor, IngressState, Principal, ProtocolErrorCode,
+    RawIngressItem, accept_ingress, plan_ingress,
 };
 
 const ID_LIMIT: usize = 128;
@@ -65,6 +66,499 @@ fn nested_array_with_empty_array(outer_depth: usize) -> String {
 
 fn nested_object(depth: usize) -> String {
     format!("{}0{}", r#"{"v":"#.repeat(depth), "}".repeat(depth))
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    fail: bool,
+    attempted_sequences: Vec<Vec<u64>>,
+    committed_sequences: Vec<Vec<u64>>,
+    attempted_batch_bytes: Vec<Vec<u8>>,
+    committed_batch_bytes: Vec<Vec<u8>>,
+}
+
+impl EventSink<&'static str> for RecordingSink {
+    fn commit_batch(&mut self, batch: &[AcceptedIngress]) -> Result<(), &'static str> {
+        let sequences = batch
+            .iter()
+            .map(|accepted| accepted.item().producer_sequence())
+            .collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(batch).unwrap();
+        self.attempted_sequences.push(sequences.clone());
+        self.attempted_batch_bytes.push(bytes.clone());
+        if self.fail {
+            return Err("sink failed");
+        }
+        self.committed_sequences.push(sequences);
+        self.committed_batch_bytes.push(bytes);
+        Ok(())
+    }
+}
+
+fn with_sequence(sequence: u64, ingress_id: &str) -> RawIngressItem {
+    let mut raw = raw_item();
+    raw.producer_sequence = sequence;
+    raw.ingress_id = ingress_id.into();
+    raw.request_id = format!("request-{sequence}");
+    raw
+}
+
+fn stream_key() -> cfp_lite_core::IngressStreamKey {
+    cfp_lite_core::IngressStreamKey {
+        principal_id: "transport:makepad-host".into(),
+        producer_id: "makepad-host".into(),
+    }
+}
+
+fn accepted_batch_bytes(items: impl IntoIterator<Item = RawIngressItem>) -> Vec<u8> {
+    let accepted = items
+        .into_iter()
+        .map(|raw| accepted(raw, principal()))
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&accepted).unwrap()
+}
+
+#[test]
+fn test_ingress_duplicate_and_conflict_are_not_redelivered() {
+    let original = with_sequence(1, "ingress-1");
+    let mut processor = IngressProcessor::new(RecordingSink::default());
+
+    let accepted = processor
+        .process(principal(), original.clone())
+        .expect("first delivery must succeed");
+    assert_eq!(
+        accepted,
+        vec![IngressOutcome::Accepted {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+        }]
+    );
+
+    let duplicate = processor
+        .process(principal(), original.clone())
+        .expect("exact replay must be classified");
+    assert_eq!(
+        duplicate,
+        vec![IngressOutcome::Duplicate {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+        }]
+    );
+
+    let mut payload_conflict = original.clone();
+    payload_conflict.payload_json = r#"{"message":"changed"}"#.into();
+    let payload_conflict = processor
+        .process(principal(), payload_conflict)
+        .expect("full raw fingerprint mismatch must conflict");
+    assert_eq!(
+        payload_conflict,
+        vec![IngressOutcome::Conflict {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+            code: ProtocolErrorCode::InvalidField,
+            field: Some("ingress_id".into()),
+        }]
+    );
+
+    let position_conflict = processor
+        .process(principal(), with_sequence(1, "different-ingress"))
+        .expect("position conflict must be classified");
+    assert_eq!(
+        position_conflict,
+        vec![IngressOutcome::Conflict {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "different-ingress".into(),
+            ack_cursor_after: 1,
+            code: ProtocolErrorCode::InvalidField,
+            field: Some("producer_sequence".into()),
+        }]
+    );
+
+    let mut id_conflict = original;
+    id_conflict.producer_sequence = 2;
+    id_conflict.request_id = "changed-request".into();
+    let id_conflict = processor
+        .process(principal(), id_conflict)
+        .expect("ingress-id conflict must be classified");
+    assert_eq!(
+        id_conflict,
+        vec![IngressOutcome::Conflict {
+            stream_key: stream_key(),
+            producer_sequence: 2,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+            code: ProtocolErrorCode::InvalidField,
+            field: Some("ingress_id".into()),
+        }]
+    );
+
+    let principal_conflict = processor
+        .process(
+            Principal {
+                id: "transport:another-producer".into(),
+            },
+            with_sequence(1, "ingress-1"),
+        )
+        .expect("principal conflict must be classified");
+    assert_eq!(
+        principal_conflict,
+        vec![IngressOutcome::Conflict {
+            stream_key: cfp_lite_core::IngressStreamKey {
+                principal_id: "transport:another-producer".into(),
+                producer_id: "makepad-host".into(),
+            },
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 0,
+            code: ProtocolErrorCode::InvalidField,
+            field: Some("ingress_id".into()),
+        }]
+    );
+
+    assert_eq!(processor.sink().attempted_sequences, vec![vec![1]]);
+    assert_eq!(processor.sink().committed_sequences, vec![vec![1]]);
+    let expected = accepted_batch_bytes([with_sequence(1, "ingress-1")]);
+    assert_eq!(
+        processor.sink().attempted_batch_bytes,
+        vec![expected.clone()]
+    );
+    assert_eq!(processor.sink().committed_batch_bytes, vec![expected]);
+}
+
+#[test]
+fn test_ingress_out_of_order_ack_progression() {
+    let mut processor = IngressProcessor::new(RecordingSink::default());
+
+    let buffered = processor
+        .process(principal(), with_sequence(3, "ingress-3"))
+        .unwrap();
+    assert_eq!(
+        buffered,
+        vec![IngressOutcome::Buffered {
+            stream_key: stream_key(),
+            producer_sequence: 3,
+            ingress_id: "ingress-3".into(),
+            ack_cursor_after: 0,
+        }]
+    );
+    let buffered_duplicate = processor
+        .process(principal(), with_sequence(3, "ingress-3"))
+        .unwrap();
+    assert_eq!(
+        buffered_duplicate,
+        vec![IngressOutcome::Duplicate {
+            stream_key: stream_key(),
+            producer_sequence: 3,
+            ingress_id: "ingress-3".into(),
+            ack_cursor_after: 0,
+        }]
+    );
+    assert_eq!(
+        processor.state().ack_cursor(&principal(), "makepad-host"),
+        0
+    );
+
+    let first = processor
+        .process(principal(), with_sequence(1, "ingress-1"))
+        .unwrap();
+    assert_eq!(
+        first,
+        vec![IngressOutcome::Accepted {
+            stream_key: stream_key(),
+            producer_sequence: 1,
+            ingress_id: "ingress-1".into(),
+            ack_cursor_after: 1,
+        }]
+    );
+    assert_eq!(
+        processor.state().ack_cursor(&principal(), "makepad-host"),
+        1
+    );
+    assert_eq!(processor.sink().committed_sequences, vec![vec![1]]);
+
+    let mut rejected_second = with_sequence(2, "ingress-2");
+    rejected_second.payload_json = "{private-invalid-json".into();
+    let gap_close = processor.process(principal(), rejected_second).unwrap();
+    assert_eq!(
+        gap_close,
+        vec![
+            IngressOutcome::Rejected {
+                stream_key: stream_key(),
+                producer_sequence: 2,
+                ingress_id: "ingress-2".into(),
+                ack_cursor_after: 2,
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("payload".into()),
+            },
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 3,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 3,
+            },
+        ]
+    );
+    assert_eq!(
+        processor.state().ack_cursor(&principal(), "makepad-host"),
+        3
+    );
+    assert_eq!(processor.sink().committed_sequences, vec![vec![1], vec![3]]);
+
+    let mut rejected_future = with_sequence(5, "ingress-5");
+    rejected_future.action = "bad action".into();
+    let buffered_rejection = processor
+        .process(principal(), rejected_future.clone())
+        .unwrap();
+    assert_eq!(
+        buffered_rejection,
+        vec![IngressOutcome::Buffered {
+            stream_key: stream_key(),
+            producer_sequence: 5,
+            ingress_id: "ingress-5".into(),
+            ack_cursor_after: 3,
+        }]
+    );
+    let rejected_duplicate = processor.process(principal(), rejected_future).unwrap();
+    assert_eq!(
+        rejected_duplicate,
+        vec![IngressOutcome::Duplicate {
+            stream_key: stream_key(),
+            producer_sequence: 5,
+            ingress_id: "ingress-5".into(),
+            ack_cursor_after: 3,
+        }]
+    );
+    let close_rejected_gap = processor
+        .process(principal(), with_sequence(4, "ingress-4"))
+        .unwrap();
+    assert_eq!(
+        close_rejected_gap,
+        vec![
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 4,
+                ingress_id: "ingress-4".into(),
+                ack_cursor_after: 4,
+            },
+            IngressOutcome::Rejected {
+                stream_key: stream_key(),
+                producer_sequence: 5,
+                ingress_id: "ingress-5".into(),
+                ack_cursor_after: 5,
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("action".into()),
+            },
+        ]
+    );
+    let future_rejection_count = buffered_rejection
+        .iter()
+        .chain(rejected_duplicate.iter())
+        .chain(close_rejected_gap.iter())
+        .filter(|outcome| matches!(outcome, IngressOutcome::Rejected { .. }))
+        .count();
+    assert_eq!(future_rejection_count, 1);
+}
+
+#[test]
+fn test_ingress_sink_failure_is_transactional() {
+    let mut processor = IngressProcessor::new(RecordingSink::default());
+    processor
+        .process(principal(), with_sequence(2, "ingress-2"))
+        .unwrap();
+    processor
+        .process(principal(), with_sequence(3, "ingress-3"))
+        .unwrap();
+    let before = serde_json::to_vec(processor.state()).unwrap();
+
+    processor.sink_mut().fail = true;
+    let error = processor
+        .process(principal(), with_sequence(1, "ingress-1"))
+        .unwrap_err();
+    assert_eq!(error, IngressProcessError::Sink("sink failed"));
+    assert_eq!(serde_json::to_vec(processor.state()).unwrap(), before);
+    assert_eq!(processor.sink().attempted_sequences, vec![vec![1, 2, 3]]);
+    let expected_batch = accepted_batch_bytes([
+        with_sequence(1, "ingress-1"),
+        with_sequence(2, "ingress-2"),
+        with_sequence(3, "ingress-3"),
+    ]);
+    assert_eq!(
+        processor.sink().attempted_batch_bytes,
+        vec![expected_batch.clone()]
+    );
+    assert!(processor.sink().committed_sequences.is_empty());
+    assert!(processor.sink().committed_batch_bytes.is_empty());
+
+    processor.sink_mut().fail = false;
+    let retry = processor
+        .process(principal(), with_sequence(1, "ingress-1"))
+        .unwrap();
+    assert_eq!(
+        retry,
+        vec![
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 1,
+                ingress_id: "ingress-1".into(),
+                ack_cursor_after: 1,
+            },
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 2,
+                ingress_id: "ingress-2".into(),
+                ack_cursor_after: 2,
+            },
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 3,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 3,
+            },
+        ]
+    );
+    assert_eq!(
+        processor.state().ack_cursor(&principal(), "makepad-host"),
+        3
+    );
+    assert_eq!(processor.sink().committed_sequences, vec![vec![1, 2, 3]]);
+    assert_eq!(processor.sink().committed_batch_bytes, vec![expected_batch]);
+}
+
+#[test]
+fn test_ingress_replay_is_deterministic() {
+    fn replay() -> (
+        IngressState,
+        Vec<IngressOutcome>,
+        Vec<Vec<AcceptedIngress>>,
+        Vec<Vec<u64>>,
+    ) {
+        let mut state = IngressState::default();
+        let mut outcomes = Vec::new();
+        let mut accepted_batches = Vec::new();
+        let mut sink_values = Vec::new();
+        let mut items = vec![
+            with_sequence(3, "ingress-3"),
+            with_sequence(2, "ingress-2"),
+            with_sequence(1, "ingress-1"),
+            with_sequence(3, "ingress-3"),
+        ];
+        let mut conflict = with_sequence(4, "ingress-3");
+        conflict.request_id = "conflicting-request".into();
+        items.push(conflict);
+        for mut raw in items {
+            if raw.producer_sequence == 2 {
+                raw.payload_json = r#"{"secret":"DO_NOT_PERSIST_84f2""#.into();
+            }
+            let transition = plan_ingress(&state, principal(), raw).unwrap();
+            sink_values.push(
+                transition
+                    .accepted_batch
+                    .iter()
+                    .map(|accepted| accepted.item().producer_sequence())
+                    .collect(),
+            );
+            accepted_batches.push(transition.accepted_batch.clone());
+            state = transition.next_state;
+            outcomes.extend(transition.outcomes);
+        }
+        (state, outcomes, accepted_batches, sink_values)
+    }
+
+    let (first_state, first_outcomes, first_batches, first_sink_values) = replay();
+    let (second_state, second_outcomes, second_batches, second_sink_values) = replay();
+    let first_state_bytes = serde_json::to_vec(&first_state).unwrap();
+    let second_state_bytes = serde_json::to_vec(&second_state).unwrap();
+    assert_eq!(first_state_bytes, second_state_bytes);
+    assert_eq!(
+        serde_json::to_vec(&first_outcomes).unwrap(),
+        serde_json::to_vec(&second_outcomes).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&first_batches).unwrap(),
+        serde_json::to_vec(&second_batches).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&first_sink_values).unwrap(),
+        serde_json::to_vec(&second_sink_values).unwrap()
+    );
+    assert_eq!(
+        first_outcomes,
+        vec![
+            IngressOutcome::Buffered {
+                stream_key: stream_key(),
+                producer_sequence: 3,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 0,
+            },
+            IngressOutcome::Buffered {
+                stream_key: stream_key(),
+                producer_sequence: 2,
+                ingress_id: "ingress-2".into(),
+                ack_cursor_after: 0,
+            },
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 1,
+                ingress_id: "ingress-1".into(),
+                ack_cursor_after: 1,
+            },
+            IngressOutcome::Rejected {
+                stream_key: stream_key(),
+                producer_sequence: 2,
+                ingress_id: "ingress-2".into(),
+                ack_cursor_after: 2,
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("payload".into()),
+            },
+            IngressOutcome::Accepted {
+                stream_key: stream_key(),
+                producer_sequence: 3,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 3,
+            },
+            IngressOutcome::Duplicate {
+                stream_key: stream_key(),
+                producer_sequence: 3,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 3,
+            },
+            IngressOutcome::Conflict {
+                stream_key: stream_key(),
+                producer_sequence: 4,
+                ingress_id: "ingress-3".into(),
+                ack_cursor_after: 3,
+                code: ProtocolErrorCode::InvalidField,
+                field: Some("ingress_id".into()),
+            },
+        ]
+    );
+    assert_eq!(
+        first_sink_values,
+        vec![vec![], vec![], vec![1, 3], vec![], vec![]]
+    );
+    assert_eq!(
+        serde_json::to_vec(&first_batches[2]).unwrap(),
+        accepted_batch_bytes([with_sequence(1, "ingress-1"), with_sequence(3, "ingress-3"),])
+    );
+    assert!(
+        first_batches
+            .iter()
+            .enumerate()
+            .all(|(index, batch)| index == 2 || batch.is_empty())
+    );
+    assert!(
+        !String::from_utf8(first_state_bytes)
+            .unwrap()
+            .contains("DO_NOT_PERSIST_84f2")
+    );
+    assert_eq!(first_state.ack_cursor(&principal(), "makepad-host"), 3);
 }
 
 #[test]
