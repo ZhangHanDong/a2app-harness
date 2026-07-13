@@ -1,11 +1,18 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 
-use autosurgeon::{hydrate, reconcile};
+use autosurgeon::hydrate;
+use futures::{SinkExt, StreamExt};
 use samod::{ConnDirection, DocumentId, Repo};
-use shared::{AppStatus, PendingApp, JSON_WS_PORT, SAMOD_WS_PORT};
+use serde_json::{Value, json};
+use shared::{AgentDoc, AppStatus, JSON_WS_PORT, SAMOD_WS_PORT};
 use tempfile::TempDir;
-use tokio::time::{sleep, Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::time::{Duration, Instant, sleep, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const SMOKE_APP_ID: &str = "smoke-todo";
 const TODO_SPLASH_BODY: &str = r#"RoundedView{
@@ -16,18 +23,21 @@ const TODO_SPLASH_BODY: &str = r#"RoundedView{
     draw_bg.border_radius: 10.0
     Label{text: "Todo" draw_text.color: #fff}
 }"#;
+const DEBUG_COMMAND: &str = "widget_snapshot";
+const DEBUG_PARAMS: &str = r#"{"scope":"s3-smoke"}"#;
+const FINAL_STREAMING_TEXT: &str = "hello (final)";
+const MAX_WAIT: Duration = Duration::from_secs(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-// ── Smoke test ───────────────────────────────────────────────────────────
-// Connects to the harness's samod WS (port 2342), finds the shared doc,
-// writes to it, and verifies local readback.
+type JsonWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn smoke_basic_connect_and_sync() {
+async fn smoke_json_ws_launch_clear_debug_streaming() {
     let temp_home = TempDir::new().expect("create temp HOME");
     let harness_bin =
         std::env::var("CARGO_BIN_EXE_harness").expect("cargo test should provide harness binary");
 
-    let mut harness = Command::new(&harness_bin)
+    let child = Command::new(&harness_bin)
         .env("HOME", temp_home.path())
         .env("HARNESS_HEADLESS", "1")
         .stdin(Stdio::null())
@@ -35,65 +45,218 @@ async fn smoke_basic_connect_and_sync() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn harness process");
+    let mut harness = HarnessChildGuard::new(child);
 
-    let result = run_smoke_client_flow().await;
-    terminate_child(&mut harness);
-    result.expect("smoke flow should succeed");
+    run_json_ws_projection_flow()
+        .await
+        .expect("JSON WS projection flow should succeed");
+    assert_sole_fixed_port_harness_smoke();
+    harness
+        .terminate_and_reap()
+        .expect("terminate and reap harness on successful path");
 }
 
-async fn run_smoke_client_flow() -> Result<(), String> {
-    // First, discover the doc ID via the JSON WS HTTP endpoint
-    let doc_id_str = wait_for_doc_id(Duration::from_secs(20)).await?;
+async fn run_json_ws_projection_flow() -> Result<(), String> {
+    let doc_id_str = wait_for_doc_id(MAX_WAIT).await?;
     let doc_id = DocumentId::from_str(doc_id_str.trim())
-        .map_err(|e| format!("parse doc id '{doc_id_str}': {e}"))?;
+        .map_err(|err| format!("parse doc id '{doc_id_str}': {err}"))?;
 
-    // Connect to the samod WS (port 2342, /sync)
     let repo = Repo::build_tokio().load().await;
-    let ws_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
-    let (socket, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .map_err(|e| format!("connect websocket: {e}"))?;
-
-    let _conn = repo
-        .connect_tungstenite(socket, ConnDirection::Outgoing)
-        .map_err(|e| format!("attach websocket to samod repo: {e:?}"))?;
-
-    // Wait for handshake and document sync
-    sleep(Duration::from_millis(1000)).await;
-
+    let samod_url = format!("ws://127.0.0.1:{SAMOD_WS_PORT}/sync");
+    let samod_socket = connect_websocket_with_retry(&samod_url, MAX_WAIT).await?;
+    let _samod_connection = repo
+        .connect_tungstenite(samod_socket, ConnDirection::Outgoing)
+        .map_err(|err| format!("attach websocket to samod repo: {err:?}"))?;
     let doc_handle = wait_for_doc_handle(&repo, doc_id).await?;
 
-    // Step 1: Write pending_app + extension_requests
-    eprintln!("[test] writing pending_app + extension_requests = true");
-    doc_handle.with_document(|doc| {
-        let mut agent: shared::AgentDoc = hydrate(doc).unwrap_or_default();
-        agent.pending_app = Some(PendingApp {
-            id: SMOKE_APP_ID.to_string(),
-            splash_body: TODO_SPLASH_BODY.to_string(),
-            status: AppStatus::Pending,
-        });
-        agent.extension_requests = true;
-        let mut tx = doc.transaction();
-        reconcile(&mut tx, &agent).expect("reconcile");
-        tx.commit();
-    });
+    let json_url = format!("ws://127.0.0.1:{JSON_WS_PORT}/");
+    let mut json_ws = connect_websocket_with_retry(&json_url, MAX_WAIT).await?;
+    let welcome = wait_for_ws_json(&mut json_ws, "welcome", |message| {
+        message == &json!({"type": "welcome"})
+    })
+    .await?;
+    eprintln!("[test] JSON WS welcome: {welcome}");
 
-    // Step 2: Verify we can read back our own write (local read)
-    let verify = doc_handle.with_document(|doc| {
-        let agent: shared::AgentDoc = hydrate(doc).unwrap_or_default();
-        (
-            agent.extension_requests,
-            agent.pending_app.as_ref().map(|a| a.status.clone()),
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "launch",
+            "app_id": SMOKE_APP_ID,
+            "splash_body": TODO_SPLASH_BODY,
+        }),
+    )
+    .await?;
+    let launched = wait_for_doc_state(&doc_handle, "exact launched app", |agent| {
+        matches!(
+            agent.pending_app.as_ref(),
+            Some(app)
+                if app.id == SMOKE_APP_ID
+                    && app.splash_body == TODO_SPLASH_BODY
+                    && app.status == AppStatus::Launched
         )
-    });
-    assert_eq!(verify.0, true, "we should see our own extension_requests=true");
-    assert_eq!(verify.1, Some(AppStatus::Pending), "we should see Pending status");
-    eprintln!("[test] local write verified OK");
+    })
+    .await?;
+    let launched_app = launched
+        .pending_app
+        .expect("predicate required pending app");
+    eprintln!(
+        "[test] CRDT launch: id={} status={:?} body_bytes={}",
+        launched_app.id,
+        launched_app.status,
+        launched_app.splash_body.len()
+    );
+    let status = wait_for_ws_json(&mut json_ws, "matching Launched status", |message| {
+        message
+            == &json!({
+                "type": "status",
+                "app_id": SMOKE_APP_ID,
+                "status": "Launched",
+            })
+    })
+    .await?;
+    eprintln!("[test] JSON WS status: {status}");
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "debug",
+            "app_id": SMOKE_APP_ID,
+            "command": DEBUG_COMMAND,
+            "params": DEBUG_PARAMS,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&doc_handle, "exact debug projection", |agent| {
+        let debug_matches = agent
+            .debug_command
+            .as_ref()
+            .is_some_and(|debug| debug.command == DEBUG_COMMAND && debug.params == DEBUG_PARAMS);
+        let app_unchanged = agent.pending_app.as_ref().is_some_and(|app| {
+            app.id == SMOKE_APP_ID
+                && app.splash_body == TODO_SPLASH_BODY
+                && app.status == AppStatus::Launched
+        });
+        debug_matches
+            && app_unchanged
+            && agent.extension_requests
+            && !agent.should_exit
+            && agent.pi_response.is_none()
+            && agent.user_response.is_none()
+            && agent.user_response_version == 0
+            && agent.error_message.is_none()
+            && agent.debug_response.is_none()
+            && agent.streaming_text.is_none()
+            && agent.panic_backtrace.is_none()
+    })
+    .await?;
+    eprintln!("[test] CRDT debug projection: command={DEBUG_COMMAND} params={DEBUG_PARAMS}");
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_delta",
+            "app_id": SMOKE_APP_ID,
+            "delta": "hel",
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&doc_handle, "first streaming delta", |agent| {
+        agent.streaming_text.as_deref() == Some("hel")
+    })
+    .await?;
+    eprintln!("[test] CRDT streaming_text=hel");
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_delta",
+            "app_id": SMOKE_APP_ID,
+            "delta": "lo",
+        }),
+    )
+    .await?;
+    let before_end = wait_for_doc_state(&doc_handle, "appended streaming delta", |agent| {
+        agent.streaming_text.as_deref() == Some("hello")
+    })
+    .await?;
+    eprintln!("[test] CRDT streaming_text=hello");
+    let version_before_end = before_end.user_response_version;
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "send_streaming_end",
+            "app_id": SMOKE_APP_ID,
+            "final_text": FINAL_STREAMING_TEXT,
+        }),
+    )
+    .await?;
+    let terminal = wait_for_doc_state(&doc_handle, "terminal streaming projection", |agent| {
+        agent.pi_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+            && agent.user_response.as_deref() == Some(FINAL_STREAMING_TEXT)
+            && agent.user_response_version == version_before_end + 1
+            && agent.user_response_version > 0
+            && agent.streaming_text.is_none()
+    })
+    .await?;
+    eprintln!(
+        "[test] CRDT streaming end: final={:?} version={} streaming_text=None",
+        terminal.pi_response, terminal.user_response_version
+    );
+
+    send_ws_json(
+        &mut json_ws,
+        json!({
+            "type": "clear",
+            "app_id": SMOKE_APP_ID,
+        }),
+    )
+    .await?;
+    wait_for_doc_state(&doc_handle, "cleared pending app", |agent| {
+        agent.pending_app.is_none()
+    })
+    .await?;
+    eprintln!("[test] CRDT clear: pending_app=None");
 
     Ok(())
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
+struct HarnessChildGuard {
+    child: Option<Child>,
+}
+
+impl HarnessChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn terminate_and_reap(&mut self) -> Result<(), String> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| "harness child guard is already disarmed".to_string())?;
+        let kill_result = child.kill();
+        let wait_result = child.wait();
+
+        match wait_result {
+            Ok(_status) => {
+                self.child = None;
+                kill_result.map_err(|err| format!("kill harness child: {err}"))
+            }
+            Err(err) => Err(format!("wait for harness child: {err}")),
+        }
+    }
+}
+
+impl Drop for HarnessChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+    }
+}
 
 async fn wait_for_doc_id(max_wait: Duration) -> Result<String, String> {
     let client = reqwest::Client::new();
@@ -101,29 +264,52 @@ async fn wait_for_doc_id(max_wait: Duration) -> Result<String, String> {
     let started = Instant::now();
 
     while started.elapsed() < max_wait {
-        match client.get(&url).send().await {
-            Ok(resp) => match resp.text().await {
-                Ok(body) if !body.trim().is_empty() => return Ok(body),
-                Ok(_) => {}
-                Err(err) => return Err(format!("read doc_id body: {err}")),
+        let remaining = max_wait.saturating_sub(started.elapsed());
+        match timeout(remaining, client.get(&url).send()).await {
+            Ok(Ok(response)) => match timeout(remaining, response.text()).await {
+                Ok(Ok(body)) if !body.trim().is_empty() => return Ok(body),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(format!("read doc_id body: {err}")),
+                Err(_) => return Err("timed out reading /doc_id body".to_string()),
             },
-            Err(_) => {}
+            Ok(Err(_)) => {}
+            Err(_) => break,
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(POLL_INTERVAL).await;
     }
 
     Err("timed out waiting for /doc_id".to_string())
 }
 
-async fn wait_for_doc_handle(
-    repo: &Repo,
-    doc_id: DocumentId,
-) -> Result<samod::DocHandle, String> {
+async fn connect_websocket_with_retry(
+    url: &str,
+    max_wait: Duration,
+) -> Result<JsonWebSocket, String> {
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(20) {
+    let mut last_error = None;
+
+    while started.elapsed() < max_wait {
+        let remaining = max_wait.saturating_sub(started.elapsed());
+        match timeout(remaining, tokio_tungstenite::connect_async(url)).await {
+            Ok(Ok((socket, _response))) => return Ok(socket),
+            Ok(Err(err)) => last_error = Some(err.to_string()),
+            Err(_) => break,
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+
+    Err(format!(
+        "timed out connecting websocket {url}: {}",
+        last_error.unwrap_or_else(|| "no connection response".to_string())
+    ))
+}
+
+async fn wait_for_doc_handle(repo: &Repo, doc_id: DocumentId) -> Result<samod::DocHandle, String> {
+    let started = Instant::now();
+    while started.elapsed() < MAX_WAIT {
         match repo.find(doc_id.clone()).await {
             Ok(Some(handle)) => return Ok(handle),
-            Ok(None) => sleep(Duration::from_millis(100)).await,
+            Ok(None) => sleep(POLL_INTERVAL).await,
             Err(err) => return Err(format!("repo.find failed: {err:?}")),
         }
     }
@@ -131,10 +317,224 @@ async fn wait_for_doc_handle(
     Err("timed out waiting for shared document handle".to_string())
 }
 
-fn terminate_child(child: &mut Child) {
-    if let Ok(Some(_)) = child.try_wait() {
-        return;
+async fn wait_for_doc_state<F>(
+    doc_handle: &samod::DocHandle,
+    description: &str,
+    predicate: F,
+) -> Result<AgentDoc, String>
+where
+    F: Fn(&AgentDoc) -> bool,
+{
+    let started = Instant::now();
+    let mut last_state = AgentDoc::default();
+
+    while started.elapsed() < MAX_WAIT {
+        last_state = doc_handle
+            .with_document(|doc| hydrate::<_, AgentDoc>(doc))
+            .map_err(|err| format!("hydrate shared document: {err}"))?;
+        if predicate(&last_state) {
+            return Ok(last_state);
+        }
+        sleep(POLL_INTERVAL).await;
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    Err(format!(
+        "timed out waiting for {description}; last state: {last_state:?}"
+    ))
+}
+
+async fn send_ws_json(socket: &mut JsonWebSocket, message: Value) -> Result<(), String> {
+    socket
+        .send(Message::Text(message.to_string().into()))
+        .await
+        .map_err(|err| format!("send JSON websocket message: {err}"))
+}
+
+async fn wait_for_ws_json<F>(
+    socket: &mut JsonWebSocket,
+    description: &str,
+    predicate: F,
+) -> Result<Value, String>
+where
+    F: Fn(&Value) -> bool,
+{
+    let started = Instant::now();
+
+    while started.elapsed() < MAX_WAIT {
+        let remaining = MAX_WAIT.saturating_sub(started.elapsed());
+        let frame = timeout(remaining, socket.next())
+            .await
+            .map_err(|_| format!("timed out waiting for JSON WS {description}"))?
+            .ok_or_else(|| format!("JSON WS closed while waiting for {description}"))?
+            .map_err(|err| format!("read JSON WS while waiting for {description}: {err}"))?;
+
+        let text = match frame {
+            Message::Text(text) => text,
+            Message::Close(frame) => {
+                return Err(format!(
+                    "JSON WS closed while waiting for {description}: {frame:?}"
+                ));
+            }
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+                continue;
+            }
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("parse JSON WS frame '{text}': {err}"))?;
+        if predicate(&value) {
+            return Ok(value);
+        }
+    }
+
+    Err(format!("timed out waiting for JSON WS {description}"))
+}
+
+fn assert_sole_fixed_port_harness_smoke() {
+    assert_eq!(JSON_WS_PORT, 2341, "JSON WS fixed port changed");
+    assert_eq!(SAMOD_WS_PORT, 2342, "samod WS fixed port changed");
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("harness crate should have workspace parent");
+    let mut rust_sources = Vec::new();
+    collect_rust_sources(workspace_root, &mut rust_sources);
+
+    let expected = workspace_root.join(file!());
+    let mut fixed_port_sources = Vec::new();
+    let mut total_spawn_instances = 0;
+    let mut total_headless_envs = 0;
+
+    for path in rust_sources {
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read Rust source {}: {err}", path.display()));
+        let scan_source = if path == expected {
+            source_without_audit_function(&source)
+        } else {
+            source
+        };
+        let (spawn_instances, headless_envs) = recognized_harness_process_counts(&scan_source);
+        let json_marker = ["JSON", "_WS", "_PORT"].concat();
+        let samod_marker = ["SAMOD", "_WS", "_PORT"].concat();
+        let json_fixed_port =
+            scan_source.contains(&json_marker) || scan_source.contains(&2341_u16.to_string());
+        let samod_fixed_port =
+            scan_source.contains(&samod_marker) || scan_source.contains(&2342_u16.to_string());
+
+        if spawn_instances > 0 && headless_envs > 0 && json_fixed_port && samod_fixed_port {
+            total_spawn_instances += spawn_instances;
+            total_headless_envs += headless_envs;
+            fixed_port_sources.push(path);
+        }
+    }
+
+    assert_eq!(
+        total_spawn_instances, 1,
+        "workspace must contain exactly one fixed-port headless Harness process spawn"
+    );
+    assert_eq!(
+        total_headless_envs, 1,
+        "workspace must contain exactly one fixed-port Harness headless=1 environment"
+    );
+    assert_eq!(
+        fixed_port_sources,
+        vec![expected.clone()],
+        "workspace must contain exactly this one fixed-port headless Harness smoke"
+    );
+
+    let this_source = fs::read_to_string(&expected).expect("read integration smoke source");
+    assert_eq!(
+        this_source
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[tokio::test"))
+            .count(),
+        1,
+        "integration_smoke.rs must contain exactly one tokio test"
+    );
+}
+
+fn source_without_audit_function(source: &str) -> String {
+    let start_marker = ["fn assert_sole_fixed_port_", "harness_smoke()"].concat();
+    let end_marker = ["fn collect_", "rust_sources("].concat();
+    let start = source
+        .find(&start_marker)
+        .expect("find uniqueness audit function start");
+    let relative_end = source[start..]
+        .find(&end_marker)
+        .expect("find uniqueness audit function end");
+    let end = start + relative_end;
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+fn recognized_harness_process_counts(source: &str) -> (usize, usize) {
+    let command_prefix = ["Command", "::", "new", "("].concat();
+    let cargo_env_marker = ["CARGO", "_BIN_EXE_", "harness"].concat();
+    let recognized_arguments = [
+        ["&", "harness", "_bin", ")"].concat(),
+        ["harness", "_bin", ")"].concat(),
+        ["&", "harness", "_path", ")"].concat(),
+        ["harness", "_path", ")"].concat(),
+        ["&", "harness", "_exe", ")"].concat(),
+        ["harness", "_exe", ")"].concat(),
+        ["\"", "harness", "\"", ")"].concat(),
+        ["env!(\"", &cargo_env_marker, "\")", ")"].concat(),
+    ];
+    let spawn_marker = [".", "spawn", "("].concat();
+    let mut spawn_instances = 0;
+
+    for (offset, _) in source.match_indices(&command_prefix) {
+        let argument_and_chain = &source[offset + command_prefix.len()..];
+        let argument_and_chain = argument_and_chain.trim_start();
+        if !recognized_arguments
+            .iter()
+            .any(|argument| argument_and_chain.starts_with(argument))
+        {
+            continue;
+        }
+
+        let command_chain = &source[offset..];
+        let statement_end = command_chain.find(';').unwrap_or(command_chain.len());
+        if command_chain[..statement_end].contains(&spawn_marker) {
+            spawn_instances += 1;
+        }
+    }
+
+    let compact_source: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let headless_assignment = ["\"HARNESS", "_HEADLESS\"", ",", "\"1\""].concat();
+    let headless_envs = compact_source.matches(&headless_assignment).count();
+    (spawn_instances, headless_envs)
+}
+
+fn collect_rust_sources(directory: &Path, output: &mut Vec<PathBuf>) {
+    const SKIPPED_DIRECTORIES: &[&str] = &[
+        ".git",
+        "target",
+        ".superpowers",
+        "build",
+        "dist",
+        "out",
+        "vendor",
+        ".cache",
+        "node_modules",
+    ];
+
+    let mut entries: Vec<_> = fs::read_dir(directory)
+        .unwrap_or_else(|err| panic!("read workspace directory {}: {err}", directory.display()))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|err| panic!("read entry under {}: {err}", directory.display()));
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name();
+            if !SKIPPED_DIRECTORIES
+                .iter()
+                .any(|skipped| name == std::ffi::OsStr::new(skipped))
+            {
+                collect_rust_sources(&path, output);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            output.push(path);
+        }
+    }
 }
