@@ -137,6 +137,14 @@ fn test_typed_ingress_source_build_contract() {
 }
 
 #[test]
+fn test_s4d_pi_command_identity_and_correlation_contract() {
+    let _dist_cleanup = DistCleanup::extension_dist();
+    run_extension_script("typecheck");
+    run_extension_script("build");
+    run_extension_script("test:s4d");
+}
+
+#[test]
 fn test_s3_ci_contract_gate_is_present() {
     let workflow = fs::read_to_string(ci_workflow_path()).expect("read CI workflow");
     let run_commands = workflow

@@ -26,6 +26,7 @@ export interface UserResponseMessage {
   type: "user_response";
   app_id: string;
   response: string;
+  source_event_id: string;
 }
 
 export interface ErrorMessage {
@@ -71,6 +72,28 @@ export interface InteractionProposedMessage {
   intent_hash: string;
 }
 
+export type GateStatusMessage = {
+  type: "gate_status";
+  source_event_id: string;
+  execution_id: string | null;
+  action: string;
+  decision: "query" | "dispatch" | "compatibility_dispatch" | "park" | "refuse";
+  code: string | null;
+};
+
+export type ExecutionStatusMessage = {
+  type: "execution_status";
+  source_event_id: string;
+  execution_id: string;
+  state:
+    | "requested"
+    | "dispatch_started"
+    | "result_observed"
+    | "failed"
+    | "reconcile_required";
+  code: string | null;
+};
+
 export type HarnessMessage =
   | WelcomeMessage
   | StatusMessage
@@ -78,7 +101,9 @@ export type HarnessMessage =
   | ErrorMessage
   | DebugResponseMessage
   | DocStateMessage
-  | InteractionProposedMessage;
+  | InteractionProposedMessage
+  | GateStatusMessage
+  | ExecutionStatusMessage;
 
 // ── Pi → Harness message types ─────────────────────────────────────────
 
@@ -90,16 +115,21 @@ export interface SendPiResponseMessage {
   type: "send_pi_response";
   app_id: string;
   data: string;
+  source_event_id?: string;
+  code?: string | null;
 }
 
 export interface SendStreamingDeltaMessage {
   type: "send_streaming_delta";
   app_id: string;
+  source_event_id: string;
   delta: string;
 }
 
 export interface SendStreamingEndMessage {
   type: "send_streaming_end";
   app_id: string;
+  source_event_id: string;
   final_text: string;
+  code: string | null;
 }

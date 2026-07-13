@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "test:cfp": "node --experimental-strip-types --test ./tests/cfp-lite-fixtures.test.ts",
     "test:typed": "node --experimental-strip-types --test ./tests/typed-ingress.test.ts",
+    "test:s4d": "node --experimental-strip-types --test ./tests/capability-execution.test.ts",
     "test:s4b:normalizer": "node --experimental-strip-types --test --test-name-pattern=typed_ingress_normalizer_contract ./tests/typed-ingress.test.ts",
     "test:s4b:rejection": "node --experimental-strip-types --test --test-name-pattern=typed_ingress_rejection_contract ./tests/typed-ingress.test.ts",
     "test:s4b:source": "npm run typecheck && npm run build && node --experimental-strip-types --test --test-name-pattern=typed_ingress_source_build_contract ./tests/typed-ingress.test.ts",

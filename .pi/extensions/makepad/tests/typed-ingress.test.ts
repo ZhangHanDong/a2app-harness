@@ -8,11 +8,16 @@ type TypedSource = {
   transportPrincipalId: string;
 };
 
+type LegacySource = {
+  kind: "legacy";
+  eventId: string;
+};
+
 type NormalizedAutoAction = {
   appId: string;
   action: "agent.ask" | "agent.session.init";
   payload: { message: string } | { system_prompt: string };
-  source: TypedSource | { kind: "legacy" };
+  source: TypedSource | LegacySource;
 };
 
 type NormalizationResult =
@@ -88,14 +93,32 @@ function requireRefusal(value: unknown, field?: string) {
 
 test("typed_ingress_normalizer_contract", () => {
   for (const [typed, legacy] of [
-    [typedAsk, { type: "user_response", app_id: "app:chat", response: "ai:ask:hello" }],
+    [
+      typedAsk,
+      {
+        type: "user_response",
+        app_id: "app:chat",
+        response: "ai:ask:hello",
+        source_event_id: "legacy:app:chat:1",
+      },
+    ],
     [
       typedInit,
-      { type: "user_response", app_id: "app:chat", response: "ai:init:Be concise." },
+      {
+        type: "user_response",
+        app_id: "app:chat",
+        response: "ai:init:Be concise.",
+        source_event_id: "legacy:app:chat:2",
+      },
     ],
     [
       { ...typedInit, payload: { system_prompt: "" } },
-      { type: "user_response", app_id: "app:chat", response: "ai:init:" },
+      {
+        type: "user_response",
+        app_id: "app:chat",
+        response: "ai:init:",
+        source_event_id: "legacy:app:chat:3",
+      },
     ],
   ] as const) {
     const typedAction = requireNormalized(typed);
@@ -121,7 +144,10 @@ test("typed_ingress_normalizer_contract", () => {
       eventId: typed.event_id,
       transportPrincipalId: typed.transport_principal_id,
     });
-    assert.deepEqual(legacyAction.source, { kind: "legacy" });
+    assert.deepEqual(legacyAction.source, {
+      kind: "legacy",
+      eventId: legacy.source_event_id,
+    });
 
     for (const [input, expected] of [
       [typed, typedAction],
@@ -169,13 +195,46 @@ test("typed_ingress_rejection_contract", () => {
 
   for (const emptyAsk of [
     { ...typedAsk, payload: { message: "" } },
-    { type: "user_response", app_id: "app:chat", response: "ai:ask:" },
+    {
+      type: "user_response",
+      app_id: "app:chat",
+      response: "ai:ask:",
+      source_event_id: "legacy:empty:1",
+    },
   ]) {
     assert.deepEqual(requireRefusal(emptyAsk, "payload.message"), {
       code: "InvalidPayload",
       field: "payload.message",
     });
   }
+
+  for (const invalidLegacy of [
+    { type: "user_response", app_id: "app:chat", response: "ai:ask:hello" },
+    {
+      type: "user_response",
+      app_id: "app:chat",
+      response: "ai:ask:hello",
+      source_event_id: "",
+    },
+    {
+      type: "user_response",
+      app_id: "app:chat",
+      response: "ai:ask:hello",
+      source_event_id: 7,
+    },
+  ]) {
+    requireRefusal(invalidLegacy, "source_event_id");
+  }
+  requireRefusal(
+    {
+      type: "user_response",
+      app_id: "app:chat",
+      response: "ai:ask:hello",
+      source_event_id: "legacy:app:chat:4",
+      unexpected: true,
+    },
+    "unexpected",
+  );
 
   const mandatoryStringFields = [
     "event_id",

@@ -3,6 +3,7 @@ import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent
 import { getModel } from "@earendil-works/pi-ai";
 import { onMessage, sendToHarness } from "./doc-bridge.js";
 import {
+  createAutoResponseCorrelation,
   routeHarnessAutoAction,
   type NormalizedAutoAction,
 } from "./typed-ingress.js";
@@ -561,7 +562,12 @@ function getCurrentAppId(): string {
   }
 }
 
-async function initSession(appId: string, initialMessage?: string): Promise<string | null> {
+async function initSession(
+  appId: string,
+  sourceEventId: string,
+  emit: (value: Record<string, unknown>) => boolean,
+  initialMessage?: string,
+): Promise<string | null> {
   try {
     const { AuthStorage, ModelRegistry, SessionManager, createAgentSession } =
       await import("@earendil-works/pi-coding-agent");
@@ -599,20 +605,36 @@ async function initSession(appId: string, initialMessage?: string): Promise<stri
     });
     setupSessionStreaming(sessionId, appId);
 
-    // If there's an initial message, process it immediately
     if (initialMessage) {
-      // Reset accumulated for this prompt
       const stored = sessions.get(sessionId);
       if (stored) stored.accumulated = "";
-
-      await session.prompt(initialMessage, { expandPromptTemplates: false, streamingBehavior: "steer" });
-
-      // Read accumulated text from the subscription
+      await session.prompt(initialMessage, {
+        expandPromptTemplates: false,
+        streamingBehavior: "steer",
+      });
       const finalText = stored ? stored.accumulated : "";
-      sendToHarness({ type: "send_streaming_end", app_id: appId, final_text: finalText || "[No response]" });
-      sendToHarness({ type: "send_pi_response", app_id: appId, data: sessionId + "|" + (finalText || "") });
+      emit({
+        type: "send_pi_response",
+        app_id: appId,
+        source_event_id: sourceEventId,
+        data: sessionId + "|" + (finalText || ""),
+        code: null,
+      });
+      emit({
+        type: "send_streaming_end",
+        app_id: appId,
+        source_event_id: sourceEventId,
+        final_text: finalText || "[No response]",
+        code: null,
+      });
     } else {
-      sendToHarness({ type: "send_pi_response", app_id: appId, data: sessionId });
+      emit({
+        type: "send_pi_response",
+        app_id: appId,
+        source_event_id: sourceEventId,
+        data: sessionId,
+        code: null,
+      });
     }
 
     return sessionId;
@@ -624,6 +646,21 @@ async function initSession(appId: string, initialMessage?: string): Promise<stri
 
 function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
   const appId = input.appId;
+  const sourceEventId = input.source.eventId;
+  const correlation = createAutoResponseCorrelation(input);
+  const emit = (value: Record<string, unknown>): boolean => {
+    const prepared = correlation.prepare(value);
+    if (!prepared.ok) {
+      console.error(
+        "[bg-agent] Refused invalid correlated response:",
+        prepared.error.code,
+        prepared.error.field,
+      );
+      return false;
+    }
+    sendToHarness(prepared.value);
+    return true;
+  };
 
   // ── agent.session.init ──────────────────────────────────────────────
   // App provides its own system prompt for the sub-agent session.
@@ -653,6 +690,13 @@ function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
         const model = getModel("deepseek", "deepseek-v4-flash");
         if (!model) {
           console.error("[bg-agent] Model not found for init");
+          emit({
+            type: "send_pi_response",
+            app_id: appId,
+            source_event_id: sourceEventId,
+            data: "[Agent initialization failed]",
+            code: "AgentInitializationFailed",
+          });
           return;
         }
 
@@ -699,11 +743,23 @@ function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
         appSessionMap.set(appId, sessionId);
 
         // Confirm to the splash app that the session was initialized
-        sendToHarness({ type: "send_pi_response", app_id: appId, data: "[Session initialized with app-provided system prompt]" });
+        emit({
+          type: "send_pi_response",
+          app_id: appId,
+          source_event_id: sourceEventId,
+          data: "[Session initialized with app-provided system prompt]",
+          code: null,
+        });
         console.log("[bg-agent] Session initialized for app", appId, "with system prompt:", systemPrompt);
       } catch (err) {
         console.error("[bg-agent] Error initializing session:", err);
-        sendToHarness({ type: "send_pi_response", app_id: appId, data: "[Error initializing session: " + err + "]" });
+        emit({
+          type: "send_pi_response",
+          app_id: appId,
+          source_event_id: sourceEventId,
+          data: "[Agent initialization failed]",
+          code: "AgentInitializationFailed",
+        });
       }
     })();
     return;
@@ -717,30 +773,54 @@ function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
     const message = input.payload.message;
 
     (async () => {
+      let batchTimer: ReturnType<typeof setTimeout> | null = null;
+      let promptUnsub: (() => void) | null = null;
       try {
         let sid: string | null | undefined = appSessionMap.get(appId);
         if (!sid) {
-          sid = await initSession(appId, undefined);
-          if (!sid) return;
+          sid = await initSession(appId, sourceEventId, emit, undefined);
+          if (!sid) {
+            emit({
+              type: "send_streaming_end",
+              app_id: appId,
+              source_event_id: sourceEventId,
+              final_text: "[Agent execution failed]",
+              code: "AgentExecutionFailed",
+            });
+            return;
+          }
         }
 
         const stored = sessions.get(sid);
-        if (!stored) return;
+        if (!stored) {
+          emit({
+            type: "send_streaming_end",
+            app_id: appId,
+            source_event_id: sourceEventId,
+            final_text: "[Agent execution failed]",
+            code: "AgentExecutionFailed",
+          });
+          return;
+        }
 
         // ── Use per-prompt subscription for streaming (proven pattern) ──
         // Batch deltas with a 50ms timer to avoid flooding the CRDT with
         // individual writes on every text_delta event from the AI model.
         let response = "";
         let batchAccumulated = "";
-        let batchTimer: ReturnType<typeof setTimeout> | null = null;
         const flushBatch = () => {
           if (batchAccumulated) {
-            sendToHarness({ type: "send_streaming_delta", app_id: appId, delta: batchAccumulated });
+            emit({
+              type: "send_streaming_delta",
+              app_id: appId,
+              source_event_id: sourceEventId,
+              delta: batchAccumulated,
+            });
             batchAccumulated = "";
           }
           batchTimer = null;
         };
-        const unsub = stored.session.subscribe((event: any) => {
+        promptUnsub = stored.session.subscribe((event: any) => {
           if (
             event.type === "message_update" &&
             event.assistantMessageEvent?.type === "text_delta"
@@ -758,16 +838,37 @@ function dispatchNormalizedAutoAction(input: NormalizedAutoAction): void {
 
         // Flush any remaining batch and unsubscribe
         if (batchTimer) clearTimeout(batchTimer);
+        batchTimer = null;
         if (batchAccumulated) flushBatch();
-        unsub();
+        promptUnsub();
+        promptUnsub = null;
 
-        sendToHarness({
+        if (!emit({
           type: "send_streaming_end",
           app_id: appId,
+          source_event_id: sourceEventId,
           final_text: response || "[No response]",
-        });
+          code: null,
+        })) {
+          emit({
+            type: "send_streaming_end",
+            app_id: appId,
+            source_event_id: sourceEventId,
+            final_text: "[Agent execution failed]",
+            code: "AgentExecutionFailed",
+          });
+        }
       } catch (err) {
+        if (batchTimer) clearTimeout(batchTimer);
+        if (promptUnsub) promptUnsub();
         console.error("[bg-agent] Error processing message:", err);
+        emit({
+          type: "send_streaming_end",
+          app_id: appId,
+          source_event_id: sourceEventId,
+          final_text: "[Agent execution failed]",
+          code: "AgentExecutionFailed",
+        });
       }
     })();
   }

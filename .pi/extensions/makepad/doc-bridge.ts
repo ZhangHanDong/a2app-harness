@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import { randomUUID } from "node:crypto";
 import type { HarnessMessage } from "./types.js";
 
 const HARNESS_WS = "ws://127.0.0.1:2341/";
@@ -12,6 +13,80 @@ let ws: WebSocket | null = null;
 let messageHandlers: Array<(msg: HarnessMessage) => void> = [];
 let connectedResolve: (() => void) | null = null;
 let connectedPromise: Promise<void> | null = null;
+const commandIds = new WeakMap<object, string>();
+
+const MAX_STREAMING_DELTA_BYTES = 65_536;
+
+function isNonemptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function validateStreamingDelta(msg: Record<string, unknown>): void {
+  const fields = ["type", "source_event_id", "app_id", "delta"];
+  const unexpected = Object.keys(msg).find((field) => !fields.includes(field));
+  if (unexpected !== undefined) {
+    throw new TypeError(`invalid streaming delta field: ${unexpected}`);
+  }
+  const missing = fields.find((field) => !Object.hasOwn(msg, field));
+  if (missing !== undefined) {
+    throw new TypeError(`missing streaming delta field: ${missing}`);
+  }
+  if (!isNonemptyString(msg.source_event_id)) {
+    throw new TypeError("invalid streaming delta source_event_id");
+  }
+  if (!isNonemptyString(msg.app_id)) {
+    throw new TypeError("invalid streaming delta app_id");
+  }
+  if (typeof msg.delta !== "string") {
+    throw new TypeError("invalid streaming delta payload");
+  }
+  if (Buffer.byteLength(msg.delta, "utf8") > MAX_STREAMING_DELTA_BYTES) {
+    throw new TypeError("streaming delta exceeds UTF-8 byte limit");
+  }
+}
+
+/**
+ * Clone and bind a Pi→Harness message to a stable transport command identity.
+ * The identity is deliberately unrelated to AuthorityStore execution IDs.
+ */
+export function prepareHarnessMessage(
+  msg: Record<string, unknown>,
+  idFactory: () => string = randomUUID,
+): Record<string, unknown> {
+  if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
+    throw new TypeError("harness message must be an object");
+  }
+  if (!isNonemptyString(msg.type)) {
+    throw new TypeError("harness message type must be a nonempty string");
+  }
+
+  if (msg.type === "send_streaming_delta") {
+    validateStreamingDelta(msg);
+    return { ...msg };
+  }
+
+  if (Object.hasOwn(msg, "execution_id")) {
+    throw new TypeError("Pi messages must not supply execution_id");
+  }
+  if (Object.hasOwn(msg, "command_id")) {
+    throw new TypeError("caller-supplied command_id is not accepted");
+  }
+
+  let commandId = commandIds.get(msg);
+  if (commandId === undefined) {
+    commandId = idFactory();
+    if (
+      !isNonemptyString(commandId) ||
+      commandId.length > 128 ||
+      commandId.startsWith("execution:")
+    ) {
+      throw new TypeError("invalid command_id transport identity");
+    }
+    commandIds.set(msg, commandId);
+  }
+
+  return { ...msg, command_id: commandId };
+}
 
 // ── Persistent event buffer ──────────────────────────────────────────────
 //
@@ -157,6 +232,6 @@ export async function quickConnectCheck(): Promise<boolean> {
 
 export function sendToHarness(msg: object): void {
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(msg));
+    ws.send(JSON.stringify(prepareHarnessMessage(msg as Record<string, unknown>)));
   }
 }
