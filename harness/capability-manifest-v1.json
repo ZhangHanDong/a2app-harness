@@ -1,0 +1,158 @@
+{
+  "manifest_version": "harness-capabilities/1",
+  "actions": {
+    "agent.ask": {
+      "permission": "RequiresConfirmation",
+      "payload_schema": { "fields": { "message": "String" }, "max_depth": 32 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "agent.response.completed": {
+      "permission": "AutoExecutable",
+      "payload_schema": { "fields": { "final_text": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 1048576,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeMutation",
+      "retry_class": "ReplaySafe"
+    },
+    "agent.response.deliver": {
+      "permission": "AutoExecutable",
+      "payload_schema": { "fields": { "data": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 1048576,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeMutation",
+      "retry_class": "ReplaySafe"
+    },
+    "agent.session.init": {
+      "permission": "RequiresConfirmation",
+      "payload_schema": { "fields": { "system_prompt": "String" }, "max_depth": 32 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "app.clear": {
+      "permission": "AutoExecutable",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeMutation",
+      "retry_class": "ReplaySafe"
+    },
+    "app.launch": {
+      "permission": "AutoExecutable",
+      "payload_schema": { "fields": { "splash_body": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 1048576,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeMutation",
+      "retry_class": "ReplaySafe"
+    },
+    "fs.delete": {
+      "permission": "Forbidden",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback", "HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "fs.write": {
+      "permission": "Forbidden",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback", "HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "harness.exit": {
+      "permission": "AutoExecutable",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback"],
+      "scope": "Harness",
+      "executor_kind": "Control",
+      "retry_class": "ReplaySafe"
+    },
+    "host.debug.click": {
+      "permission": "RequiresConfirmation",
+      "payload_schema": { "fields": { "params": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "InteractiveDebug",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "host.debug.type_text": {
+      "permission": "RequiresConfirmation",
+      "payload_schema": { "fields": { "params": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "InteractiveDebug",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "host.debug.widget_dump": {
+      "permission": "ReadOnly",
+      "payload_schema": { "fields": { "params": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeQuery",
+      "retry_class": "ReplaySafe"
+    },
+    "host.debug.widget_query": {
+      "permission": "ReadOnly",
+      "payload_schema": { "fields": { "params": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeQuery",
+      "retry_class": "ReplaySafe"
+    },
+    "host.debug.widget_snapshot": {
+      "permission": "ReadOnly",
+      "payload_schema": { "fields": { "params": "String" }, "max_depth": 2 },
+      "max_payload_bytes": 65536,
+      "principal_classes": ["PiLoopback"],
+      "scope": "App",
+      "executor_kind": "RuntimeQuery",
+      "retry_class": "ReplaySafe"
+    },
+    "process.kill": {
+      "permission": "Forbidden",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback", "HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "process.spawn": {
+      "permission": "Forbidden",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback", "HostChannel", "LegacyRuntimeDoc"],
+      "scope": "App",
+      "executor_kind": "PiAgent",
+      "retry_class": "AmbiguousExternalEffect"
+    },
+    "runtime.get_doc": {
+      "permission": "ReadOnly",
+      "payload_schema": { "fields": {}, "max_depth": 1 },
+      "max_payload_bytes": 2,
+      "principal_classes": ["PiLoopback"],
+      "scope": "Runtime",
+      "executor_kind": "RuntimeQuery",
+      "retry_class": "ReplaySafe"
+    }
+  }
+}

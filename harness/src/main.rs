@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use shared::{AgentDoc, IngressDoc};
 
 mod authority_store;
+mod capability;
 mod ingress;
 
 // ── Ports ────────────────────────────────────────────────────────────────
