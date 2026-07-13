@@ -582,7 +582,7 @@ agent-spec stamp specs/cfp-lite-s4e-persistent-review.spec --code . --dry-run
 
 Audit every split-plan S4e/P4 bullet and spec constraint against source/tests/WAL/runtime evidence. Confirm S5 remains explicitly conditional on makepad-dev R2 and no P5/P6 code entered the diff.
 
-- [ ] **Step 6: Independent read-only review and final commit**
+- [x] **Step 6: Independent read-only review and final commit**
 
 Provide the exact base..HEAD range, lifecycle checkpoint, requirement matrix, and forbidden-path audit to an independent reviewer. Critical/Important blocks commit/push; fix with a new RED test and rerun all affected evidence.
 
@@ -593,6 +593,6 @@ git add .github/workflows/ci.yml makepad-host/tests/fork_notify_smoke.rs specs/c
 git commit -m "ci: gate persistent review authority"
 ```
 
-- [ ] **Step 7: Publish exact reviewed HEAD**
+- [x] **Step 7: Publish exact reviewed HEAD**
 
 Fetch upstream/fork, verify upstream main remains an ancestor, push without force to `fork/docs/cfp-crdt-evolution-plan`, and require `git ls-remote` to equal local HEAD byte-for-byte.
