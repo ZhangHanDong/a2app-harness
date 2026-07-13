@@ -50,8 +50,17 @@ fn core_production_dependency_names() -> BTreeSet<String> {
 
 #[test]
 fn test_core_dependency_allowlist() {
+    let dependencies = core_production_dependency_names();
+    assert!(
+        dependencies.is_disjoint(&BTreeSet::from([
+            "rand".to_owned(),
+            "tokio".to_owned(),
+            "uuid".to_owned(),
+        ])),
+        "the pure event reducer must not acquire random, time, or runtime dependencies"
+    );
     assert_eq!(
-        core_production_dependency_names(),
+        dependencies,
         BTreeSet::from([
             "blake3".to_owned(),
             "serde".to_owned(),

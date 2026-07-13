@@ -1072,6 +1072,7 @@ fn production_sources() -> Vec<SourceUnit> {
         .collect::<BTreeSet<_>>();
     let expected = [
         "envelope.rs",
+        "event.rs",
         "gate.rs",
         "ingress.rs",
         "intent.rs",
@@ -1111,13 +1112,57 @@ fn production_sources() -> Vec<SourceUnit> {
         .collect::<Vec<_>>();
     assert!(
         sources.len() >= expected.len(),
-        "the production scan must include at least the nine known modules"
+        "the production scan must include every known module"
     );
     assert!(
         sources.iter().all(|unit| unit.path != canonical_fixture),
         "canonical src/fixtures.rs must be the sole excluded source"
     );
     sources
+}
+
+#[test]
+fn test_runtime_event_module_preserves_core_purity_and_inert_boundary() {
+    let production = production_sources();
+    let event_source = &production
+        .iter()
+        .find(|unit| unit.path == Path::new("event.rs"))
+        .expect("runtime event production source must be discovered")
+        .source;
+
+    assert_eq!(
+        scan_source_set(&production),
+        Vec::<String>::new(),
+        "the production superset containing RuntimeEvent must remain pure and deterministic"
+    );
+    for forbidden in [
+        "crate::gate",
+        "crate::manifest",
+        "crate::review",
+        "evaluate_gate",
+        "ReviewChain",
+        "ExecutionRequested",
+        "dispatch_action",
+    ] {
+        assert!(
+            !event_source.contains(forbidden),
+            "the S4c event vocabulary must remain inert; found {forbidden}"
+        );
+    }
+    assert!(
+        event_source.contains("pub struct RuntimeEvent")
+            && event_source.contains("pub struct RuntimeProjection")
+            && event_source.contains("pub struct ExecutionLedgerEntry")
+            && event_source.contains("pub struct ExecutionOutboxItem"),
+        "the event module must keep explicit fact, projection, ledger, and outbox boundaries"
+    );
+    assert!(
+        event_source.contains("pub fn verify_snapshot(")
+            && event_source.contains("history: &[RuntimeEvent]")
+            && !event_source.contains("pub fn recompute_hash(")
+            && !event_source.contains("pub fn try_from_snapshot("),
+        "untrusted projection bytes must only become a projection by exact verified-log replay"
+    );
 }
 
 fn core_production_dependency_names() -> BTreeSet<String> {
