@@ -421,17 +421,27 @@ mod tests {
         );
         assert_eq!(runtime.in_flight(), None);
         let trace = store.test_io_trace();
+        let marker_write = trace
+            .iter()
+            .position(|stage| *stage == "marker_write")
+            .unwrap();
         let marker_sync = trace
             .iter()
-            .rposition(|stage| *stage == "commit_sync")
+            .position(|stage| *stage == "commit_sync")
+            .unwrap();
+        let memory_install = trace
+            .iter()
+            .position(|stage| *stage == "memory_install")
             .unwrap();
         let enqueue_attempt = trace
             .iter()
             .position(|stage| *stage == "execution_enqueue_attempt")
             .unwrap();
         assert!(
-            marker_sync < enqueue_attempt,
-            "DispatchStarted commit marker must sync before executor enqueue: {trace:?}"
+            marker_write < marker_sync
+                && marker_sync < memory_install
+                && memory_install < enqueue_attempt,
+            "DispatchStarted must commit and install before executor enqueue: {trace:?}"
         );
 
         let generation_after_closed_send = store.state().generation;
@@ -470,8 +480,18 @@ mod tests {
         );
         assert_eq!(runtime.in_flight(), None);
 
+        runtime.flush(&mut store).unwrap();
+        assert_work(
+            replacement_query_rx.try_recv().unwrap(),
+            &query_id,
+            ExecutorKind::RuntimeQuery,
+            RetryClass::ReplaySafe,
+        );
         let stale_before = store.state().clone();
         let stale_wal = fs::read(directory.path().join("authority.wal")).unwrap();
+        let stale_in_flight = runtime
+            .in_flight()
+            .map(|(execution_id, epoch)| (execution_id.to_owned(), epoch));
         runtime
             .complete(
                 &mut store,
@@ -487,14 +507,13 @@ mod tests {
             fs::read(directory.path().join("authority.wal")).unwrap(),
             stale_wal
         );
-
-        runtime.flush(&mut store).unwrap();
-        assert_work(
-            replacement_query_rx.try_recv().unwrap(),
-            &query_id,
-            ExecutorKind::RuntimeQuery,
-            RetryClass::ReplaySafe,
+        assert_eq!(
+            runtime
+                .in_flight()
+                .map(|(execution_id, epoch)| (execution_id.to_owned(), epoch)),
+            stale_in_flight
         );
+
         runtime
             .complete(
                 &mut store,
@@ -516,17 +535,23 @@ mod tests {
         assert_eq!(runtime.in_flight(), None);
 
         let terminal_before_duplicate = store.state().clone();
+        let terminal_wal_before_duplicate =
+            fs::read(directory.path().join("authority.wal")).unwrap();
         runtime
             .complete(
                 &mut store,
                 ExecutionCompletion {
                     execution_id: query_id.clone(),
-                    epoch: query_epoch,
+                    epoch: replacement_query_epoch,
                     result: Ok(None),
                 },
             )
             .unwrap();
         assert_eq!(store.state(), &terminal_before_duplicate);
+        assert_eq!(
+            fs::read(directory.path().join("authority.wal")).unwrap(),
+            terminal_wal_before_duplicate
+        );
 
         let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel();
         let effect_epoch = runtime.register_sender(&mut store, effect_tx).unwrap();
